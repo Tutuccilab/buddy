@@ -128,5 +128,6 @@ int run_command(const char *const *argv);                  /* without a console 
 /* ---- log ---- */
 void log_line(const char *fmt, ...) PRINTF(1, 2);          /* to stderr, the log file and log_hook */
 extern void (*log_hook)(const char *line);
-void log_to_file(const char *path);
+void log_to_file(const char *path);                        /* lines are added at the end of the file */
+bool log_file_open(void);
 #endif
