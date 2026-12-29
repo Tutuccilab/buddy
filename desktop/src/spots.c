@@ -596,6 +596,37 @@ static int sparse_groups(const size_t *at, int n, int h, int w, int *number)
     return count;
 }
 
+/* The positions of the pixels brighter than a threshold (and, with a mask, marked in it), in reading order. The
+   planes are searched on all cores and their lists joined in the order of the planes. */
+typedef struct { size_t *v; int n, cap; } Places;
+typedef struct { const u16 *v; const u8 *m; size_t plane; double threshold; Places *found; } PlaceJob;
+static void places_plane(void *ctx, int z)
+{
+    PlaceJob *j = ctx;
+    Places list = {0};
+    size_t from = (size_t)z * j->plane, to = from + j->plane;
+    const u16 *v = j->v; const u8 *m = j->m; double threshold = j->threshold;
+    if (m) { for (size_t i = from; i < to; i++) if (m[i] && v[i] > threshold) PUSH(list, i); }
+    else for (size_t i = from; i < to; i++) if (v[i] > threshold) PUSH(list, i);
+    j->found[z] = list;
+}
+static Places places_above(const u16 *v, const u8 *m, int planes, size_t plane, double threshold, const char *too_many)
+{
+    PlaceJob j = { v, m, plane, threshold, NEW(Places, (size_t)planes + 1) };
+    parallel_for(planes, places_plane, &j);
+    size_t total = 0;
+    for (int z = 0; z < planes; z++) total += (size_t)j.found[z].n;
+    if (total >= 0x7ffffff0) fail("%s", too_many);
+    Places all = { NEW_RAW(size_t, total + 1), 0, (int)total + 1 };
+    for (int z = 0; z < planes; z++) {
+        if (j.found[z].n) memcpy(all.v + all.n, j.found[z].v, sizeof(size_t) * (size_t)j.found[z].n);
+        all.n += j.found[z].n;
+        mem_free(j.found[z].v);
+    }
+    mem_free(j.found);
+    return all;
+}
+
 Table spots_above(Arr log, Arr maxima, double threshold)
 {
     need_u16(log, "spots");
@@ -607,10 +638,10 @@ Table spots_above(Arr log, Arr maxima, double threshold)
     const u8 *m = maxima.p;
     /* the maxima above the threshold are few: they are listed and joined into groups of neighbours (26-connected),
        numbered in reading order like a label image would be */
-    struct { size_t *v; int n, cap; } at = {0};
-    for (size_t i = 0; i < n; i++) if (m[i] && v[i] > threshold) PUSH(at, i);
+    (void)n;
+    Places at = places_above(v, m, log.d, plane, threshold, "spots: too many maxima above the threshold");
     any = (size_t)at.n;
-    if (!any) return table_new(0, 3);
+    if (!any) { mem_free(at.v); return table_new(0, 3); }
     int *number = NEW_RAW(int, at.n);
     int count = sparse_groups(at.v, at.n, log.h, log.w, number);
     i64 *sum = NEW(i64, ((size_t)count + 1) * 4);
@@ -1322,12 +1353,9 @@ Decomposition decompose_spots(Arr stack, Table spots, const SpotSettings *s, boo
     for (size_t i = 0; i < arr_count(median); i++) peak = MAX(peak, ((u16 *)median.p)[i]);
     arr_free(&median);
     r.region_threshold = (i64)((double)peak * s->beta);
-    struct { size_t *v; int n, cap; } bright = {0};
-    for (size_t i = 0; i < n; i++) if (v[i] > r.region_threshold) {
-        if (bright.n == 0x7ffffff0) fail("dense regions: too many bright pixels");
-        PUSH(bright, i);
-    }
-    if (bright.n == 0) goto done;
+    (void)n;
+    Places bright = places_above(v, NULL, image.d, (size_t)image.h * (size_t)image.w, (double)r.region_threshold, "dense regions: too many bright pixels");
+    if (bright.n == 0) { mem_free(bright.v); goto done; }
     int *group = NEW_RAW(int, bright.n);
     int labels = sparse_groups(bright.v, bright.n, image.h, image.w, group);
 

@@ -54,6 +54,7 @@ void *mem(size_t bytes);                /* zeroed */
 void *mem_raw(size_t bytes);            /* not zeroed */
 void *mem_grow(void *p, size_t old_bytes, size_t new_bytes);
 void mem_free(void *p);
+void mem_disown(void *p);                                  /* takes it out of its TRY block: only mem_free() frees it */
 #define NEW(T, n) ((T *)mem(sizeof(T) * (size_t)(n)))
 #define NEW_RAW(T, n) ((T *)mem_raw(sizeof(T) * (size_t)(n)))
 
@@ -89,6 +90,7 @@ typedef struct { char **v; int n, cap; } StrList;
 bool file_exists(const char *path);
 bool dir_exists(const char *path);
 i64 file_size(const char *path);
+i64 file_time(const char *path);                           /* when the file was last written (for comparing only); 0 = unknown */
 void make_dirs(const char *path);
 u8 *file_read(const char *path, size_t *n);                /* 0-terminated */
 void file_write(const char *path, const void *data, size_t n);

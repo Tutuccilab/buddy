@@ -177,6 +177,17 @@ void mem_free(void *p) {
     }
     free(h->base);
 }
+void mem_disown(void *p) {                   /* no block frees it after an error any more: mem_free() it yourself */
+    if (!p) return;
+    MemHead *h = (MemHead *)p - 1;
+    mutex_lock(&mem_lock);
+    if (h->owner) {
+        if (h->prev) h->prev->next = h->next; else h->owner->first = h->next;
+        if (h->next) h->next->prev = h->prev;
+        h->owner = NULL; h->prev = NULL; h->next = NULL;
+    }
+    mutex_unlock(&mem_lock);
+}
 void *mem_grow(void *p, size_t old_bytes, size_t new_bytes) {
     void *q = mem_raw(new_bytes);
     if (p) { memcpy(q, p, MIN(old_bytes, new_bytes)); mem_free(p); }
@@ -354,6 +365,13 @@ static char *narrow(const wchar_t *w) {
 }
 static DWORD attributes(const char *p) { wchar_t *w = wide(p); DWORD a = GetFileAttributesW(w); free(w); return a; }
 bool file_exists(const char *p) { DWORD a = p ? attributes(p) : INVALID_FILE_ATTRIBUTES; return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+i64 file_time(const char *p) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    wchar_t *w = wide(p);
+    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    free(w);
+    return ok ? (i64)(((u64)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime) : 0;
+}
 bool dir_exists(const char *p) { DWORD a = p ? attributes(p) : INVALID_FILE_ATTRIBUTES; return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 static bool make_dir(const char *p) { wchar_t *w = wide(p); bool ok = CreateDirectoryW(w, NULL); free(w); return ok; }
 bool file_delete(const char *p) { wchar_t *w = wide(p); bool ok = DeleteFileW(w); free(w); return ok; }
@@ -437,6 +455,7 @@ int run_command(const char *const *argv) {
 }
 #else
 bool file_exists(const char *p) { struct stat s; return p && !stat(p, &s) && S_ISREG(s.st_mode); }
+i64 file_time(const char *p) { struct stat s; return p && !stat(p, &s) ? (i64)s.st_mtim.tv_sec * 1000000000 + s.st_mtim.tv_nsec : 0; }
 bool dir_exists(const char *p) { struct stat s; return p && !stat(p, &s) && S_ISDIR(s.st_mode); }
 static bool make_dir(const char *p) { return !mkdir(p, 0777); }
 bool file_delete(const char *p) { return !unlink(p); }

@@ -464,6 +464,37 @@ static bool alignment_from(const Json *j, Alignment *a) {
     return true;
 }
 
+/* Writing the filtered stack (some hundreds of MB) takes about half a second in which nothing else has to wait: it
+   is written by a thread of its own while the dense regions are worked out. The thread owns the pixels and the name. */
+typedef struct { Arr a; char *path; volatile int done; char error[2048]; } Saving;
+static void saving_thread(void *arg)
+{
+    Saving *s = arg;
+    Guard g;
+    if (TRY(&g)) { tiff_write(s->path, s->a, NULL); guard_ok(&g); }
+    else memcpy(s->error, g.message, sizeof s->error);
+    mem_free(s->a.p); mem_free(s->path);
+    s->done = 1;
+}
+static Saving *saving_start(const char *path, Arr a)
+{
+    Saving *s = calloc(1, sizeof *s);                         /* not memory of a TRY block: it outlives an error in the step */
+    if (!s) { tiff_write(path, a, NULL); arr_free(&a); return NULL; }
+    s->path = str_dup(path); s->a = a;
+    mem_disown(s->path); mem_disown(a.p);
+    thread_start(saving_thread, s);
+    return s;
+}
+static void saving_wait(Saving *s)
+{
+    if (!s) return;
+    while (!s->done) sleep_ms(1);
+    char text[2048];
+    memcpy(text, s->error, sizeof text);
+    free(s);
+    if (text[0]) fail("%s", text);
+}
+
 /* spots_image: in-focus planes, background filter, detection, dense regions, alignment */
 static void spots_image(const Config *c, Image *im) {
     const char *folder = im->folder;
@@ -529,8 +560,7 @@ static void spots_image(const Config *c, Image *im) {
         if (selected.d > 0) save_max(folder, filtered_name, selected);
         memset(filtered.p, 0, plane * (size_t)f.ifx_1);
         memset(arr_plane(filtered, f.ifx_2), 0, plane * (size_t)(filtered.d - f.ifx_2));
-        tiff_write(in2(folder, ch, "_filtered.tif"), filtered, NULL);
-        arr_free(&filtered);
+        Saving *saving = saving_start(in2(folder, ch, "_filtered.tif"), filtered);
         npy_write(in2(folder, ch, "_spots.npy"), d.spots);
         write_spots_csv(in2(folder, ch, "_spots.csv"), d.spots);
         json_set(r, "nr_spots", json_int(d.spots.n));
@@ -551,6 +581,7 @@ static void spots_image(const Config *c, Image *im) {
         tiff_write(in2(folder, ch, "_reference_spot.tif"), dc.reference, NULL);
         log_line("..channel %s: found %d dense regions, %d decomposed spots (from %d)", ch, dc.regions.n, dc.spots.n, d.spots.n);
         t_decompose += now() - tic;
+        saving_wait(saving);                                  /* an error in writing the filtered stack ends the step here */
         log_line("....seconds: dense regions %.1f", now() - tic);
         decomposition_free(&dc);
         detection_free(&d);

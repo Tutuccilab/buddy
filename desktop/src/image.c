@@ -250,7 +250,38 @@ static void max_one(void *c, int i) {
     mutex_lock(j->m); max_into(j->out, m.p); mutex_unlock(j->m);
     arr_free(&m); arr_free(&p);
 }
+/* The projection of the last two stacks is kept: one run of step 3 asks for that of the DAPI stack twice (bud model,
+   counting), and reading the whole stack again takes most of a second. A file is the same file when its path, size
+   and time of writing are the same. */
+static struct { char *path; i64 size, time; Arr a; } kept[2];
+static Mutex *kept_lock;
+static Arr tiff_read_max_file(const char *path);
 Arr tiff_read_max(const char *path) {
+    if (!kept_lock) kept_lock = mutex_new();
+    i64 size = file_size(path), time = file_time(path);
+    Arr out = {0};
+    mutex_lock(kept_lock);
+    for (int i = 0; i < 2; i++) if (kept[i].path && time && kept[i].size == size && kept[i].time == time && !strcmp(kept[i].path, path)) {
+        out = arr_new(kept[i].a.type, 1, kept[i].a.h, kept[i].a.w);
+        memcpy(out.p, kept[i].a.p, (arr_count(out) * (size_t)type_size(out.type)));
+    }
+    mutex_unlock(kept_lock);
+    if (out.p) return out;
+    out = tiff_read_max_file(path);
+    if (!time || file_size(path) != size || file_time(path) != time) return out;       /* written while it was read: not kept */
+    size_t n = (arr_count(out) * (size_t)type_size(out.type)), len = strlen(path) + 1;
+    void *pixels = malloc(n);                                 /* not memory of a guard: it stays for the life of the program */
+    char *name = malloc(len);
+    if (!pixels || !name) { free(pixels); free(name); return out; }
+    memcpy(pixels, out.p, n); memcpy(name, path, len);
+    mutex_lock(kept_lock);
+    free(kept[1].path); free(kept[1].a.p);
+    kept[1] = kept[0];
+    kept[0].path = name; kept[0].size = size; kept[0].time = time; kept[0].a = out; kept[0].a.p = pixels;
+    mutex_unlock(kept_lock);
+    return out;
+}
+static Arr tiff_read_max_file(const char *path) {
     Tiff t = tiff_open(path);
     Arr a = arr_new(page_type(&t, &t.v[0]), 1, t.v[0].h, t.v[0].w);
     static Mutex *lock;
