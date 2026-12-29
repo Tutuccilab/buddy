@@ -16,12 +16,17 @@ permissions:
 
 jobs:
   install:
+    name: install (${{ matrix.os }}${{ matrix.nvidia && ', NVIDIA build' || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, ubuntu-24.04, macos-15]
+        nvidia: [false]
+        include:
+          - os: windows-2025       # the packages for an NVIDIA card install and start; there is no card to compute on
+            nvidia: true
     defaults:
       run:
         shell: bash
@@ -33,6 +38,11 @@ jobs:
         run: |
           mkdir -p "my downloads"
           git -C checkout archive HEAD --prefix=buddy-main/ | tar xf - -C "my downloads"
+      - name: Pretend to have an NVIDIA card
+        if: matrix.nvidia
+        run: |
+          mkdir card && printf '@echo GPU 0: pretend\r\n' > card/nvidia-smi.bat
+          cygpath -w "$PWD/card" >> "$GITHUB_PATH"
       - name: Install (Windows)
         if: runner.os == 'Windows'
         shell: cmd
@@ -82,12 +92,14 @@ jobs:
           cd ~/buddy-app && ls && ls buddy/buddy/models previous-*
           ls buddy/buddy/models/*.pt | wc -l | grep -qw 2
           test -e napari-buddy/pyproject.toml && test -e napari-buddy-previous/pyproject.toml
+      - name: Disk space used
+        run: du -sm ~/buddy-app ~/buddy-app/buddy/.pixi ~/buddy-app/cache
       - name: The log of buddy
         if: always()
         run: cat ~/.buddy/buddy.log || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: screen-${{ matrix.os }}
+          name: screen-${{ matrix.os }}${{ matrix.nvidia && '-nvidia' || '' }}
           path: "*.png"
           if-no-files-found: ignore
