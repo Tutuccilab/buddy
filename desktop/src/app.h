@@ -62,6 +62,8 @@ void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);
 void config_defaults(void);
 void config_set_value(const char *cfg_file, const char *block, const char *key, Json *value);   /* change one setting in a config file */
+/* automatic contrast limits of a picture; kind: "dic", "dapi", "raw", "filtered"; spots_file: <channel>_spots.npy or NULL */
+bool app_auto_contrast(Arr a, const char *kind, const char *spots_file, double shown[2], double full[2]);
 void tuning_open_file(const char *path);
 void tuning_panel(Rect r);                                 /* app_tuning.c */
 void review_panel(Rect r);                                 /* app_review.c */
