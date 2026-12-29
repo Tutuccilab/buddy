@@ -568,7 +568,7 @@ static void load_image(void *ctx) {
     /* buds: the masks, and boxes around the cells the bud model was unsure about / the unbudded cells with high ASH1/CLB2 */
     char *bud_file = in_folder(folder, "corrected/bud_corrected_masks.tif");
     Layer *buds = NULL;
-    if (file_exists(bud_file)) buds = add_labels(L, tiff_read(bud_file), BUDS, COLORS_BUDS, true, 0.7, BLEND_TRANSLUCENT);
+    if (file_exists(bud_file)) buds = add_labels(L, tiff_read(bud_file), BUDS, COLORS_BUDS, true, 0.5, BLEND_TRANSLUCENT);
     static const char *const flag_files[] = { "bud_flags.csv", "cell_flags.csv" };
     Layer *boxes = NULL;
     Buf summary = {0}, high = {0};
@@ -602,7 +602,7 @@ static void load_image(void *ctx) {
             engine_seed_buds(cells->data.p, h, w, earlier, seed.p, &small, &odd);
             PType was = buds ? buds->file_type : U8;
             if (buds) viewer_remove(nv, buds);
-            buds = add_labels(L, seed, BUDS, COLORS_BUDS, true, 0.7, BLEND_TRANSLUCENT);
+            buds = add_labels(L, seed, BUDS, COLORS_BUDS, true, 0.5, BLEND_TRANSLUCENT);
             buds->file_type = was;
             if (boxes) viewer_move_after(nv, boxes, buds);
             if (small.n) {
