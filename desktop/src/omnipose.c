@@ -491,8 +491,12 @@ i32 *omnipose_masks(const Flows *f, const OmniSettings *s)
 
 i32 *omnipose_run(Net *net, const float *first, const float *second, int h, int w, const OmniSettings *s)
 {
+    double tic = now();
     Flows f = omnipose_flows(net, first, second, h, w, s);
+    double t_net = now() - tic;
+    tic = now();
     i32 *lab = omnipose_masks(&f, s);
+    log_line("....seconds: network %.1f, masks from the flows %.1f", t_net, now() - tic);
     mem_free(f.v);
     return lab;
 }
