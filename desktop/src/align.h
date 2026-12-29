@@ -37,6 +37,8 @@ typedef struct {
     const char *aligned_cell_masks;           /* written: aligned_DIC_masks.tif */
     const char *aligned_dic;                  /* written: aligned_DIC.tif */
     const char *corrected_cells;              /* corrected/DIC_corrected_masks.tif, only used with overwrite_corrected */
+    const char *shift_masks;                  /* NULL (as Python buddy: the shift is found with cell_masks) or the masks to find
+                                                 the shift with: DIC_masks.tif, every cell Omnipose found. cell_masks are moved. */
 } AlignFiles;
 
 /* alignment.align_image: estimates the shift from the spots of all channels (columns z, y, x) and writes the moved

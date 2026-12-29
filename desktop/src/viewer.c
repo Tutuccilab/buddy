@@ -13,8 +13,8 @@ const char *const viewer_colormaps[] = { "gray", "red", "green", "blue", "magent
 const int viewer_colormap_count = COUNT(viewer_colormaps);
 static const Color cmap_colors[] = { 0xffffffff, 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffff00ff, 0xff00ffff, 0xffffff00, 0xffffd700, 0xff00ff00, 0xffffa500 };
 
-struct Change { int kind; Layer *layer; int group, n; int *idx; i32 *old, *neu; VShape shape; };
-enum { CHANGE_PIXELS, CHANGE_LINE };
+struct Change { int kind; Layer *layer; int group, n; int *idx; i32 *old, *neu; VShape shape, before; };
+enum { CHANGE_PIXELS, CHANGE_LINE, CHANGE_LINE_MOVE };     /* CHANGE_LINE_MOVE: shape n of the layer went from before to shape */
 
 int viewer_colormap(const char *name) {
     if (name && str_eqi(name, "grey")) return 0;
@@ -37,6 +37,12 @@ void viewer_distinct_colormaps(const char *const *wanted, int n, const char **ou
     }
 }
 Color viewer_colormap_color(int cmap) { return cmap_colors[CLAMP(cmap, 0, viewer_colormap_count - 1)]; }
+Color viewer_marker_color(int cmap, bool in_cell) {
+    Color c = viewer_colormap_color(cmap);
+    int ch[3] = { (int)(c >> 16 & 255), (int)(c >> 8 & 255), (int)(c & 255) };
+    for (int i = 0; i < 3; i++) ch[i] = in_cell ? ch[i] + (255 - ch[i]) * 2 / 5 : ch[i] * 11 / 20 + 20;
+    return 0xff000000u | (Color)ch[0] << 16 | (Color)ch[1] << 8 | (Color)ch[2];
+}
 
 static Color hsv(double h, double s, double v) {
     h = (h - floor(h)) * 6;
@@ -87,7 +93,7 @@ void viewer_clear(Viewer *v) {
     viewer_forget_undo(v);
     for (int i = 0; i < v->layers.n; i++) layer_free(v->layers.v[i]);
     v->layers.n = 0; v->selected = NULL; v->lines = NULL;
-    v->stroke = v->lining = v->panning = false;
+    v->stroke = v->lining = v->panning = false; v->grab = -1;
     v->edits = 0; v->fit = true; v->tool = TOOL_PAN;
     mem_free(v->touched); v->touched = NULL;
     extent(v);
@@ -233,7 +239,7 @@ void viewer_replace(Viewer *v, Layer *l, const void *values) {
         lab_set(l, i, b);
     }
     if (!idx.n) return;
-    Change c = { CHANGE_PIXELS, l, 0, idx.n, idx.v, old.v, neu.v, {0} };
+    Change c = { CHANGE_PIXELS, l, 0, idx.n, idx.v, old.v, neu.v, {0}, {0} };
     record(v, c);
     arr_free(&l->proj);
     viewer_changed(v);
@@ -242,6 +248,10 @@ static void apply_change(Viewer *v, Change *c, bool undo) {
     if (c->kind == CHANGE_LINE) {
         if (undo) { if (c->layer->shapes.n) c->layer->shapes.n--; }
         else PUSH(c->layer->shapes, c->shape);
+        return;
+    }
+    if (c->kind == CHANGE_LINE_MOVE) {
+        if (c->n >= 0 && c->n < c->layer->shapes.n) c->layer->shapes.v[c->n] = undo ? c->before : c->shape;
         return;
     }
     const i32 *values = undo ? c->old : c->neu;
@@ -264,7 +274,7 @@ static void step_history(Viewer *v, bool undo) {
 void viewer_undo(Viewer *v) { step_history(v, true); }
 static void drop_lines(__typeof__(((Viewer *)0)->undo) *list) {
     int n = 0;
-    for (int i = 0; i < list->n; i++) if (list->v[i].kind != CHANGE_LINE) list->v[n++] = list->v[i];
+    for (int i = 0; i < list->n; i++) if (list->v[i].kind != CHANGE_LINE && list->v[i].kind != CHANGE_LINE_MOVE) list->v[n++] = list->v[i];
     list->n = n;
 }
 void viewer_lines_clear(Viewer *v) {
@@ -331,7 +341,7 @@ static void stroke_end(Viewer *v, Layer *l) {
     v->stroke = false;
     int n = v->stroke_idx.n;
     if (!n) return;
-    Change c = { CHANGE_PIXELS, l, 0, n, NEW_RAW(int, n), NEW_RAW(i32, n), NEW_RAW(i32, n), {0} };
+    Change c = { CHANGE_PIXELS, l, 0, n, NEW_RAW(int, n), NEW_RAW(i32, n), NEW_RAW(i32, n), {0}, {0} };
     memcpy(c.idx, v->stroke_idx.v, sizeof(int) * (size_t)n);
     memcpy(c.old, v->stroke_old.v, sizeof(i32) * (size_t)n);
     for (int i = 0; i < n; i++) c.neu[i] = lab_get(l, (size_t)c.idx[i]);
@@ -562,6 +572,9 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                     break;
                 case SYM_CROSS: {
                     double h = MAX(half * 0.7, 3.5 * ui_scale);
+                    Color dark = color_alpha(0xff000000, alpha * 0.4);          /* a dark edge keeps it visible on bright signal */
+                    draw_line(x - h, y - h, x + h, y + h, thin + 1.2 * ui_scale, dark);
+                    draw_line(x - h, y + h, x + h, y - h, thin + 1.2 * ui_scale, dark);
                     draw_line(x - h, y - h, x + h, y + h, thin, c);
                     draw_line(x - h, y + h, x + h, y - h, thin, c);
                     inside = hypot(mx - x, my - y) <= h + 1;
@@ -569,7 +582,9 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 }
                 case SYM_DISC: case SYM_RING: default: {
                     double rad = MAX(half, 4.5 * ui_scale);              /* never smaller than this on the screen */
-                    draw_ring(x, y, rad, l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : thin, c);
+                    double ring = l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : thin;
+                    draw_ring(x, y, rad, ring + 1.2 * ui_scale, color_alpha(0xff000000, alpha * 0.4));
+                    draw_ring(x, y, rad, ring, c);
                     inside = hypot(mx - x, my - y) <= rad + 1;
                 }
                 }
@@ -645,6 +660,25 @@ static void contrast_recall(Viewer *v) {
     if (settings_dirty && now() - settings_changed_at > 1) viewer_settings_save();
 }
 
+/* the drawn line under the mouse (screen pixels), -1 for none; part: 1 or 2 near that end, 0 along the line */
+static int line_under(const Viewer *v, int mx, int my, int *part) {
+    if (!v->lines) return -1;
+    double reach = 7 * ui_scale, best = reach;
+    int hit = -1;
+    for (int k = v->lines->shapes.n - 1; k >= 0; k--) {
+        const VShape *s = &v->lines->shapes.v[k];
+        if (s->kind != SHAPE_LINE) continue;
+        double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
+        double d0 = hypot(mx - x0, my - y0), d1 = hypot(mx - x1, my - y1), len2 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
+        double t = len2 > 0 ? CLAMP(((mx - x0) * (x1 - x0) + (my - y0) * (y1 - y0)) / len2, 0, 1) : 0;
+        double d = hypot(mx - (x0 + t * (x1 - x0)), my - (y0 + t * (y1 - y0)));
+        double ends = MIN(reach * 1.4, sqrt(len2) / 3);                /* a short line keeps a middle to move it by */
+        int p = d0 <= ends && d0 <= d1 ? 1 : d1 <= ends ? 2 : 0;
+        if (p) d = MIN(d0, d1) * 0.5;                                   /* an end wins over the body of another line */
+        if (d < best) { best = d; hit = k; *part = p; }
+    }
+    return hit;
+}
 /* Mask layers that can be painted and the line layer stay: other parts of the program work on them. */
 static bool can_remove(const Viewer *v, const Layer *l) { return l && !(l->kind == LAYER_LABELS && l->editable) && l != v->lines; }
 void viewer_canvas(Viewer *v, Rect r) {
@@ -703,13 +737,33 @@ void viewer_canvas(Viewer *v, Rect r) {
         i32 value = viewer_label_at(sel, v->z, (int)floor(iy), (int)floor(ix));
         if (value) sel->selected = value;
     } else if (t.pressed && tool == TOOL_LINE) {
-        v->lining = true; v->line_y = iy; v->line_x = ix;
+        /* on a line that is there: drag an end to change it, the middle to move it; elsewhere a new line starts */
+        int part = 0, hit = line_under(v, mx, my, &part);
+        if (hit >= 0) { v->grab = hit; v->grab_part = part; v->grab_from = v->lines->shapes.v[hit]; v->grab_y = iy; v->grab_x = ix; }
+        else { v->lining = true; v->line_y = iy; v->line_x = ix; }
+    }
+    if (v->grab >= 0 && !(v->lines && v->grab < v->lines->shapes.n)) v->grab = -1;
+    if (v->grab >= 0) {
+        VShape *sh = &v->lines->shapes.v[v->grab], was = v->grab_from;
+        float dy = (float)(iy - v->grab_y), dx = (float)(ix - v->grab_x);
+        *sh = was;
+        if (v->grab_part != 2) { sh->y0 = was.y0 + dy; sh->x0 = was.x0 + dx; }
+        if (v->grab_part != 1) { sh->y1 = was.y1 + dy; sh->x1 = was.x1 + dx; }
+        if (!ui_mouse_down(0)) {
+            if (hypot(sh->y1 - sh->y0, sh->x1 - sh->x0) < 1.5) *sh = was;          /* ends pulled together: left as it was */
+            else if (dy != 0 || dx != 0) {
+                Change c = { CHANGE_LINE_MOVE, v->lines, 0, v->grab, NULL, NULL, NULL, *sh, was };
+                record(v, c);
+            }
+            v->grab = -1;
+        }
+        ui_refresh();
     }
     if (v->stroke && !ui_mouse_down(0)) stroke_end(v, sel);
     if (v->lining && !ui_mouse_down(0)) {
         v->lining = false;
         if (v->lines && hypot(iy - v->line_y, ix - v->line_x) >= 1.5) {
-            Change c = { CHANGE_LINE, v->lines, 0, 0, NULL, NULL, NULL, { SHAPE_LINE, (float)(v->line_y - 0.5), (float)(v->line_x - 0.5), (float)(iy - 0.5), (float)(ix - 0.5), 0xffffff00, 0, 4 } };
+            Change c = { CHANGE_LINE, v->lines, 0, 0, NULL, NULL, NULL, { SHAPE_LINE, (float)(v->line_y - 0.5), (float)(v->line_x - 0.5), (float)(iy - 0.5), (float)(ix - 0.5), 0xffffff00, 0, 4 }, {0} };
             PUSH(v->lines->shapes, c.shape);
             record(v, c);
         }
@@ -746,6 +800,15 @@ void viewer_canvas(Viewer *v, Rect r) {
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
+    if (tool == TOOL_LINE && !v->lining && !v->panning && (hover || v->grab >= 0)) {
+        /* what a press would take hold of: rings on the ends of the line under the mouse, the taken end filled in */
+        int part = v->grab_part, hit = v->grab >= 0 ? v->grab : line_under(v, mx, my, &part);
+        if (hit >= 0 && hit < v->lines->shapes.n) {
+            const VShape *s = &v->lines->shapes.v[hit];
+            double ex[2] = { sx_of(v, s->x0 + 0.5), sx_of(v, s->x1 + 0.5) }, ey[2] = { sy_of(v, s->y0 + 0.5), sy_of(v, s->y1 + 0.5) };
+            for (int e = 0; e < 2; e++) draw_ring(ex[e], ey[e], 6 * ui_scale, MAX(part == 0 || part == e + 1 ? 2.5 * ui_scale : ui_scale, 1), 0xffffffff);
+        }
+    }
     if (hover && !v->panning && (tool == TOOL_PAINT || tool == TOOL_ERASE)) {
         double rad = MAX(sel->brush, 1) / 2.0 * v->zoom;
         draw_ring(mx, my, rad, MAX(ui_scale, 1), 0xffffffff);

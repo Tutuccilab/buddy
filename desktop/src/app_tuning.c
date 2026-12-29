@@ -84,10 +84,12 @@ static Layer *spots_layer(const char *name, const char *channel, Table t, Symbol
     snprintf(l->channel, sizeof l->channel, "%s", channel);
     snprintf(l->group, sizeof l->group, "spots");
     l->opacity = 0.8; l->has_z = true; l->z_range = 3;
+    Layer *image = viewer_find(v, channel);                    /* the channel's image layer has its colour */
+    int cm = image && image->kind == LAYER_IMAGE ? image->cmap : viewer_colormap("cyan");
     for (int i = 0; i < t.n; i++) {
         const i64 *row = t.v + (size_t)i * (size_t)t.cols;
         bool in_cell = !cells || cells->kind != LAYER_LABELS || viewer_label_at(cells, 0, (int)row[1], (int)row[2]) != 0;
-        viewer_point(l, (double)row[0], (double)row[1], (double)row[2], size, in_cell ? 0xff00ffff : 0xffff3030, NULL, NULL);      /* cyan in a cell, red outside */
+        viewer_point(l, (double)row[0], (double)row[1], (double)row[2], size, viewer_marker_color(cm, in_cell), NULL, NULL);     /* the channel's colour, duller outside the cells */
     }
     viewer_select(v, l);
     return l;
@@ -315,7 +317,7 @@ static void detect_tab(Rect *col) {
     }
     cut_top(col, GAP);
     app_note(col, "Run on a background-filtered channel. Gives the layers \"<channel> LoG filtered\" and \"<channel> local maxima\" (hidden) and the spots; "
-             "cyan = in a cell, red = outside (when cell masks are open).", false);
+             "in the colour of the channel, duller outside the cells (when cell masks are open).", false);
 }
 
 /* ---- Threshold ---- */
