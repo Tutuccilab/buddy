@@ -336,8 +336,8 @@ static void detect_glint(Rect *col, Layer *l) {
     row = cut_top(col, ROW);
     if (ui_button(row, "Use Glint in the pipeline (write to the config)", !busy() ? 0 : UI_DISABLED)) write_config("detector", "spots", "detector", json_str("network"));
     cut_top(col, GAP);
-    app_note(col, "Glint is slower than the threshold (a full image can take a minute here, longer without a graphics card), and its spot counts for SRL1 "
-             "are not confirmed yet. The threshold is the standard.", true);
+    app_note(col, "Glint is slower than LoG detection (a full image can take a minute here, longer without a graphics card), and its spot counts might "
+             "be off in certain cases. LoG detection is the standard.", true);
     app_note(col, "Glint works on the raw channel, whichever layer of it is chosen, and looks at the other spot channels too. It sets its own cut, so "
              "threshold and spot radius are not used; it was trained on voxels of 200 x 65 x 65 nm. Here the cut comes from all candidates of the "
              "image; the pipeline uses those inside the cells, so its counts can differ a little. Gives the layer \"<channel> spots detected (Glint)\".", false);
@@ -348,7 +348,7 @@ static void write_threshold(const char *channel, double threshold) {
     mem_free(block);
 }
 static void detect_tab(Rect *col) {
-    static const char *const DETECTORS[] = { "threshold per channel", "Glint (no threshold)" };
+    static const char *const DETECTORS[] = { "LoG detection (standard)", "Glint (neural network)" };
     Rect choice = app_field(col, "detector");
     ui_combo(choice, "detector", DETECTORS, 2, &N.detector, 0);
     Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.image);

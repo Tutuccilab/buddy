@@ -8,7 +8,7 @@
 enum { BAD_PATCH = 1, BAD_SIGMA = 2, BAD_SCALE = 4, BAD_RADIUS = 8, BAD_CHANNELS = 16, BAD_THRESHOLD = 32, BAD_MODEL = 64, BAD_SAVE = 128 };
 static const char *const ORGANISMS[] = { "S.cerevisiae", "E.coli" };
 static const char *const BUD_MODELS[] = { "DIC_DAPI_only", "with_ASH1CLB2" };
-static const char *const DETECTORS[] = { "threshold", "network" }, *const DETECTOR_NAMES[] = { "threshold per channel", "Glint (no threshold)" };
+static const char *const DETECTORS[] = { "threshold", "network" }, *const DETECTOR_NAMES[] = { "LoG detection (standard)", "Glint (neural network)" };
 static const char *const IF_PROCESSED[] = { "ask", "skip", "overwrite" };
 static const char *const OMNI_KEYS[] = { "diameter", "mask_threshold", "flow_threshold" };
 
@@ -395,8 +395,8 @@ static void spots_tab(Rect *col) {
     app_note(col, "Spot detection (step 3) - the \"spots\" block of the config file", false);
     Rect r = app_field(col, "detector");
     ui_combo(cut_left(&r, S(200)), "detector", DETECTOR_NAMES, 2, &f->detector, 0);
-    app_note(col, "Glint is slower than the threshold (about 50 s instead of 30 s per image on a graphics card), and its spot counts for SRL1 "
-             "are not confirmed yet. The threshold is the standard.", f->detector == 1);
+    app_note(col, "Glint is slower than LoG detection (about 50 s instead of 30 s per image on a graphics card), and its spot counts might be off "
+             "in certain cases. LoG detection is the standard.", f->detector == 1);
     if (f->detector == 1) {
         app_path_row(col, "Glint network", f->network, sizeof f->network, PICK_OPEN, ".pt", "Choose the Glint network file");
         app_note(col, "Glint finds the spots with a trained network and sets its own cut in every image: the thresholds of the channels are not used. "
