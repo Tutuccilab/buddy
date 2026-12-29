@@ -1,0 +1,26 @@
+# The environment buddy runs in: Python, Java (for .vsi files) and uv, in the folder .pixi of this repository.
+# All Python packages (PyTorch, Omnipose, napari, ...) are installed into it by packaging/finish_install.py, with the
+# versions of constraints/<platform>.txt. Installing: INSTALL.md.
+#
+#   pixi run buddy      open napari with the buddy pipeline panel (installs or updates what is missing first)
+#   pixi run test       the fast tests
+#   pixi run notebook   the analysis notebooks
+#   pixi shell          a terminal inside the environment
+
+[workspace]
+name = "buddy"
+channels = ["conda-forge"]
+platforms = ["win-64", "linux-64", "osx-arm64"]
+
+[dependencies]
+python = "3.12.*"
+openjdk = "11.*"      # Bio-Formats; pixi sets JAVA_HOME
+pip = "*"
+uv = "*"
+
+[tasks]
+setup = { cmd = "python packaging/finish_install.py --if-needed", description = "Install or update the Python packages and models" }
+buddy = { cmd = "python -m buddy", depends-on = ["setup"], description = "Open buddy in napari" }
+test = { cmd = "python -m pytest -m 'not slow'", depends-on = ["setup"], description = "The fast tests" }
+lint = { cmd = "ruff check buddy tests packaging", depends-on = ["setup"], description = "Code style, as on GitHub" }
+notebook = { cmd = "python -m notebook notebooks", depends-on = ["setup"], description = "The analysis notebooks" }

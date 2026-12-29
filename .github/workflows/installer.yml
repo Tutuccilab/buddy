@@ -1,0 +1,132 @@
+# The installers on clean machines (Windows, Linux, Mac), as a user runs them: from an unpacked zip without .git, in a
+# folder with a space in its name, without conda. Then buddy is started from the environment, and the installer runs a
+# second time, as for an update. Runs when something of the installation changes, and once a month: packages and
+# download addresses can disappear.
+name: installer
+
+on:
+  pull_request:
+    paths: ["install.*", "pixi.*", "packaging/**", "constraints/**", "pyproject.toml", "buddy/__main__.py", ".github/workflows/installer.yml"]
+  schedule:
+    - cron: "0 6 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: install (${{ matrix.os }}${{ matrix.nvidia && ', NVIDIA build' || '' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+        nvidia: [false]
+        include:
+          - os: windows-2025       # the packages for an NVIDIA card install and start; there is no card to compute on
+            nvidia: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: checkout
+      - name: Unpack the code as a downloaded zip would be
+        run: |
+          mkdir -p "my downloads"
+          git -C checkout archive HEAD --prefix=buddy-main/ | tar xf - -C "my downloads"
+      - name: Pretend to have an NVIDIA card
+        if: matrix.nvidia
+        run: |
+          mkdir card && printf '@echo GPU 0: pretend\r\n' > card/nvidia-smi.bat
+          cygpath -w "$PWD/card" >> "$GITHUB_PATH"
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          BUDDY_NO_PAUSE: "1"
+        run: call "my downloads\buddy-main\install.bat"
+      - name: Install (Linux, Mac)
+        if: runner.os != 'Windows'
+        run: bash "my downloads/buddy-main/install.sh"
+      - name: Libraries of a Linux desktop, and a screen
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-randr0 libxcb-shape0 libxcb-cursor0
+      - name: Start buddy (the window must open and stay open)
+        if: runner.os != 'Windows'
+        run: |
+          PY="$HOME/buddy-app/buddy/.pixi/envs/default/bin/python"
+          CHECK="my downloads/buddy-main/packaging/check_start.py"
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1400x900x24" "$PY" -P "$CHECK"; else "$PY" -P "$CHECK"; fi
+      - name: A software graphics driver (GitHub's Windows machines have none; real computers do)
+        if: runner.os == 'Windows'
+        run: |
+          curl -fsSL -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/25.2.6/mesa3d-25.2.6-release-msvc.7z
+          echo "4d21205818fb946c3a94ae2552364a1ef14d3f8a907ccd98585907cf536510a5  mesa.7z" | sha256sum -c
+          7z x mesa.7z -omesa x64 > /dev/null
+          cp mesa/x64/opengl32.dll mesa/x64/libgallium_wgl.dll ~/buddy-app/buddy/.pixi/envs/default/
+      - name: Start buddy (Windows)
+        if: runner.os == 'Windows'
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: ~/buddy-app/buddy/.pixi/envs/default/python.exe -P "my downloads/buddy-main/packaging/check_start.py"
+      - name: Shortcuts (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($place in 'Programs', 'Desktop') {
+            $link = $shell.CreateShortcut((Join-Path $shell.SpecialFolders.Item($place) 'buddy.lnk'))
+            Write-Host $place $link.TargetPath $link.Arguments
+            if (-not (Test-Path $link.TargetPath)) { throw "the $place shortcut points to nothing" }
+          }
+      - name: Install once more, as an update
+        env:
+          BUDDY_NO_PAUSE: "1"
+        run: |
+          cd "my downloads/buddy-main"
+          if [ "$RUNNER_OS" = Windows ]; then cmd //c install.bat; else bash install.sh; fi
+          cd ~/buddy-app && ls && ls buddy/buddy/models previous-*
+          ls buddy/buddy/models/*.pt | wc -l | grep -qw 2
+          test -e napari-buddy/pyproject.toml && test -e napari-buddy-previous/pyproject.toml
+      - name: Disk space used
+        run: du -sm ~/buddy-app ~/buddy-app/buddy/.pixi ~/buddy-app/cache
+      - name: The log of buddy
+        if: always()
+        run: cat ~/.buddy/buddy.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen-${{ matrix.os }}${{ matrix.nvidia && '-nvidia' || '' }}
+          path: "*.png"
+          if-no-files-found: ignore
+
+  anaconda:
+    name: install with Anaconda (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: buddy
+      - name: napari-buddy next to it
+        run: git clone --depth 1 https://github.com/Tutuccilab/napari-buddy
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        working-directory: buddy
+        run: |
+          $env:PATH = "$env:CONDA\Scripts;$env:CONDA\condabin;$env:PATH"
+          powershell -ExecutionPolicy Bypass -File install-anaconda.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Install (Linux)
+        if: runner.os == 'Linux'
+        working-directory: buddy
+        run: PATH="$CONDA/bin:$PATH" bash install-anaconda.sh
