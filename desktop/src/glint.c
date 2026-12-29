@@ -1,0 +1,373 @@
+/* glint.c - see glint.h. The 3 x 3 x 3 convolutions are done as 2D Winograd convolutions (the inner loops of nn.c) in
+   which the three planes count as three times as many input channels. One tile per processor core. */
+#include <math.h>
+#include <stdlib.h>
+#include "glint.h"
+#include "imgproc.h"
+#include "nn.h"
+#include "weights.h"
+
+enum { TILE = 128, OVERLAP = 16, STEP = TILE - 2 * OVERLAP };
+#define GAIN 0.246f                         /* photo-electrons per camera count, and the camera's offset: the network's training data */
+#define OFFSET 90.0f
+#define UP(x, m) (((x) + (m) - 1) / (m) * (m))
+
+/* ================================================================================================= the network */
+typedef struct { int ci, co; float *w, *b, *packed; } Conv;                     /* w[co][ci][3][3][3] */
+struct Glint { const NnKernels *k; int width; Conv down[2][2], mid[2], up[2][2]; float *head_w, head_b; };
+
+static float *weights_vec(Weights *w, const char *base, const char *name, size_t n) {
+    char *s = str_fmt("%s%s", base, name);
+    Tensor *t = weights_get(w, s);
+    if (t->n != n) fail("%s: %s has %d values, expected %d", w->path, s, (int)t->n, (int)n);
+    float *v = NEW_RAW(float, n);
+    memcpy(v, t->v, n * sizeof(float));
+    mem_free(s);
+    return v;
+}
+/* a convolution with the batch norm behind it folded in, prepared for Winograd: [36][panel][3 planes x ci][NR = one vector] */
+static Conv conv_load(const NnKernels *K, Weights *w, const char *block, int at, int ci, int co) {
+    char *c = str_fmt("%s.%d", block, at), *n = str_fmt("%s.%d", block, at + 1), *name = str_fmt("%s.weight", c);
+    Tensor *t = weights_get(w, name);
+    if (t->ndim != 5 || t->shape[0] != co || t->shape[1] != ci || t->shape[2] != 3 || t->shape[3] != 3 || t->shape[4] != 3)
+        fail("%s: this is not a Glint network (%s has another shape)", w->path, name);
+    Conv o = { ci, co, weights_vec(w, c, ".weight", (size_t)co * (size_t)ci * 27), weights_vec(w, c, ".bias", (size_t)co), NULL };
+    float *g = weights_vec(w, n, ".weight", (size_t)co), *be = weights_vec(w, n, ".bias", (size_t)co);
+    float *m = weights_vec(w, n, ".running_mean", (size_t)co), *v = weights_vec(w, n, ".running_var", (size_t)co);
+    for (int i = 0; i < co; i++) {
+        double s = g[i] / sqrt((double)v[i] + 1e-5);
+        for (int k = 0; k < ci * 27; k++) o.w[(size_t)i * (size_t)ci * 27 + (size_t)k] = (float)(o.w[(size_t)i * (size_t)ci * 27 + (size_t)k] * s);
+        o.b[i] = (float)((o.b[i] - m[i]) * s + be[i]);
+    }
+    mem_free(g); mem_free(be); mem_free(m); mem_free(v); mem_free(c); mem_free(n); mem_free(name);
+    static const double G[6][3] = { {.25,0,0}, {-1./6,-1./6,-1./6}, {-1./6,1./6,-1./6}, {1./24,1./12,1./6}, {1./24,-1./12,1./6}, {0,0,1} };
+    int NR = K->vl, panels = UP(co, NR) / NR;
+    o.packed = mem((size_t)36 * (size_t)panels * 3 * (size_t)ci * (size_t)NR * sizeof(float));
+    for (int b = 0; b < co; b++) for (int a = 0; a < ci; a++) for (int z = 0; z < 3; z++) {
+        const float *k = o.w + ((size_t)b * (size_t)ci + (size_t)a) * 27 + z * 9;
+        double q[6][3];
+        for (int r = 0; r < 6; r++) for (int x = 0; x < 3; x++) { q[r][x] = 0; for (int y = 0; y < 3; y++) q[r][x] += G[r][y] * k[y * 3 + x]; }
+        for (int r = 0; r < 6; r++) for (int s = 0; s < 6; s++) {
+            double u = 0;
+            for (int x = 0; x < 3; x++) u += q[r][x] * G[s][x];
+            o.packed[(((size_t)(r * 6 + s) * (size_t)panels + (size_t)(b / NR)) * 3 * (size_t)ci + (size_t)(z * ci + a)) * (size_t)NR + (size_t)(b % NR)] = (float)u;
+        }
+    }
+    return o;
+}
+static void conv_free(Conv *c) { mem_free(c->w); mem_free(c->b); mem_free(c->packed); }
+Glint *glint_load(const char *path) {
+    Weights *w = weights_load(path);
+    if (!weights_has(w, "down.0.0.weight") || !weights_has(w, "up.1.3.weight")) fail("%s is not a Glint network", path);
+    Glint *g = NEW(Glint, 1);
+    const NnKernels *K = g->k = nn_kernels();
+    int a = g->width = weights_get(w, "down.0.0.weight")->shape[0];
+    g->down[0][0] = conv_load(K, w, "down.0", 0, 2, a);         g->down[0][1] = conv_load(K, w, "down.0", 3, a, a);
+    g->down[1][0] = conv_load(K, w, "down.1", 0, a, 2 * a);     g->down[1][1] = conv_load(K, w, "down.1", 3, 2 * a, 2 * a);
+    g->mid[0] = conv_load(K, w, "mid", 0, 2 * a, 4 * a);        g->mid[1] = conv_load(K, w, "mid", 3, 4 * a, 4 * a);
+    g->up[0][0] = conv_load(K, w, "up.0", 0, 6 * a, 2 * a);     g->up[0][1] = conv_load(K, w, "up.0", 3, 2 * a, 2 * a);
+    g->up[1][0] = conv_load(K, w, "up.1", 0, 3 * a, a);         g->up[1][1] = conv_load(K, w, "up.1", 3, a, a);
+    g->head_w = weights_vec(w, "head", ".weight", (size_t)a);
+    float *b = weights_vec(w, "head", ".bias", 1);
+    g->head_b = b[0];
+    mem_free(b);
+    weights_free(w);
+    return g;
+}
+void glint_free(Glint *g) {
+    if (!g) return;
+    for (int i = 0; i < 2; i++) { conv_free(&g->mid[i]); for (int k = 0; k < 2; k++) { conv_free(&g->down[i][k]); conv_free(&g->up[i][k]); } }
+    mem_free(g->head_w);
+    mem_free(g);
+}
+
+typedef struct { float *v; int d, h, w, c; } Vol;                                /* d x h x w x channels */
+static size_t vol_size(Vol a) { return (size_t)a.d * (size_t)a.h * (size_t)a.w * (size_t)a.c; }
+static void vol_free(Vol *a) { mem_free(a->v); a->v = NULL; }
+
+/* pixels x0 <= x < x1 of one row of the input, c channels each, to p (stride cp). half: the map is half as large and every voxel is doubled */
+static inline __attribute__((always_inline)) void copy_pixels(const float *s, bool half, int c, int x0, int x1, float *p, int cp) {
+    for (int x = x0; x < x1; x++, p += cp) { const float *q = s + (size_t)(half ? x / 2 : x) * (size_t)c; for (int k = 0; k < c; k++) p[k] = q[k]; }
+}
+static void put_row(const Vol *a, bool half, int z, int y, int x0, int x1, float *p, int cp) {
+    const float *s = a->v + ((size_t)(half ? z / 2 : z) * (size_t)a->h + (size_t)(half ? y / 2 : y)) * (size_t)a->w * (size_t)a->c;
+    switch (a->c) {                                                /* the sizes of the usual network, for the compiler to unroll */
+    case 12: copy_pixels(s, half, 12, x0, x1, p, cp); break;
+    case 24: copy_pixels(s, half, 24, x0, x1, p, cp); break;
+    case 48: copy_pixels(s, half, 48, x0, x1, p, cp); break;
+    default: copy_pixels(s, half, a->c, x0, x1, p, cp);
+    }
+}
+/* 3 x 3 x 3 convolution (zeros around the map), bias, relu. low: a map of half the size, doubled, whose channels come first (NULL: none) */
+static Vol conv(const Glint *g, const Conv *o, const Vol *low, const Vol *a) {
+    const NnKernels *K = g->k;
+    int NR = K->vl, ci = o->ci, co = o->co, cp = UP(ci, NR), cop = UP(co, NR), panels = cop / NR, T = 2;
+    int D = a->d, H = a->h, W = a->w, nx = (W + 3) / 4;
+    if ((low ? low->c : 0) + a->c != ci) fail("Glint: the network does not fit");
+    Vol out = { NULL, D, H, W, co };
+    out.v = NEW_RAW(float, vol_size(out));
+    size_t row = (size_t)(T * 4 + 2) * (size_t)cp, line = (size_t)(D + 2) * (size_t)ci + (size_t)NR;     /* line: one column of tiles, all planes and one more at both ends */
+    float *rows = NEW(float, row * 6), *in = NEW(float, 36 * (size_t)T * line), *mid = NEW_RAW(float, 36 * (size_t)T * (size_t)D * (size_t)cop);
+    float *bias = NEW(float, cop), *px = NEW_RAW(float, 16 * cop);
+    memcpy(bias, o->b, (size_t)co * sizeof(float));
+    for (int y0 = 0; y0 < H; y0 += 4) for (int t0 = 0; t0 < nx; t0 += T) {
+        int m = MIN(T, nx - t0), x0 = t0 * 4;
+        for (int z = 0; z < D; z++) {
+            int xa = MAX(x0 - 1, 0), xb = MIN(x0 + 4 * m + 1, W);              /* the six rows under these tiles */
+            memset(rows, 0, row * 6 * sizeof(float));
+            for (int i = 0; i < 6; i++) {
+                int y = y0 - 1 + i;
+                if (y < 0 || y >= H) continue;
+                float *r = rows + (size_t)i * row + (size_t)(xa - x0 + 1) * (size_t)cp;
+                if (low) put_row(low, true, z, y, xa, xb, r, cp);
+                put_row(a, false, z, y, xa, xb, r + (low ? low->c : 0), cp);
+            }
+            for (int t = 0; t < m; t++) {
+                const float *p[6];
+                for (int i = 0; i < 6; i++) p[i] = rows + (size_t)i * row + (size_t)(t * 4) * (size_t)cp;
+                K->win(p, cp, in + (size_t)t * line + (size_t)(z + 1) * (size_t)ci, (size_t)T * line);     /* writes cp - ci zeros into the next plane, which comes after */
+            }
+        }
+        for (int f = 0; f < 36; f++) for (int q = 0; q < panels; q++) for (int t = 0; t < m; t++)       /* A: the planes of one tile, sliding by one plane */
+            K->gemm1(D, 3 * ci, in + ((size_t)f * (size_t)T + (size_t)t) * line, ci, o->packed + ((size_t)f * (size_t)panels + (size_t)q) * 3 * (size_t)ci * (size_t)NR,
+                    mid + (((size_t)f * (size_t)T + (size_t)t) * (size_t)D) * (size_t)cop + q * NR, cop);
+        for (int t = 0; t < m; t++) for (int z = 0; z < D; z++) {
+            K->wout(mid + ((size_t)t * (size_t)D + (size_t)z) * (size_t)cop, (size_t)T * (size_t)D * (size_t)cop, cop, bias, true, px, 4 * (size_t)cop);
+            int x1 = x0 + t * 4;
+            for (int y = 0; y < 4 && y0 + y < H; y++) for (int x = 0; x < 4 && x1 + x < W; x++) {
+                float *q = out.v + (((size_t)z * (size_t)H + (size_t)(y0 + y)) * (size_t)W + (size_t)(x1 + x)) * (size_t)co;
+                const float *r = px + (y * 4 + x) * cop;
+                if (co == 12) for (int c = 0; c < 12; c++) q[c] = r[c]; else for (int c = 0; c < co; c++) q[c] = r[c];
+            }
+        }
+    }
+    mem_free(rows); mem_free(in); mem_free(mid); mem_free(bias); mem_free(px);
+    return out;
+}
+static Vol block(const Glint *g, const Conv c[2], const Vol *low, const Vol *a) {
+    Vol x = conv(g, &c[0], low, a), y = conv(g, &c[1], NULL, &x);
+    vol_free(&x);
+    return y;
+}
+static Vol pool2(const Vol *a) {
+    Vol o = { NULL, a->d / 2, a->h / 2, a->w / 2, a->c };
+    o.v = NEW_RAW(float, vol_size(o));
+    size_t W = (size_t)a->w * (size_t)a->c, P = W * (size_t)a->h;
+    float *q = o.v;
+    for (int z = 0; z < o.d; z++) for (int y = 0; y < o.h; y++) for (int x = 0; x < o.w; x++, q += a->c) {
+        const float *s = a->v + (size_t)(2 * z) * P + (size_t)(2 * y) * W + (size_t)(2 * x) * (size_t)a->c;
+        memcpy(q, s, (size_t)a->c * sizeof(float));
+        for (int k = 1; k < 8; k++) {
+            const float *r = s + (size_t)(k >> 2) * P + (size_t)(k >> 1 & 1) * W + (size_t)(k & 1) * (size_t)a->c;
+            for (int c = 0; c < a->c; c++) q[c] = r[c] > q[c] ? r[c] : q[c];
+        }
+    }
+    return o;
+}
+/* in: d x h x w x 2, all sides multiples of 4; out: the score before the sigmoid */
+static float *unet(const Glint *g, const Vol *in) {
+    Vol s0 = block(g, g->down[0], NULL, in), p0 = pool2(&s0);
+    Vol s1 = block(g, g->down[1], NULL, &p0), p1 = pool2(&s1);
+    vol_free(&p0);
+    Vol m = block(g, g->mid, NULL, &p1);
+    vol_free(&p1);
+    Vol u0 = block(g, g->up[0], &m, &s1);
+    vol_free(&m); vol_free(&s1);
+    Vol u1 = block(g, g->up[1], &u0, &s0);
+    vol_free(&u0); vol_free(&s0);
+    size_t n = (size_t)in->d * (size_t)in->h * (size_t)in->w;
+    float *out = NEW_RAW(float, n);
+    for (size_t i = 0; i < n; i++) { float v = g->head_b; const float *p = u1.v + i * (size_t)u1.c; for (int c = 0; c < u1.c; c++) v += p[c] * g->head_w[c]; out[i] = v; }
+    vol_free(&u1);
+    return out;
+}
+
+/* ================================================================================================= normalisation */
+static int symmetric(int i, int n) { i %= 2 * n; if (i < 0) i += 2 * n; return i >= n ? 2 * n - 1 - i : i; }     /* ... 1 0 | 0 1 2 ... */
+static float median49(float *v) {
+    int lo = 0, hi = 48, k = 24;
+    while (lo < hi) {
+        float p = v[k];
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (v[i] < p) i++;
+            while (v[j] > p) j--;
+            if (i <= j) { float t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; }
+        }
+        if (j < k) lo = i;
+        if (k < i) hi = j;
+    }
+    return v[k];
+}
+typedef struct { Arr in, out; float kernel[33]; } Norm;
+static void normalise_plane(void *ctx, int z) {
+    const Norm *n = ctx;
+    int H = n->in.h, W = n->in.w, h = (H + 3) / 4, w = (W + 3) / 4;
+    const u16 *s = arr_plane(n->in, z);
+    float *a = arr_plane(n->out, z), *lo = NEW_RAW(float, h * w), *med = NEW_RAW(float, h * w), *big = NEW_RAW(float, (size_t)H * (size_t)W), *tmp = NEW_RAW(float, (size_t)H * (size_t)W);
+    for (size_t i = 0; i < (size_t)H * (size_t)W; i++) { float e = ((float)s[i] - OFFSET) * GAIN; a[i] = 2.0f * sqrtf((e > 0 ? e : 0) + 0.375f + 1.0f); }
+    /* background: median of 7 x 7 in the image with every fourth pixel ... */
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) lo[y * w + x] = a[(size_t)(4 * y) * (size_t)W + (size_t)(4 * x)];
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        float v[49];
+        int k = 0;
+        for (int dy = -3; dy <= 3; dy++) { const float *r = lo + symmetric(y + dy, h) * w; for (int dx = -3; dx <= 3; dx++) v[k++] = r[symmetric(x + dx, w)]; }
+        med[y * w + x] = median49(v);
+    }
+    /* ... enlarged ... */
+    for (int y = 0; y < H; y++) {
+        int y0 = MIN(y / 4, h - 1), y1 = MIN(y0 + 1, h - 1);
+        float wy = y0 == h - 1 ? 0 : (float)(y % 4) / 4;
+        for (int x = 0; x < W; x++) {
+            int x0 = MIN(x / 4, w - 1), x1 = MIN(x0 + 1, w - 1);
+            float wx = x0 == w - 1 ? 0 : (float)(x % 4) / 4;
+            float l = med[y0 * w + x0] * (1 - wy) + med[y1 * w + x0] * wy, r = med[y0 * w + x1] * (1 - wy) + med[y1 * w + x1] * wy;
+            big[(size_t)y * (size_t)W + (size_t)x] = l * (1 - wx) + r * wx;
+        }
+    }
+    /* ... and smoothed */
+    memset(tmp, 0, (size_t)H * (size_t)W * sizeof(float));
+    for (int y = 0; y < H; y++) {
+        float *o = tmp + (size_t)y * (size_t)W;
+        for (int k = -16; k <= 16; k++) { const float *r = big + (size_t)symmetric(y + k, H) * (size_t)W; float q = n->kernel[k + 16]; for (int x = 0; x < W; x++) o[x] += q * r[x]; }
+    }
+    float *wide = NEW_RAW(float, W + 32);
+    for (int y = 0; y < H; y++) {
+        const float *r = tmp + (size_t)y * (size_t)W;
+        float *o = big + (size_t)y * (size_t)W;
+        for (int x = -16; x < W + 16; x++) wide[x + 16] = r[symmetric(x, W)];
+        memset(o, 0, (size_t)W * sizeof(float));
+        for (int k = 0; k <= 32; k++) { float q = n->kernel[k]; for (int x = 0; x < W; x++) o[x] += q * wide[x + k]; }
+    }
+    for (size_t i = 0; i < (size_t)H * (size_t)W; i++) a[i] -= big[i];
+    mem_free(lo); mem_free(med); mem_free(big); mem_free(tmp); mem_free(wide);
+}
+Arr glint_normalise(Arr stack) {
+    if (stack.type != U16) fail("Glint needs 16-bit images");
+    Norm n = { stack, arr_new(F32, stack.d, stack.h, stack.w), { 0 } };
+    double k[33], sum = 0, sigma = 31 / 8.0;
+    for (int i = 0; i < 33; i++) sum += k[i] = exp(-0.5 * ((i - 16) / sigma) * ((i - 16) / sigma));
+    for (int i = 0; i < 33; i++) n.kernel[i] = (float)(k[i] / sum);
+    parallel_for(stack.d, normalise_plane, &n);
+    return n.out;
+}
+
+/* ================================================================================================= score and candidates */
+typedef struct { const Glint *g; const Arr *norm; int channels, target; const u8 *near; float *score; int d, h, w; int *todo; } Score;
+static void score_tile(void *ctx, int job) {
+    const Score *s = ctx;
+    check_cancel();
+    int y0 = s->todo[2 * job], x0 = s->todo[2 * job + 1];
+    int ya = MAX(0, y0 - OVERLAP), xa = MAX(0, x0 - OVERLAP), yb = MIN(s->h, y0 + STEP + OVERLAP), xb = MIN(s->w, x0 + STEP + OVERLAP);
+    int ye = MIN(s->h, y0 + STEP), xe = MIN(s->w, x0 + STEP), th = yb - ya, tw = xb - xa;
+    Vol in = { NULL, UP(s->d, 4), UP(th, 4), UP(tw, 4), 2 };                      /* planes repeat the last one, rows and columns are mirrored */
+    in.v = NEW_RAW(float, vol_size(in));
+    float *p = in.v;
+    for (int z = 0; z < in.d; z++) for (int y = 0; y < in.h; y++) for (int x = 0; x < in.w; x++, p += 2) {
+        size_t at = ((size_t)MIN(z, s->d - 1) * (size_t)s->h + (size_t)(ya + (y < th ? y : 2 * th - 2 - y))) * (size_t)s->w + (size_t)(xa + (x < tw ? x : 2 * tw - 2 - x));
+        float other = s->channels > 1 ? -INFINITY : 0;
+        for (int c = 0; c < s->channels; c++) if (c != s->target) { float v = ((const float *)s->norm[c].p)[at]; other = v > other ? v : other; }
+        p[0] = ((const float *)s->norm[s->target].p)[at]; p[1] = other;
+    }
+    float *r = unet(s->g, &in);
+    for (int z = 0; z < s->d; z++) for (int y = y0; y < ye; y++) for (int x = x0; x < xe; x++)
+        s->score[((size_t)z * (size_t)s->h + (size_t)y) * (size_t)s->w + (size_t)x] = 1.0f / (1.0f + expf(-r[((size_t)z * (size_t)in.h + (size_t)(y - ya)) * (size_t)in.w + (size_t)(x - xa)]));
+    mem_free(r); mem_free(in.v);
+}
+typedef struct { GlintPeak *v; int n, cap; } PeakList;
+typedef struct { const Score *s; PeakList *plane; } Find;
+static double offset_of(float a, float b, float c) {                              /* top of the parabola through three points */
+    float den = a - 2 * b + c;
+    if (!(den < 0)) return 0;
+    float o = 0.5f * (a - c) / den;
+    return CLAMP(o, -0.5f, 0.5f);
+}
+static void find_peaks(void *ctx, int z) {
+    const Find *f = ctx;
+    const Score *s = f->s;
+    size_t W = (size_t)s->w, P = W * (size_t)s->h;
+    PeakList l = {0};
+    for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) {
+        const float *p = s->score + (size_t)z * P + (size_t)y * W + (size_t)x;
+        float v = *p;
+        if (!(v >= 1e-3f) || (s->near && !s->near[(size_t)y * W + (size_t)x])) continue;
+        bool top = true;
+        for (int c = MAX(z - 1, 0); c <= MIN(z + 1, s->d - 1) && top; c++) for (int b = MAX(y - 2, 0); b <= MIN(y + 2, s->h - 1) && top; b++) {
+            const float *q = s->score + (size_t)c * P + (size_t)b * W;
+            for (int a = MAX(x - 2, 0); a <= MIN(x + 2, s->w - 1); a++) if (q[a] > v) { top = false; break; }
+        }
+        if (!top) continue;
+        GlintPeak k = { z, y, x, v, z, y, x };                                      /* at the border the voxel itself stands in for the missing neighbour */
+        k.z += offset_of(z > 0 ? *(p - P) : v, v, z < s->d - 1 ? *(p + P) : v);
+        k.y += offset_of(y > 0 ? *(p - W) : v, v, y < s->h - 1 ? *(p + W) : v);
+        k.x += offset_of(x > 0 ? p[-1] : v, v, x < s->w - 1 ? p[1] : v);
+        PUSH(l, k);
+    }
+    f->plane[z] = l;
+}
+GlintPeaks glint_candidates(Glint *g, const Arr *norm, int channels, int target, const u8 *near, Arr *score) {
+    Arr t = norm[target];
+    for (int c = 0; c < channels; c++) if (norm[c].type != F32 || norm[c].d != t.d || norm[c].h != t.h || norm[c].w != t.w) fail("Glint: the spot channels of an image must have the same size");
+    Arr map = arr_new(F32, t.d, t.h, t.w);
+    GlintPeaks out = {0};
+    int ny = (t.h + STEP - 1) / STEP, nx = (t.w + STEP - 1) / STEP;
+    Score s = { g, norm, channels, target, near, map.p, t.d, t.h, t.w, NEW(int, 2 * ny * nx) };
+    for (int y = 0; y < t.h; y += STEP) for (int x = 0; x < t.w; x += STEP) {
+        out.tiles++;
+        bool any = !near;
+        for (int b = y; b < MIN(y + STEP, t.h) && !any; b++) for (int a = x; a < MIN(x + STEP, t.w); a++) if (near[(size_t)b * (size_t)t.w + (size_t)a]) { any = true; break; }
+        if (any) { s.todo[2 * out.tiles_run] = y; s.todo[2 * out.tiles_run + 1] = x; out.tiles_run++; }
+    }
+    parallel_for(out.tiles_run, score_tile, &s);
+    Find f = { &s, NEW(PeakList, t.d) };
+    parallel_for(t.d, find_peaks, &f);
+    for (int z = 0; z < t.d; z++) { for (int i = 0; i < f.plane[z].n; i++) PUSH(out, f.plane[z].v[i]); mem_free(f.plane[z].v); }
+    mem_free(f.plane); mem_free(s.todo);
+    if (score) *score = map; else arr_free(&map);
+    return out;
+}
+
+/* ================================================================================================= the cut */
+double glint_valley(const GlintPeaks *p, const u8 *mask, int h, int w, int *inside) {
+    enum { BINS = 20 };
+    double raw[BINS] = {0}, s[BINS], best = GLINT_NO_VALLEY, low = INFINITY;
+    int n = 0;
+    for (int i = 0; i < p->n; i++) {
+        const GlintPeak *k = &p->v[i];
+        if (mask && (k->vy >= h || k->vx >= w || !mask[(size_t)k->vy * (size_t)w + (size_t)k->vx])) continue;
+        n++;
+        raw[MIN((int)((double)k->score * BINS), BINS - 1)]++;
+    }
+    if (inside) *inside = n;
+    for (int i = 0; i < BINS; i++) s[i] = (raw[MAX(i - 1, 0)] + 2 * raw[i] + raw[MIN(i + 1, BINS - 1)]) / 4;
+    /* the deepest valley between 0.2 and 0.8 that is followed by a clear rise; the last one of equal depth */
+    for (int i = 4; i < 16; i++) {
+        bool rise = false;
+        for (int k = i + 1; k < BINS; k++) if (s[k] - s[i] > 2 * sqrt(MAX(s[k], 1e-9))) rise = true;
+        if (rise && s[i] <= low) { low = s[i]; best = (i + 0.5) / BINS; }
+    }
+    return best;
+}
+Table glint_spots(const GlintPeaks *p, double cut, int d, int h, int w) {
+    Table t = { NEW(i64, (size_t)p->n * 3 + 1), 0, 3 };
+    for (int i = 0; i < p->n; i++) {
+        const GlintPeak *k = &p->v[i];
+        if (k->score < cut) continue;
+        i64 *o = t.v + (size_t)t.n++ * 3;
+        o[0] = CLAMP(round_even(k->z), 0, d - 1); o[1] = CLAMP(round_even(k->y), 0, h - 1); o[2] = CLAMP(round_even(k->x), 0, w - 1);
+    }
+    return t;
+}
+u8 *glint_grow(const Arr *masks, int h, int w, int px) {
+    int far = px + 1;
+    i32 *dist = NEW_RAW(i32, (size_t)h * (size_t)w);                               /* steps to the nearest cell */
+#define AT(y, x) dist[(size_t)(y) * (size_t)w + (size_t)(x)]
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) AT(y, x) = y < masks->h && x < masks->w && arr_get(*masks, (size_t)y * (size_t)masks->w + (size_t)x) > 0 ? 0 : far;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { if (y) AT(y, x) = MIN(AT(y, x), AT(y - 1, x) + 1); if (x) AT(y, x) = MIN(AT(y, x), AT(y, x - 1) + 1); }
+    for (int y = h - 1; y >= 0; y--) for (int x = w - 1; x >= 0; x--) { if (y < h - 1) AT(y, x) = MIN(AT(y, x), AT(y + 1, x) + 1); if (x < w - 1) AT(y, x) = MIN(AT(y, x), AT(y, x + 1) + 1); }
+#undef AT
+    u8 *out = NEW(u8, (size_t)h * (size_t)w);
+    for (size_t i = 0; i < (size_t)h * (size_t)w; i++) out[i] = dist[i] <= px;
+    mem_free(dist);
+    return out;
+}

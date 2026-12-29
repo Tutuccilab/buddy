@@ -42,5 +42,14 @@ typedef struct { float *v; int n, h, w, c; } Map;
 /* input: n x h x w x channels. out: one map per output of the network. */
 void nn_run(Net *net, const float *input, int n, int h, int w, Map *out);          /* the graphics card when it is on, else the processor */
 void nn_run_cpu(Net *net, const float *input, int n, int h, int w, Map *out);
+/* the inner loops for this processor (nn_kernel.inc), for networks that are not a list of the operations above (glint.c) */
+typedef struct {
+    const char *name; int vl;                              /* floats per vector */
+    void (*gemm)(int, int, const float *, int, const float *, float *, int, bool);       /* panels of 2 vectors */
+    void (*gemm1)(int, int, const float *, int, const float *, float *, int);            /* panels of 1 vector */
+    void (*win)(const float *const[6], int, float *, size_t);
+    void (*wout)(const float *, size_t, int, const float *, bool, float *, size_t);
+} NnKernels;
+const NnKernels *nn_kernels(void);
 const char *nn_backend(void);                              /* "processor (AVX2)", ... */
 #endif

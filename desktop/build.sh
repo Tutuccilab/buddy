@@ -17,7 +17,7 @@ UI="src/main.c src/icon_data.c src/app.c src/app_config.c src/app_pipeline.c src
 # the analysis side of engine.h: engine_files.c (config, image list), engine.c + pipeline.c (the steps) and the parts
 # they call. (src/engine_stub.c holds placeholders for a build of the window alone; it is not used.)
 ENGINE="src/engine_files.c src/engine.c src/pipeline.c src/cli.c src/weights.c src/nn.c src/omnipose.c src/cleanup.c \
-        src/buds.c src/rng.c src/spots.c src/align.c src/reading.c src/quant.c src/cuda.c src/cuda_ptx.c src/cuda_kernels.c"
+        src/buds.c src/rng.c src/spots.c src/glint.c src/align.c src/reading.c src/quant.c src/cuda.c src/cuda_ptx.c src/cuda_kernels.c"
 # the inner loops of the networks, once per kind of processor; the right one is chosen when the program runs.
 # Each needs its own compiler switches, so these three are compiled one by one (see kernels() below).
 KERNELS="src/nn_sse.c:-O3 src/nn_avx2.c:-O3,-mavx2,-mfma src/nn_avx512.c:-O3,-mavx512f"

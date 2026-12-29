@@ -151,22 +151,18 @@ void net_free(Net *n) {
 /* ================================================================================================= the processor version */
 #define DECLARE(s) \
     void gemm_##s(int, int, const float *, int, const float *, float *, int, bool); \
+    void gemm1_##s(int, int, const float *, int, const float *, float *, int); \
     void wino_in_##s(const float *const[6], int, float *, size_t); \
     void wino_out_##s(const float *, size_t, int, const float *, bool, float *, size_t);
 DECLARE(sse) DECLARE(avx2) DECLARE(avx512)
-static struct {
-    const char *name; int vl;
-    void (*gemm)(int, int, const float *, int, const float *, float *, int, bool);
-    void (*win)(const float *const[6], int, float *, size_t);
-    void (*wout)(const float *, size_t, int, const float *, bool, float *, size_t);
-} K;
+static NnKernels K;
 static void pick(void) {
     if (K.vl) return;
     const char *e = getenv("BUDDY_CPU");
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f") && (!e || str_eq(e, "avx512"))) { K.gemm = gemm_avx512; K.win = wino_in_avx512; K.wout = wino_out_avx512; K.name = "processor (AVX-512)"; K.vl = 16; }
-    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && !str_eq(e, "sse")) { K.gemm = gemm_avx2; K.win = wino_in_avx2; K.wout = wino_out_avx2; K.name = "processor (AVX2)"; K.vl = 8; }
-    else { K.gemm = gemm_sse; K.win = wino_in_sse; K.wout = wino_out_sse; K.name = "processor (SSE2)"; K.vl = 4; }
+    if (__builtin_cpu_supports("avx512f") && (!e || str_eq(e, "avx512"))) { K.gemm = gemm_avx512; K.gemm1 = gemm1_avx512; K.win = wino_in_avx512; K.wout = wino_out_avx512; K.name = "processor (AVX-512)"; K.vl = 16; }
+    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && !str_eq(e, "sse")) { K.gemm = gemm_avx2; K.gemm1 = gemm1_avx2; K.win = wino_in_avx2; K.wout = wino_out_avx2; K.name = "processor (AVX2)"; K.vl = 8; }
+    else { K.gemm = gemm_sse; K.gemm1 = gemm1_sse; K.win = wino_in_sse; K.wout = wino_out_sse; K.name = "processor (SSE2)"; K.vl = 4; }
 }
 #define UP(x, m) (((x) + (m) - 1) / (m) * (m))
 static bool use_wino(const Op *o) { return o->k == 3 && o->stride == 1 && o->ci % 16 == 0 && o->co % 16 == 0; }
@@ -421,4 +417,5 @@ void nn_run(Net *n, const float *input, int count, int h, int w, Map *out) {
     if (cuda_on() && cuda_run(n, input, count, h, w, out)) return;
     nn_run_cpu(n, input, count, h, w, out);
 }
+const NnKernels *nn_kernels(void) { pick(); return &K; }
 const char *nn_backend(void) { pick(); return cuda_on() ? cuda_name() : K.name; }

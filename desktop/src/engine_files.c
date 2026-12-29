@@ -108,7 +108,8 @@ static const char PARAMETER_DEFAULTS[] =
     "{\"scale\": null, \"spot_radius\": null, \"sigma\": null, \"patch_size\": [200, 200], "
     "\"decomposition\": {\"alpha\": 0.5, \"beta\": 2, \"gamma\": 1}, \"organism\": \"S.cerevisiae\", \"min_size\": 10, "
     "\"nuclei_min_size\": 10, \"min_cell_area\": 20, \"expand_px\": 0, \"remove_edge_cells\": false, \"use_gpu\": true, "
-    "\"gpu_spot_detection\": true, \"dic_channel\": \"DIC\", \"tiff_axes\": null, \"alignment_masks\": \"with_edge_cells\"}";
+    "\"gpu_spot_detection\": true, \"dic_channel\": \"DIC\", \"tiff_axes\": null, \"alignment_masks\": \"with_edge_cells\", "
+    "\"detector\": \"threshold\", \"network\": {\"path\": null}}";
 static const char CHANNEL_DEFAULTS[] = "{\"filter\": null, \"mrna\": null, \"threshold\": null, \"colormap\": \"gray\", \"tiff_channel\": null}";
 static const char SEGMENTATION_FILE_DEFAULTS[] =
     "{\"organism\": \"S.cerevisiae\", \"cell_model\": \"cyto2_omni\", \"nucleus_model\": \"nuclei\", \"tile\": false, \"min_size\": 10, "
@@ -125,7 +126,7 @@ static const char CELL_CYCLE_DEFAULTS[] =
 static const char PRESET_YEAST[] = "{" OMNIPOSE_COMMON "\"channels\": [1, 2], \"mask_threshold\": -3, \"flow_threshold\": 1, \"min_size\": 10, \"diameter\": 50}";
 static const char PRESET_ECOLI[] = "{" OMNIPOSE_COMMON "\"channels\": [1, 2], \"mask_threshold\": 0, \"flow_threshold\": 0, \"min_size\": 20, \"diameter\": 0}";
 static const char PRESET_NUCLEUS[] = "{" OMNIPOSE_COMMON "\"channels\": [0, 0], \"mask_threshold\": 0.0, \"flow_threshold\": 0.0, \"min_size\": 10, \"diameter\": 0.0}";
-static const char *const SPOT_KEYS[] = { "scale", "spot_radius", "sigma", "patch_size", "decomposition", "alignment_masks" };
+static const char *const SPOT_KEYS[] = { "scale", "spot_radius", "sigma", "patch_size", "decomposition", "alignment_masks", "detector", "network" };
 static const char *const HARDWARE_KEYS[] = { "use_gpu", "gpu_spot_detection" };
 static const char *const TIFF_INPUT_KEYS[] = { "dic_channel", "tiff_axes" };
 static const char *const SEG_PARAMETER_KEYS[] = { "organism", "min_size", "nuclei_min_size", "min_cell_area", "expand_px", "remove_edge_cells" };
@@ -195,6 +196,10 @@ static Config validate(const Json *cfg) {
     }
     c.flat = fill(flat, PARAMETER_DEFAULTS, "parameters");
     json_set(c.flat, "decomposition", fill(json_get(c.flat, "decomposition"), "{\"alpha\": 0.5, \"beta\": 2, \"gamma\": 1}", "spots/decomposition"));
+    /* "threshold": the LoG filter and a threshold per channel; "network": Glint, which sets its own cut in every image */
+    const char *detector = json_text(json_get(c.flat, "detector"), "");
+    if (!str_eq(detector, "threshold") && !str_eq(detector, "network")) fail("config \"spots\": \"detector\" must be \"threshold\" or \"network\" (Glint), not \"%s\"", detector);
+    if (!json_get(json_get(c.flat, "network"), "path")) { Json *n = json_dict(); json_set(n, "path", json_null()); json_set(c.flat, "network", n); }
     Buf missing = {0};
     for (int i = 0; i < 3; i++) if (json_is_null(json_get(c.flat, SPOT_KEYS[i]))) buf_fmt(&missing, "%s\"%s\"", missing.n ? ", " : "", SPOT_KEYS[i]);
     if (missing.n) fail("config \"spots\": %s must be set (voxel size, spot radius and filter sigma in z, y, x)", missing.v);
@@ -513,6 +518,11 @@ static Json *step_settings(const Config *c, EngineStep step) {
             json_set(thr, c->channels->keys[i], json_is_null(t) ? json_str("auto") : json_copy(t));
         }
         json_set(s, "thresholds", thr);
+        if (str_eq(json_text(json_get(c->flat, "detector"), ""), "network")) {                 /* Glint does not use the thresholds */
+            json_set(s, "detector", json_str("network"));
+            json_set(s, "network", json_copy(json_get(json_get(c->flat, "network"), "path")));
+            json_set(s, "thresholds", json_str("not used"));
+        }
         if (json_true(json_get(c->bud, "enabled"), false)) {
             const char *model = json_text(json_get(c->bud, "model"), "");
             char *m = str_eq(model, "with_ASH1CLB2") ? str_fmt("%s (%s)", model, json_text(json_get(c->bud, "ash_channel"), "None")) : str_dup(model);

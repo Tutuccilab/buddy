@@ -2,7 +2,7 @@
 #ifndef WEIGHTS_H
 #define WEIGHTS_H
 #include "base.h"
-typedef struct { char *name; int ndim, shape[4]; float *v; size_t n; } Tensor;
+typedef struct { char *name; int ndim, shape[5]; float *v; size_t n; } Tensor;
 typedef struct { char *path; Tensor *v; int n, cap; } Weights;
 Weights *weights_load(const char *path);
 Tensor *weights_get(Weights *w, const char *name);     /* fails when absent */
