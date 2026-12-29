@@ -148,15 +148,17 @@ static void weights_free(Weights k) { if (k.w) mem_free(k.w - k.r); }
    the middle first, then the pairs of neighbours from the farthest to the nearest. */
 static void pass_z(const double *in, double *out, int d, size_t plane, Weights k, Edge e)
 {
-    for (int z = 0; z < d; z++) {
-        double *o = out + (size_t)z * plane;
-        const double *c = in + (size_t)z * plane;
+    enum { BLOCK = 1024 };                    /* a few pixels at a time, so that all taps work in the processor's cache */
+    for (int z = 0; z < d; z++) for (size_t at = 0; at < plane; at += BLOCK) {
+        size_t n = MIN((size_t)BLOCK, plane - at);
+        double *o = out + (size_t)z * plane + at;
+        const double *c = in + (size_t)z * plane + at;
         double k0 = k.w[0];
-        for (size_t i = 0; i < plane; i++) o[i] = c[i] * k0;
+        for (size_t i = 0; i < n; i++) o[i] = c[i] * k0;
         for (int j = k.r; j >= 1; j--) {
-            const double *a = in + (size_t)edge_index(z - j, d, e) * plane, *b = in + (size_t)edge_index(z + j, d, e) * plane;
+            const double *a = in + (size_t)edge_index(z - j, d, e) * plane + at, *b = in + (size_t)edge_index(z + j, d, e) * plane + at;
             double kj = k.w[j];
-            for (size_t i = 0; i < plane; i++) o[i] += (a[i] + b[i]) * kj;
+            for (size_t i = 0; i < n; i++) o[i] += (a[i] + b[i]) * kj;
         }
     }
 }
@@ -213,6 +215,40 @@ typedef struct {
 
 typedef struct { const FilterJob *j; int y0, y1, lo, hi; } Strip;
 
+/* Work memory of the strips is kept and handed from task to task: asking the system for fresh memory for every
+   strip costs more than the filtering itself when many threads do it at once (most of all on Windows). */
+enum { SCRATCH_SETS = 256, SCRATCH_BUFFERS = 5 };
+typedef struct { double *p[SCRATCH_BUFFERS]; size_t n[SCRATCH_BUFFERS]; bool taken; } Scratch;
+static Scratch scratch[SCRATCH_SETS];
+static Mutex *scratch_lock;
+static Scratch *scratch_take(void)
+{
+    Scratch *s = NULL;
+    mutex_lock(scratch_lock);
+    for (int i = 0; i < SCRATCH_SETS && !s; i++) if (!scratch[i].taken) { s = &scratch[i]; s->taken = true; }
+    mutex_unlock(scratch_lock);
+    if (!s) fail("too many threads filter at once");
+    return s;
+}
+static double *scratch_buffer(Scratch *s, int i, size_t n)
+{
+    if (s->n[i] < n) { mem_free(s->p[i]); s->p[i] = NULL; s->n[i] = 0; s->p[i] = NEW_RAW(double, n); s->n[i] = n; }
+    return s->p[i];
+}
+static void scratch_give(Scratch *s)
+{
+    mutex_lock(scratch_lock);
+    s->taken = false;
+    mutex_unlock(scratch_lock);
+}
+static void scratch_free(bool release)       /* release = false after a failure: the guard has freed the memory already */
+{
+    for (int i = 0; i < SCRATCH_SETS; i++) {
+        for (int b = 0; b < SCRATCH_BUFFERS; b++) { if (release) mem_free(scratch[i].p[b]); scratch[i].p[b] = NULL; scratch[i].n[b] = 0; }
+        scratch[i].taken = false;
+    }
+}
+
 /* in: rows lo..hi after the z pass; out: rows y0..y1 filtered along y and x (tmp: rows y0..y1) */
 static void strip_yx(const Strip *s, const double *in, double *tmp, double *out, int order_y, int order_x)
 {
@@ -235,7 +271,8 @@ static void filter_strip(void *ctx, int index)
     s.hi = MIN(j->h, s.y1 + reach);
     int in_rows = s.hi - s.lo, rows = s.y1 - s.y0;
     size_t in_plane = (size_t)in_rows * (size_t)w, in_n = (size_t)d * in_plane, n = (size_t)d * (size_t)rows * (size_t)w;
-    double *a = NEW_RAW(double, in_n), *zf = NEW_RAW(double, in_n), *tmp = NEW_RAW(double, n), *sum = NEW_RAW(double, n), *v = NULL;
+    Scratch *sc = scratch_take();
+    double *a = scratch_buffer(sc, 0, in_n), *zf = scratch_buffer(sc, 1, in_n), *tmp = scratch_buffer(sc, 2, n), *sum = scratch_buffer(sc, 3, n), *v = NULL;
 
     /* the pixels of the strip as doubles; 16-bit pixels as skimage.img_as_float64 scales them */
     for (int z = 0; z < d; z++) {
@@ -247,7 +284,7 @@ static void filter_strip(void *ctx, int index)
 
     if (j->kind == FILTER_LOG) {
         /* scipy.ndimage.gaussian_laplace: the sum over the axes of (second derivative along it, gaussian along the others) */
-        v = NEW_RAW(double, n);
+        v = scratch_buffer(sc, 4, n);
         const double *z2 = a, *z0 = a;
         if (j->use[0]) { pass_z(a, zf, d, in_plane, j->k[0][1], j->edge); z2 = zf; }
         strip_yx(&s, z2, tmp, sum, 0, 0);
@@ -288,7 +325,7 @@ static void filter_strip(void *ctx, int index)
             }
         }
     }
-    mem_free(a); mem_free(zf); mem_free(tmp); mem_free(sum); mem_free(v);
+    scratch_give(sc);
 }
 
 static void filter_run(FilterJob *j, const double sigma[3], bool derivative)
@@ -301,7 +338,15 @@ static void filter_run(FilterJob *j, const double sigma[3], bool derivative)
         j->k[a][0] = gauss_weights(sigma[a], 0);
         if (derivative) j->k[a][1] = gauss_weights(sigma[a], 2);
     }
-    parallel_for((j->h + STRIP_ROWS - 1) / STRIP_ROWS, filter_strip, j);
+    static Mutex *one;                        /* one filter at a time: the work memory is shared */
+    if (!one) { one = mutex_new(); scratch_lock = mutex_new(); }
+    mutex_lock(one);
+    Guard g;
+    bool ok = TRY(&g);
+    if (ok) { parallel_for((j->h + STRIP_ROWS - 1) / STRIP_ROWS, filter_strip, j); guard_ok(&g); }
+    scratch_free(ok);
+    mutex_unlock(one);
+    if (!ok) fail("%s", g.message);
     for (int a = 0; a < 3; a++) { weights_free(j->k[a][0]); weights_free(j->k[a][1]); }
 }
 
@@ -425,6 +470,39 @@ static void same_size(Arr a, Arr b, const char *what)
 
 /* bigfish spots_thresholding: maxima brighter than the threshold; touching ones (corners count) become one spot
    at their mean position, cut to whole numbers. In the order of skimage.measure.label. */
+/* Groups of neighbouring pixels (26-connected) among a list of pixel positions in increasing order; number[k] is the
+   group of pixel k, 1.. in reading order of each group's first pixel - what labelling the whole stack would give,
+   without touching the whole stack. Returns the number of groups. */
+static int root_of(int *up, int k) { while (up[k] != k) { up[k] = up[up[k]]; k = up[k]; } return k; }
+static int sparse_groups(const size_t *at, int n, int h, int w, int *number)
+{
+    size_t plane = (size_t)h * (size_t)w;
+    int *up = NEW_RAW(int, n + 1);
+    for (int k = 0; k < n; k++) {
+        up[k] = k;
+        size_t i = at[k];
+        int z = (int)(i / plane), y = (int)(i % plane / (size_t)w), x = (int)(i % (size_t)w);
+        for (int dz = -1; dz <= 0; dz++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            if (dz * 9 + dy * 3 + dx >= 0) continue;
+            int zz = z + dz, yy = y + dy, xx = x + dx;
+            if (zz < 0 || yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
+            size_t o = (size_t)zz * plane + (size_t)yy * (size_t)w + (size_t)xx;
+            int lo = 0, hi = k - 1, found = -1;
+            while (lo <= hi) { int mid = lo + (hi - lo) / 2; if (at[mid] == o) { found = mid; break; } if (at[mid] < o) lo = mid + 1; else hi = mid - 1; }
+            if (found < 0) continue;
+            int r = root_of(up, found), q = root_of(up, k);
+            if (r < q) up[q] = r; else if (q < r) up[r] = q;
+        }
+    }
+    int count = 0;
+    for (int k = 0; k < n; k++) {
+        int r = root_of(up, k);
+        number[k] = r == k ? ++count : number[r];
+    }
+    mem_free(up);
+    return count;
+}
+
 Table spots_above(Arr log, Arr maxima, double threshold)
 {
     need_u16(log, "spots");
@@ -434,18 +512,21 @@ Table spots_above(Arr log, Arr maxima, double threshold)
     size_t n = arr_count(log), plane = (size_t)log.h * (size_t)log.w, any = 0;
     const u16 *v = log.p;
     const u8 *m = maxima.p;
-    u8 *keep = NEW_RAW(u8, n);
-    for (size_t i = 0; i < n; i++) { keep[i] = m[i] && v[i] > threshold; any += keep[i]; }
-    if (!any) { mem_free(keep); return table_new(0, 3); }
-    i32 *lab = NEW_RAW(i32, n);
-    int count = label_mask(keep, log.d, log.h, log.w, true, lab);
-    mem_free(keep);
+    /* the maxima above the threshold are few: they are listed and joined into groups of neighbours (26-connected),
+       numbered in reading order like a label image would be */
+    struct { size_t *v; int n, cap; } at = {0};
+    for (size_t i = 0; i < n; i++) if (m[i] && v[i] > threshold) PUSH(at, i);
+    any = (size_t)at.n;
+    if (!any) return table_new(0, 3);
+    int *number = NEW_RAW(int, at.n);
+    int count = sparse_groups(at.v, at.n, log.h, log.w, number);
     i64 *sum = NEW(i64, ((size_t)count + 1) * 4);
-    for (size_t i = 0; i < n; i++) if (lab[i]) {
-        i64 *s = sum + (size_t)lab[i] * 4;
+    for (int k = 0; k < at.n; k++) {
+        size_t i = at.v[k];
+        i64 *s = sum + (size_t)number[k] * 4;
         s[0] += (i64)(i / plane); s[1] += (i64)(i % plane / (size_t)log.w); s[2] += (i64)(i % (size_t)log.w); s[3]++;
     }
-    mem_free(lab);
+    mem_free(number); mem_free(at.v);
     Table t = table_new(count, 3);
     for (int k = 0; k < count; k++) for (int c = 0; c < 3; c++)
         t.v[(size_t)k * 3 + (size_t)c] = (i64)((double)sum[((size_t)k + 1) * 4 + (size_t)c] / (double)sum[((size_t)k + 1) * 4 + 3]);
@@ -1142,26 +1223,29 @@ Decomposition decompose_spots(Arr stack, Table spots, const SpotSettings *s, boo
     for (size_t i = 0; i < arr_count(median); i++) peak = MAX(peak, ((u16 *)median.p)[i]);
     arr_free(&median);
     r.region_threshold = (i64)((double)peak * s->beta);
-    u8 *mask = NEW_RAW(u8, n);
-    for (size_t i = 0; i < n; i++) mask[i] = v[i] > r.region_threshold;
-    i32 *lab = NEW_RAW(i32, n);
-    int labels = label_mask(mask, image.d, image.h, image.w, true, lab);
-    mem_free(mask);
-    if (labels == 0) { mem_free(lab); goto done; }
+    struct { size_t *v; int n, cap; } bright = {0};
+    for (size_t i = 0; i < n; i++) if (v[i] > r.region_threshold) {
+        if (bright.n == 0x7ffffff0) fail("dense regions: too many bright pixels");
+        PUSH(bright, i);
+    }
+    if (bright.n == 0) goto done;
+    int *group = NEW_RAW(int, bright.n);
+    int labels = sparse_groups(bright.v, bright.n, image.h, image.w, group);
 
     /* size, box and mean brightness of each; only those of 2 pixels and more are decomposed */
     DenseRegion *all = NEW(DenseRegion, labels);
     u64 *sums = NEW(u64, labels);
     for (int k = 0; k < labels; k++) { all[k].box[0] = image.d; all[k].box[1] = image.h; all[k].box[2] = image.w; }
     size_t plane = (size_t)image.h * (size_t)image.w;
-    for (size_t i = 0; i < n; i++) if (lab[i]) {
-        DenseRegion *g = &all[lab[i] - 1];
+    for (int b = 0; b < bright.n; b++) {
+        size_t i = bright.v[b];
+        DenseRegion *g = &all[group[b] - 1];
         int at[3] = { (int)(i / plane), (int)(i % plane / (size_t)image.w), (int)(i % (size_t)image.w) };
         for (int a = 0; a < 3; a++) { g->box[a] = MIN(g->box[a], at[a]); g->box[3 + a] = MAX(g->box[3 + a], at[a] + 1); }
         g->area++;
-        sums[lab[i] - 1] += v[i];
+        sums[group[b] - 1] += v[i];
     }
-    mem_free(lab);
+    mem_free(group); mem_free(bright.v);
     int count = 0, largest = 0;
     for (int k = 0; k < labels; k++) if (all[k].area >= 2) {
         all[k].mean = (double)sums[k] / (double)all[k].area;

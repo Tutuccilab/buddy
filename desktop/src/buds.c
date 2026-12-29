@@ -202,6 +202,7 @@ static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *
     const size_t cn = (size_t)CROP * CROP;
     float *in = NEW_RAW(float, 2 * BATCH * cn * (size_t)nc), *crop = NEW_RAW(float, cn * (size_t)nc);
     int corner[BATCH][2];
+    double net_seconds = 0, tic_all = now();
     for (int first = 0; first < nl; first += BATCH) {
         check_cancel();
         int b = MIN(BATCH, nl - first);
@@ -238,7 +239,9 @@ static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *
                 memcpy(a2 + ((size_t)y * CROP + (size_t)x) * (size_t)nc, a + ((size_t)(CROP - 1 - x) * CROP + (size_t)(CROP - 1 - y)) * (size_t)nc, (size_t)nc * sizeof(float));
         }
         Map o[4];
+        double tic_net = now();
         nn_run(m->net, in, 2 * b, CROP, CROP, o);
+        net_seconds += now() - tic_net;
         const int big = 2 * CROP;
         float *bm = NEW_RAW(float, cn), *sg = NEW_RAW(float, (size_t)big * big);
         for (int j = 0; j < b; j++) {
@@ -282,6 +285,7 @@ static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *
         mem_free(bm); mem_free(sg);
         for (int i = 0; i < m->net->n_out; i++) mem_free(o[i].v);
     }
+    log_line("..bud model: %d cells in %.1f s (network %.1f s, %s)", nl, now() - tic_all, net_seconds, nn_backend());
     mem_free(in); mem_free(crop); mem_free(labels); mem_free(sy); mem_free(sx); mem_free(area);
     *count = nl;
     return out;

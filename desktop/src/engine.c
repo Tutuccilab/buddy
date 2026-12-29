@@ -22,6 +22,7 @@ void engine_start(const char *cfg_file, const char *inputdir, const char *output
     E.outputdir = str_dup(outputdir ? outputdir : "");
     user_notify = notify;
     E.run = (PipelineRun){ E.cfg_file, E.inputdir, E.outputdir, step, overwrite, forward, user };
+    if (*E.outputdir && dir_exists(E.outputdir)) log_to_file(path_join(E.outputdir, "buddy_log.txt"));
     E.running = 1;
     thread_start(run_thread, NULL);
 }

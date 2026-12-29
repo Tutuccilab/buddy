@@ -391,9 +391,10 @@ char *home_dir(void) { wchar_t w[4096]; DWORD n = GetEnvironmentVariableW(L"USER
 struct File { HANDLE h; };
 File *f_open(const char *path, const char *mode) {
     wchar_t *w = wide(path);
-    bool wr = mode[0] == 'w';
-    HANDLE h = CreateFileW(w, wr ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, wr ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    bool add = mode[0] == 'a', wr = mode[0] == 'w' || add;
+    HANDLE h = CreateFileW(w, wr ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, add ? OPEN_ALWAYS : wr ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD err = GetLastError();
+    if (add && h != INVALID_HANDLE_VALUE) { LARGE_INTEGER zero = {0}; SetFilePointerEx(h, zero, NULL, FILE_END); }
     free(w);
     if (h == INVALID_HANDLE_VALUE) fail("cannot open %s%s%s", path, wr ? " for writing" : "",
                                         err == ERROR_SHARING_VIOLATION ? " (it is open in another program)" : "");
@@ -473,7 +474,7 @@ char *home_dir(void) { const char *h = getenv("HOME"); return str_dup(h ? h : ".
 
 struct File { int fd; };
 File *f_open(const char *path, const char *mode) {
-    int fd = open(path, mode[0] == 'w' ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0666);
+    int fd = open(path, mode[0] == 'a' ? O_WRONLY | O_CREAT | O_APPEND : mode[0] == 'w' ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0666);
     if (fd < 0) fail("cannot open %s: %s", path, strerror(errno));
     File *f = malloc(sizeof *f); f->fd = fd; return f;
 }
@@ -560,7 +561,25 @@ static Mutex log_lock =
 #else
     { PTHREAD_MUTEX_INITIALIZER };
 #endif
-void log_to_file(const char *path) { log_file = f_open(path, "w"); }
+static char *log_path;
+bool log_file_open(void) { return log_file != NULL; }
+/* lines are added to the end of the file; calling it again with the same path changes nothing */
+void log_to_file(const char *path) {
+    mutex_lock(&log_lock);
+    if (!log_path || strcmp(log_path, path)) {
+        if (log_file) { f_close(log_file); log_file = NULL; }
+        free(log_path);
+        log_path = strdup(path);
+        Guard g;
+        if (TRY(&g)) {
+            log_file = f_open(path, "a");
+            guard_ok(&g);
+            char t[64]; time_stamp(t, "---- %Y-%m-%d %H:%M:%S ----\n");
+            f_write(log_file, t, strlen(t));
+        } else { free(log_path); log_path = NULL; }
+    }
+    mutex_unlock(&log_lock);
+}
 void log_line(const char *fmt, ...) {
     char text[4096];
     va_list a; va_start(a, fmt); vsnprintf(text, sizeof text, fmt, a); va_end(a);

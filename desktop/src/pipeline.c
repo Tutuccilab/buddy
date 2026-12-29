@@ -718,6 +718,7 @@ static int run_step(const PipelineRun *run) {
     log_line("found cfg file %s", run->cfg_file);
     Json *cfg = engine_load_config(run->cfg_file, run->inputdir, run->outputdir);
     Config c = engine_validate(cfg);
+    if (!log_file_open() && c.outputdir && *c.outputdir) { make_dirs(c.outputdir); log_to_file(path_join(c.outputdir, "buddy_log.txt")); }
     StrList todo = {0};
     EnginePlan plan = engine_plan_todo(run->cfg_file, c.inputdir, c.outputdir, step, run->overwrite, &todo);
     log_line("%s", plan.text);
