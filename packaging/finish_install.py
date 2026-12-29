@@ -16,6 +16,7 @@ It can be run again at any time; what is already there is kept.
 import argparse
 import hashlib
 import html
+import http.client
 import io
 import os
 import platform
@@ -49,7 +50,20 @@ def run(*args):
     subprocess.run([str(a) for a in args], check=True)
 
 
+def retry(function, attempts=4):
+    """A dropped connection should not end the installation."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return function()
+        except (OSError, EOFError, http.client.HTTPException, zipfile.BadZipFile) as e:
+            if attempt == attempts:
+                raise
+            print(f"    {e}; trying again ({attempt + 1} of {attempts})", flush=True)
+            time.sleep(5 * attempt)
+
+
 def uv_install(*args):
+    os.environ.setdefault("UV_HTTP_RETRIES", "8")
     run("uv", "pip", "install", "--python", sys.executable, *args)
 
 
@@ -166,8 +180,11 @@ def get_plugin(plugin, update=False):
     if (REPO / ".git").exists() and shutil.which("git"):
         run("git", "clone", PLUGIN_REPO, plugin)
         return
-    with urllib.request.urlopen(f"{PLUGIN_REPO}/archive/refs/heads/main.zip") as r:
-        archive = zipfile.ZipFile(io.BytesIO(r.read()))
+
+    def fetch():
+        with urllib.request.urlopen(f"{PLUGIN_REPO}/archive/refs/heads/main.zip", timeout=60) as r:
+            return zipfile.ZipFile(io.BytesIO(r.read()))
+    archive = retry(fetch)
     unpacked, old = (plugin.with_name(plugin.name + end) for end in ("-download", "-previous"))
     shutil.rmtree(unpacked, ignore_errors=True)
     archive.extractall(unpacked)
@@ -185,8 +202,14 @@ def download(url, path):
     print(f"    {path.name}", flush=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
-    with urllib.request.urlopen(url) as r, open(part, "wb") as f:
-        shutil.copyfileobj(r, f)
+
+    def fetch():
+        with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f)
+            size = r.headers.get("Content-Length")
+            if size and f.tell() != int(size):
+                raise OSError("the connection was lost")
+    retry(fetch)
     part.replace(path)
 
 

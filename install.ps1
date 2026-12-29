@@ -44,6 +44,11 @@ function Select-Folder {
     return $Other
 }
 
+function Wait-Again($Attempt) {     # a dropped connection should not end the installation
+    Write-Host "    That did not work; trying again in $(5 * $Attempt) seconds ($($Attempt + 1) of 4)..."
+    Start-Sleep -Seconds (5 * $Attempt)
+}
+
 function Copy-Version($From, $To, $Previous) {
     # the new version goes next to the old one first; the environment and the downloaded models move over, and the
     # rest of the old version (perhaps with your own notebooks and config files) is kept in $Previous
@@ -98,14 +103,22 @@ try {
         $Tools = Split-Path $Pixi
         New-Item -ItemType Directory -Force $Tools | Out-Null
         $Zip = "$Tools\pixi.zip"
-        Invoke-WebRequest -UseBasicParsing "https://github.com/prefix-dev/pixi/releases/download/v$PixiVersion/pixi-x86_64-pc-windows-msvc.zip" -OutFile $Zip
+        $Url = "https://github.com/prefix-dev/pixi/releases/download/v$PixiVersion/pixi-x86_64-pc-windows-msvc.zip"
+        foreach ($Attempt in 1..4) {
+            try { Invoke-WebRequest -UseBasicParsing $Url -OutFile $Zip; break }
+            catch { if ($Attempt -eq 4) { throw }; Wait-Again $Attempt }
+        }
         if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne $PixiSha256) { Remove-Item $Zip; throw "The download of pixi is damaged; please try again." }
         Expand-Archive $Zip $Tools -Force
         Remove-Item $Zip
     }
 
     Write-Host "==> Python and Java"
-    & $Pixi install --locked --manifest-path "$App\pixi.toml"
+    foreach ($Attempt in 1..4) {     # pixi stops when the connection drops; what it already has is kept
+        & $Pixi install --locked --manifest-path "$App\pixi.toml"
+        if ($LASTEXITCODE -eq 0) { break }
+        if ($Attempt -lt 4) { Wait-Again $Attempt }
+    }
     if ($LASTEXITCODE -ne 0) { throw "Making the environment failed (see the lines above)." }
     $Options += "--napari-buddy", $NapariBuddyPath
     if ($CPU) { $Options += "--cpu" }

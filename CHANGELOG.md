@@ -12,6 +12,7 @@
   pip, and PyTorch is no longer downloaded twice on Windows), stop with a clear message when a step fails, and
   download napari-buddy when it is missing.
 - The installers warn when there is an NVIDIA card that PyTorch cannot use (buddy then silently ran on the processor).
+- The installers try again by themselves when the connection drops, and PyTorch continues where its download stopped.
 - For work on the code: `pixi run buddy`, `pixi run test`, `pixi run notebook` (`pixi.toml`).
 - `python -m buddy` opens napari with the buddy pipeline panel.
 - Fixed: with `"remove_edge_cells": true` the DIC -> fluorescence shift of step 3 could be several px off. It was found
