@@ -9,4 +9,7 @@ const char *cuda_name(void);                /* e.g. "NVIDIA GeForce RTX 3060" */
 const char *cuda_problem(void);             /* why there is no card, for the log */
 bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out);    /* false: use the processor instead */
 void cuda_net_free(Net *net);
+int cuda_conv_variants(void);                /* the convolution kernels, for buddy --gpu-timing */
+const char *cuda_conv_name(int variant);
+void cuda_measure(int variant, int work_log2, double *seconds_per_op);
 #endif

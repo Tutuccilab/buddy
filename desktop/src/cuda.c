@@ -95,8 +95,15 @@ static const char *error_name(int r) {
 }
 
 /* ================================================================================================= state */
-#define WORK_PER_LAUNCH ((i64)1 << 27)      /* multiplications in one launch of the convolution. Windows resets the driver
-                                               when one launch keeps the card busy for 2 seconds: long work is cut up. */
+/* Multiplications in one launch of the convolution. Windows resets the driver when one launch keeps the card busy for
+   2 seconds, so long work is cut up; but a launch must be large enough to keep all of the card busy (2^27, as it was
+   at first, gives a launch of a dozen blocks, which leaves most of a big card idle). */
+static i64 work_per_launch = (i64)1 << 32;
+static int conv_variant;                    /* which of the convolution kernels is used (see cuda_kernels.c) */
+static const struct { int kernel, group; const char *name; } CONV[] = {
+    { CUDA_k_conv, 8, "8 channels per thread, by tile" }, { CUDA_k_conv_g, 8, "8 channels per thread, by group" },
+    { CUDA_k_conv16, 16, "16 channels per thread, by tile" }, { CUDA_k_conv16_g, 16, "16 channels per thread, by group" } };
+static double *op_seconds;                  /* when set: time per operation of the network is added here (cuda_measure) */
 static struct {
     Mutex *lock;                    /* one thread at a time uses the card */
     volatile int making_lock;
@@ -281,7 +288,7 @@ static int upload_weights(Net *net) {
     net->gpu = (void *)S.session;                           /* from here on cuda_net_free has something to free */
     for (int i = 0; i < net->n; i++) {
         Op *o = &net->v[i];
-        size_t ci = (size_t)o->ci, co = (size_t)o->co, cop = (co + CUDA_COG - 1) / CUDA_COG * CUDA_COG, rows = (size_t)(o->k * o->k) * ci;
+        size_t ci = (size_t)o->ci, co = (size_t)o->co, cop = (co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD, rows = (size_t)(o->k * o->k) * ci;
         int r = 0;
         if (o->kind == OP_AFFINE) { r = upload(&o->gpu[0], o->w, ci); if (!r) r = upload(&o->gpu[1], o->b, ci); }
         else if (o->kind == OP_LINEAR) { r = upload(&o->gpu[0], o->w, co * ci); if (!r) r = upload(&o->gpu[1], o->b, co); }
@@ -324,7 +331,7 @@ typedef struct { int h[256], w[256], last[256]; size_t peak; bool large; } Plan;
 /* number of threads one image needs for an operation with output size H x W */
 static i64 threads_for(const Op *o, int H, int W) {
     switch (o->kind) {
-    case OP_CONV: return (i64)((H + 1) / 2) * ((W + 1) / 2) * ((o->co + CUDA_COG - 1) / CUDA_COG);
+    case OP_CONV: return (i64)((H + 1) / 2) * ((W + 1) / 2) * ((o->co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD / CONV[conv_variant].group);
     case OP_MEAN: return o->ci;
     case OP_LINEAR: return o->co;
     default: return (i64)H * W * o->co;
@@ -371,11 +378,21 @@ static int run_op(const Op *o, Blocks *m, const Plan *p, int images, Block out) 
                { p->h[o->in], p->w[o->in], H, W, o->ci, o->co, o->k, o->stride, (o->relu ? CUDA_RELU : 0) | (o->mirror ? CUDA_MIRROR : 0), 0, 0 } };
     i64 threads = threads_for(o, H, W);
     if ((unsigned)o->kind >= (unsigned)COUNT(kernels)) return note(-1, "unknown operation(");
-    if (o->kind == OP_CONV) {                               /* image after image, in pieces that do not take long */
-        i64 each = (i64)4 * CUDA_COG * o->k * o->k * o->ci, step = MAX(WORK_PER_LAUNCH / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
-        for (int j = 0; j < images; j++) {
+    if (o->kind == OP_CONV) {                               /* in pieces that do not take long: several images, or part of one */
+        int kernel = CONV[conv_variant].kernel;
+        i64 each = (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(work_per_launch / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
+        int together = (int)MIN(step / MAX(threads, 1), 65535);
+        for (int j = 0; j < images; ) {
             a.v[A_IMAGE] = j;
-            for (i64 first = 0; first < threads; first += step) { int r = launch(CUDA_k_conv, &a, first, MIN(step, threads - first), 1); if (r) return r; }
+            if (together >= 1) {
+                int m = MIN(together, images - j);
+                int r = launch(kernel, &a, 0, threads, m);
+                if (r) return r;
+                j += m;
+                continue;
+            }
+            for (i64 first = 0; first < threads; first += step) { int r = launch(kernel, &a, first, MIN(step, threads - first), 1); if (r) return r; }
+            j++;
         }
         return 0;
     }
@@ -406,11 +423,13 @@ static int run_images(Net *net, const float *input, int first, int images, const
         bool same = in_place(o, i, p->last);
         Block b = m->map[o->in];
         if (!same && (r = block_get(m, n * (size_t)p->h[o->out] * (size_t)p->w[o->out] * (size_t)o->co * 4, &b)) != 0) return r;
+        double tic = op_seconds ? now() : 0;
         r = run_op(o, m, p, images, b);
         if (same) m->map[o->in].p = 0;
         m->map[o->out] = b;
         if (r) return r;
         CU(cuCtxSynchronize());                             /* an error of the card shows here; also nothing is freed while in use */
+        if (op_seconds) op_seconds[i] += now() - tic;
         if (p->last[o->in] == i) block_put(m, &m->map[o->in]);
         if (o->in2 >= 0 && p->last[o->in2] == i) block_put(m, &m->map[o->in2]);
     }
@@ -474,6 +493,19 @@ done:
     if (r) for (int i = 0; i < net->n_out; i++) { mem_free(out[i].v); out[i].v = NULL; }
     if (r == STOPPED) fail("stopped");
     return r == 0;
+}
+
+/* ================================================================================================= measuring */
+int cuda_conv_variants(void) { return COUNT(CONV); }
+const char *cuda_conv_name(int v) { return CONV[v].name; }
+/* For buddy --gpu-timing: the kernel and the size of a launch for the runs that follow (variant < 0, work_log2 < 1: as
+   it was), and where the time per operation is added up (NULL: not measured). Not while networks are running. */
+void cuda_measure(int variant, int work_log2, double *seconds_per_op) {
+    lock();
+    if (variant >= 0 && variant < COUNT(CONV)) conv_variant = variant;
+    if (work_log2 >= 1 && work_log2 < 62) work_per_launch = (i64)1 << work_log2;
+    op_seconds = seconds_per_op;
+    unlock();
 }
 
 /* ================================================================================================= test at the start */

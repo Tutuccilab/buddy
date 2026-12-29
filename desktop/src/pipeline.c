@@ -237,7 +237,7 @@ char *find_weights(const char *file, const char *extra_dir, const char *url) {
         if (TRY(&g)) {
             char *dir = path_dir(target), *part = str_fmt("%s.part", target);
             make_dirs(dir);
-            log_line("downloading %s (once): %s", file, url);
+            log_line("%s was not found in %s%s%s: downloading it (once) from %s", file, dirs[0], dirs[3] ? " or " : "", dirs[3] ? dirs[3] : "", url);
             const char *argv[] = { "curl", "-L", "--fail", "--silent", "--show-error", "-o", part, url, NULL };
             int code = run_command(argv);
             if (code == 0 && file_exists(part) && file_size(part) > 1000000) ok = file_rename(part, target);
@@ -792,6 +792,7 @@ static int run_step(const PipelineRun *run) {
         est.phase[1].prior = prior_seconds(c.outputdir, b, 2);
         if (est.phase[0].prior <= 0) est.phase[0].prior = 80;
         if (est.phase[1].prior <= 0) est.phase[1].prior = 20;
+        log_line("spot detection and decomposition run on the processor%s", json_true(json_get(c.flat, "gpu_spot_detection"), false) ? " (gpu_spot_detection is true, but only Python buddy uses the graphics card for the spot steps)" : "");
         if (json_true(json_get(c.bud, "enabled"), false)) {
             gpu_setup(&c);
             emit(ENGINE_WAITING, -1, "Spots: loading the bud model");

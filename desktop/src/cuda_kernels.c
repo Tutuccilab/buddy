@@ -151,65 +151,74 @@ KERNEL void k_linear(CUDA_PARAMS) {
 
 /* k x k convolution with stride, padding k / 2 (zero or mirrored), bias and relu.
 
-   One thread computes 2 x 2 neighbouring pixels of the output for CUDA_COG neighbouring output channels: 32 sums that
-   stay in registers, so that every value it loads is used several times. Thread number = (tile of 2 x 2 pixels) *
-   groups + group of channels: the threads next to each other read the same input and neighbouring weights.
+   One thread computes 2 x 2 neighbouring pixels of the output for G neighbouring output channels: 4 G sums that stay
+   in registers, so that every value it loads is used several times. There are four variants of the same sums, with
+   the same result; which one is the fastest depends on the card (buddy --gpu-timing measures them):
 
-   wt is [k][k][ci][cop], cop = co rounded up to a multiple of CUDA_COG, the added weights 0 (cuda.c lays it out so).
+     k_conv, k_conv16      G = 8 or 16. Thread number = (tile of 2 x 2 pixels) * groups + group of channels: threads
+                           next to each other read the same input and neighbouring weights.
+     k_conv_g, k_conv16_g  thread number = group * tiles + tile: threads next to each other read the same weights and
+                           neighbouring input.
+
+   wt is [k][k][ci][cop], cop = co rounded up to a multiple of CUDA_COPAD, the added weights 0 (cuda.c lays it out so).
    At the right and lower edge of an odd-sized output the tile hangs over: those pixels are computed like their
    neighbour and not stored. */
-KERNEL void k_conv(CUDA_PARAMS) {
-    INDEX;
-    UNUSED(y);
-    enum { G = CUDA_COG };
-    int cop = (co + G - 1) / G * G, groups = cop / G, TW = (W + 1) / 2, TH = (H + 1) / 2;
-    if (idx < 0 || (i64)idx >= (i64)TH * TW * groups) return;
-    int g = idx % groups, tile = idx / groups, tx = tile % TW, ty = tile / TW, p = k / 2;
-    int oy[2] = { ty * 2, ty * 2 + 1 < H ? ty * 2 + 1 : H - 1 }, ox[2] = { tx * 2, tx * 2 + 1 < W ? tx * 2 + 1 : W - 1 };
-    const float *xin = x + img * h * w * ci;
-    float a[4][G];
-    for (int j = 0; j < 4; j++) for (int q = 0; q < G; q++) a[j][q] = 0;
-    for (int ky = 0; ky < k; ky++) {
-        int iy[2], vy[2];
-        for (int r = 0; r < 2; r++) {
-            int v = oy[r] * stride - p + ky;
-            if (flags & CUDA_MIRROR) v = mirror(v, h);
-            vy[r] = v >= 0 && v < h;
-            iy[r] = vy[r] ? v : 0;
-        }
-        for (int kx = 0; kx < k; kx++) {
-            const float *s[4];
-            int ok[4];
-            for (int r = 0; r < 2; r++) for (int e = 0; e < 2; e++) {
-                int v = ox[e] * stride - p + kx;
-                if (flags & CUDA_MIRROR) v = mirror(v, w);
-                int vx = v >= 0 && v < w;
-                ok[r * 2 + e] = vy[r] && vx;
-                s[r * 2 + e] = xin + ((i64)iy[r] * w + (vx ? v : 0)) * ci;
-            }
-            const float *m = wt + (i64)(ky * k + kx) * ci * cop + g * G;
-            if (ok[0] && ok[1] && ok[2] && ok[3]) {
-                for (int c = 0; c < ci; c++, m += cop) {
-                    float v0 = s[0][c], v1 = s[1][c], v2 = s[2][c], v3 = s[3][c];
-                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; }
-                }
-            } else {                                               /* at the border: pixels outside count as 0 */
-                for (int c = 0; c < ci; c++, m += cop) {
-                    float v0 = ok[0] ? s[0][c] : 0, v1 = ok[1] ? s[1][c] : 0, v2 = ok[2] ? s[2][c] : 0, v3 = ok[3] ? s[3][c] : 0;
-                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; }
-                }
-            }
-        }
-    }
-    float *o = out + img * H * W * co;
-#define STORE(j, r, e) \
+#define CONV_KERNEL(name, G, BY_GROUP) \
+KERNEL void name(CUDA_PARAMS) { \
+    INDEX; \
+    UNUSED(y); \
+    int cop = (co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD, groups = cop / G, TW = (W + 1) / 2, TH = (H + 1) / 2; \
+    if (idx < 0 || (i64)idx >= (i64)TH * TW * groups) return; \
+    int g = BY_GROUP ? idx / (TH * TW) : idx % groups, tile = BY_GROUP ? idx % (TH * TW) : idx / groups, tx = tile % TW, ty = tile / TW, p = k / 2; \
+    if (g * G >= co) return;                                   /* a group of added channels only */ \
+    int oy[2] = { ty * 2, ty * 2 + 1 < H ? ty * 2 + 1 : H - 1 }, ox[2] = { tx * 2, tx * 2 + 1 < W ? tx * 2 + 1 : W - 1 }; \
+    const float *xin = x + img * h * w * ci; \
+    float a[4][G]; \
+    for (int j = 0; j < 4; j++) for (int q = 0; q < G; q++) a[j][q] = 0; \
+    for (int ky = 0; ky < k; ky++) { \
+        int iy[2], vy[2]; \
+        for (int r = 0; r < 2; r++) { \
+            int v = oy[r] * stride - p + ky; \
+            if (flags & CUDA_MIRROR) v = mirror(v, h); \
+            vy[r] = v >= 0 && v < h; \
+            iy[r] = vy[r] ? v : 0; \
+        } \
+        for (int kx = 0; kx < k; kx++) { \
+            const float *s[4]; \
+            int ok[4]; \
+            for (int r = 0; r < 2; r++) for (int e = 0; e < 2; e++) { \
+                int v = ox[e] * stride - p + kx; \
+                if (flags & CUDA_MIRROR) v = mirror(v, w); \
+                int vx = v >= 0 && v < w; \
+                ok[r * 2 + e] = vy[r] && vx; \
+                s[r * 2 + e] = xin + ((i64)iy[r] * w + (vx ? v : 0)) * ci; \
+            } \
+            const float *m = wt + (i64)(ky * k + kx) * ci * cop + g * G; \
+            if (ok[0] && ok[1] && ok[2] && ok[3]) { \
+                for (int c = 0; c < ci; c++, m += cop) { \
+                    float v0 = s[0][c], v1 = s[1][c], v2 = s[2][c], v3 = s[3][c]; \
+                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; } \
+                } \
+            } else {                                               /* at the border: pixels outside count as 0 */ \
+                for (int c = 0; c < ci; c++, m += cop) { \
+                    float v0 = ok[0] ? s[0][c] : 0, v1 = ok[1] ? s[1][c] : 0, v2 = ok[2] ? s[2][c] : 0, v3 = ok[3] ? s[3][c] : 0; \
+                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; } \
+                } \
+            } \
+        } \
+    } \
+    float *o = out + img * H * W * co; \
+    CONV_STORE(G, 0, 0, 0) CONV_STORE(G, 1, 0, 1) CONV_STORE(G, 2, 1, 0) CONV_STORE(G, 3, 1, 1) \
+}
+#define CONV_STORE(G, j, r, e) \
     if (ty * 2 + r < H && tx * 2 + e < W) { \
         float *d = o + ((i64)(ty * 2 + r) * W + (tx * 2 + e)) * co + g * G; \
         for (int q = 0; q < G && g * G + q < co; q++) { float v = a[j][q] + b[g * G + q]; d[q] = (flags & CUDA_RELU) && !(v > 0) ? 0 : v; } \
     }
-    STORE(0, 0, 0) STORE(1, 0, 1) STORE(2, 1, 0) STORE(3, 1, 1)
-#undef STORE
-}
+CONV_KERNEL(k_conv, 8, 0)
+CONV_KERNEL(k_conv_g, 8, 1)
+CONV_KERNEL(k_conv16, 16, 0)
+CONV_KERNEL(k_conv16_g, 16, 1)
 #else
 typedef int cuda_kernels_not_used_here;
 #endif
