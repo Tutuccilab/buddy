@@ -108,7 +108,7 @@ static const char PARAMETER_DEFAULTS[] =
     "{\"scale\": null, \"spot_radius\": null, \"sigma\": null, \"patch_size\": [200, 200], "
     "\"decomposition\": {\"alpha\": 0.5, \"beta\": 2, \"gamma\": 1}, \"organism\": \"S.cerevisiae\", \"min_size\": 10, "
     "\"nuclei_min_size\": 10, \"min_cell_area\": 20, \"expand_px\": 0, \"remove_edge_cells\": false, \"use_gpu\": true, "
-    "\"gpu_spot_detection\": true, \"dic_channel\": \"DIC\", \"tiff_axes\": null, \"alignment_masks\": \"cleaned\"}";
+    "\"gpu_spot_detection\": true, \"dic_channel\": \"DIC\", \"tiff_axes\": null, \"alignment_masks\": \"with_edge_cells\"}";
 static const char CHANNEL_DEFAULTS[] = "{\"filter\": null, \"mrna\": null, \"threshold\": null, \"colormap\": \"gray\", \"tiff_channel\": null}";
 static const char SEGMENTATION_FILE_DEFAULTS[] =
     "{\"organism\": \"S.cerevisiae\", \"cell_model\": \"cyto2_omni\", \"nucleus_model\": \"nuclei\", \"tile\": false, \"min_size\": 10, "
