@@ -278,36 +278,58 @@ static bool card_run(Glint *g, const float *in, int tiles, int d, int h, int w, 
 
 /* ================================================================================================= normalisation */
 static int symmetric(int i, int n) { i %= 2 * n; if (i < 0) i += 2 * n; return i >= n ? 2 * n - 1 - i : i; }     /* ... 1 0 | 0 1 2 ... */
-static float median49(float *v) {
-    int lo = 0, hi = 48, k = 24;
-    while (lo < hi) {
-        float p = v[k];
-        int i = lo, j = hi;
-        while (i <= j) {
-            while (v[i] < p) i++;
-            while (v[j] > p) j--;
-            if (i <= j) { float t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; }
-        }
-        if (j < k) lo = i;
-        if (k < i) hi = j;
+/* The median of 49 values, for LANES pixels at a time: of 26 values neither the smallest nor the largest can be the
+   median, so both go and the next value comes in, until three are left. */
+enum { LANES = 8 };
+typedef float Lanes __attribute__((vector_size(LANES * sizeof(float))));
+typedef i32 Mask __attribute__((vector_size(LANES * sizeof(float))));
+static inline __attribute__((always_inline)) void order(Lanes *a, Lanes *b) {         /* the smaller to a, the larger to b */
+    Mask u = (Mask)*a, v = (Mask)*b, less = *a < *b;
+    *a = (Lanes)((u & less) | (v & ~less)); *b = (Lanes)((v & less) | (u & ~less));
+}
+static inline __attribute__((always_inline)) void median49(Lanes v[49], float *out, int n) {
+    for (int k = 26, next = 26; ; k--) {
+        for (int i = 0; i < k / 2; i++) order(&v[i], &v[k - 1 - i]);
+        for (int i = 1; i <= (k - 1) / 2; i++) order(&v[0], &v[i]);
+        for (int i = k / 2; i < k - 1; i++) order(&v[i], &v[k - 1]);
+        if (k == 3) break;
+        v[0] = v[next++];
     }
-    return v[k];
+    memcpy(out, &v[1], (size_t)n * sizeof(float));
 }
 typedef struct { Arr in, out; float kernel[33]; } Norm;
-static void normalise_plane(void *ctx, int z) {
-    const Norm *n = ctx;
+/* out = the sum of k[t] * r[t], term by term in this order (the result does not depend on the number of values done at a time) */
+static inline __attribute__((always_inline)) void sum33(float *out, const float *const r[33], const float *k, int w) {
+    int x = 0;
+    for (; x + 4 * LANES <= w; x += 4 * LANES) {
+        Lanes s[4] = {{ 0 }}, q[4];
+        for (int t = 0; t < 33; t++) { memcpy(q, r[t] + x, sizeof q); float f = k[t]; s[0] += f * q[0]; s[1] += f * q[1]; s[2] += f * q[2]; s[3] += f * q[3]; }
+        memcpy(out + x, s, sizeof s);
+    }
+    for (; x < w; x++) { float s = 0; for (int t = 0; t < 33; t++) s += k[t] * r[t][x]; out[x] = s; }
+}
+static inline __attribute__((always_inline)) void normalise(const Norm *n, int z) {
     int H = n->in.h, W = n->in.w, h = (H + 3) / 4, w = (W + 3) / 4;
     const u16 *s = arr_plane(n->in, z);
     float *a = arr_plane(n->out, z), *lo = NEW_RAW(float, h * w), *med = NEW_RAW(float, h * w), *big = NEW_RAW(float, (size_t)H * (size_t)W), *tmp = NEW_RAW(float, (size_t)H * (size_t)W);
     for (size_t i = 0; i < (size_t)H * (size_t)W; i++) { float e = ((float)s[i] - OFFSET) * GAIN; a[i] = 2.0f * sqrtf((e > 0 ? e : 0) + 0.375f + 1.0f); }
     /* background: median of 7 x 7 in the image with every fourth pixel ... */
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) lo[y * w + x] = a[(size_t)(4 * y) * (size_t)W + (size_t)(4 * x)];
-    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-        float v[49];
-        int k = 0;
-        for (int dy = -3; dy <= 3; dy++) { const float *r = lo + symmetric(y + dy, h) * w; for (int dx = -3; dx <= 3; dx++) v[k++] = r[symmetric(x + dx, w)]; }
-        med[y * w + x] = median49(v);
+    float *side = NEW_RAW(float, (w + 6 + LANES) * 7);                             /* the seven rows, with three mirrored pixels at both ends */
+    for (int y = 0; y < h; y++) {
+        for (int k = 0; k < 7; k++) {
+            const float *q = lo + symmetric(y + k - 3, h) * w;
+            float *o = side + k * (w + 6 + LANES);
+            for (int x = -3; x < w + 3; x++) o[x + 3] = q[x >= 0 && x < w ? x : symmetric(x, w)];
+            for (int x = w + 6; x < w + 6 + LANES; x++) o[x] = 0;
+        }
+        for (int x = 0; x < w; x += LANES) {
+            Lanes v[49];
+            for (int k = 0; k < 49; k++) memcpy(&v[k], side + k / 7 * (w + 6 + LANES) + x + k % 7, sizeof v[k]);
+            median49(v, med + y * w + x, MIN(LANES, w - x));
+        }
     }
+    mem_free(side);
     /* ... enlarged ... */
     for (int y = 0; y < H; y++) {
         int y0 = MIN(y / 4, h - 1), y1 = MIN(y0 + 1, h - 1);
@@ -320,29 +342,34 @@ static void normalise_plane(void *ctx, int z) {
         }
     }
     /* ... and smoothed */
-    memset(tmp, 0, (size_t)H * (size_t)W * sizeof(float));
+    const float *r[33];
     for (int y = 0; y < H; y++) {
-        float *o = tmp + (size_t)y * (size_t)W;
-        for (int k = -16; k <= 16; k++) { const float *r = big + (size_t)symmetric(y + k, H) * (size_t)W; float q = n->kernel[k + 16]; for (int x = 0; x < W; x++) o[x] += q * r[x]; }
+        for (int k = 0; k < 33; k++) r[k] = big + (size_t)symmetric(y + k - 16, H) * (size_t)W;
+        sum33(tmp + (size_t)y * (size_t)W, r, n->kernel, W);
     }
     float *wide = NEW_RAW(float, W + 32);
+    for (int k = 0; k < 33; k++) r[k] = wide + k;
     for (int y = 0; y < H; y++) {
-        const float *r = tmp + (size_t)y * (size_t)W;
-        float *o = big + (size_t)y * (size_t)W;
-        for (int x = -16; x < W + 16; x++) wide[x + 16] = r[symmetric(x, W)];
-        memset(o, 0, (size_t)W * sizeof(float));
-        for (int k = 0; k <= 32; k++) { float q = n->kernel[k]; for (int x = 0; x < W; x++) o[x] += q * wide[x + k]; }
+        const float *q = tmp + (size_t)y * (size_t)W;
+        for (int x = -16; x < 0; x++) wide[x + 16] = q[symmetric(x, W)];
+        memcpy(wide + 16, q, (size_t)W * sizeof(float));
+        for (int x = W; x < W + 16; x++) wide[x + 16] = q[symmetric(x, W)];
+        sum33(big + (size_t)y * (size_t)W, r, n->kernel, W);
     }
     for (size_t i = 0; i < (size_t)H * (size_t)W; i++) a[i] -= big[i];
     mem_free(lo); mem_free(med); mem_free(big); mem_free(tmp); mem_free(wide);
 }
+/* the same twice, for processors with and without AVX2; both without merged multiplications and additions, so equal */
+__attribute__((optimize("O3"), target("avx2"))) static void normalise_avx2(void *ctx, int z) { normalise(ctx, z); }
+__attribute__((optimize("O3"))) static void normalise_plane(void *ctx, int z) { normalise(ctx, z); }
 Arr glint_normalise(Arr stack) {
     if (stack.type != U16) fail("Glint needs 16-bit images");
     Norm n = { stack, arr_new(F32, stack.d, stack.h, stack.w), { 0 } };
     double k[33], sum = 0, sigma = 31 / 8.0;
     for (int i = 0; i < 33; i++) sum += k[i] = exp(-0.5 * ((i - 16) / sigma) * ((i - 16) / sigma));
     for (int i = 0; i < 33; i++) n.kernel[i] = (float)(k[i] / sum);
-    parallel_for(stack.d, normalise_plane, &n);
+    __builtin_cpu_init();
+    parallel_for(stack.d, __builtin_cpu_supports("avx2") ? normalise_avx2 : normalise_plane, &n);
     return n.out;
 }
 
