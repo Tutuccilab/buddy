@@ -708,6 +708,72 @@ static Saving *save_filtered_start(const char *folder, const char *ch, Arr filte
     return saving_start(in2(folder, ch, "_filtered.tif"), filtered);
 }
 
+/* The dense regions of a channel are worked out by a thread of their own while the next channel is read, filtered
+   and searched for spots: that part waits for the graphics card and the disk much of the time. The thread owns the
+   stack, the spots and the names; what it finds goes to the files of the channel only. */
+typedef struct {
+    Arr stack; Table spots; SpotSettings s;
+    char *ch, *file_spots, *file_regions, *file_reference;
+    double seconds;
+    volatile int done;
+    char error[2048];
+} Dense;
+static void dense_thread(void *arg)
+{
+    Dense *j = arg;
+    Guard g;
+    double tic = now();
+    if (TRY(&g)) {
+        Decomposition dc = decompose_spots(j->stack, j->spots, &j->s, false);
+        npy_write(j->file_spots, dc.spots);
+        npy_write(j->file_regions, dc.regions);
+        tiff_write(j->file_reference, dc.reference, NULL);
+        log_line("..channel %s: found %d dense regions, %d decomposed spots (from %d)", j->ch, dc.regions.n, dc.spots.n, j->spots.n);
+        log_line("....seconds: dense regions %.1f (%s)", now() - tic, j->ch);
+        decomposition_free(&dc);
+        guard_ok(&g);
+    } else memcpy(j->error, g.message, sizeof j->error);
+    mem_free(j->stack.p); mem_free(j->spots.v);
+    mem_free(j->ch); mem_free(j->file_spots); mem_free(j->file_regions); mem_free(j->file_reference);
+    j->seconds = now() - tic;
+    j->done = 1;
+}
+/* What the thread will need, still memory of the step. The spots are copied. */
+static Dense *dense_prepare(const char *folder, const char *ch, Arr stack, Table spots, const SpotSettings *s)
+{
+    Dense *j = calloc(1, sizeof *j);                          /* not memory of a TRY block: it outlives an error in the step */
+    if (!j) fail("not enough memory");
+    size_t n = (size_t)spots.n * (size_t)spots.cols;
+    j->spots = (Table){ NEW_RAW(i64, n + 1), spots.n, spots.cols };
+    if (n) memcpy(j->spots.v, spots.v, n * sizeof(i64));
+    j->ch = str_dup(ch);
+    j->file_spots = str_dup(in2(folder, ch, "_decomposed_spots.npy"));
+    j->file_regions = str_dup(in2(folder, ch, "_dense_regions.npy"));
+    j->file_reference = str_dup(in2(folder, ch, "_reference_spot.tif"));
+    j->s = *s;
+    j->stack = stack;
+    return j;
+}
+/* from here on the stack, the spots and the names belong to the thread */
+static void dense_start(Dense *j)
+{
+    if (!j) return;
+    mem_disown(j->stack.p); mem_disown(j->spots.v);
+    mem_disown(j->ch); mem_disown(j->file_spots); mem_disown(j->file_regions); mem_disown(j->file_reference);
+    thread_start(dense_thread, j);
+}
+static double dense_wait(Dense *j)                            /* the seconds it took; an error of the thread ends the step here */
+{
+    if (!j) return 0;
+    while (!j->done) sleep_ms(1);
+    char text[2048];
+    memcpy(text, j->error, sizeof text);
+    double seconds = j->seconds;
+    free(j);
+    if (text[0]) fail("%s", text);
+    return seconds;
+}
+
 /* spots_image: in-focus planes, background filter, detection, dense regions, alignment */
 static void spots_image(const Config *c, Image *im) {
     const char *folder = im->folder;
@@ -732,9 +798,11 @@ static void spots_image(const Config *c, Image *im) {
     arr_free(&mask);
     if (uses_glint(c)) { spots_image_glint(c, im, &s, py, px, patch); return; }
 
-    /* one channel after the other, so that only one stack is in memory; the times are added up per stage as Python reports them */
+    /* one channel after the other; the times are added up per stage as Python reports them */
     double t_detect = 0, t_decompose = 0;
     struct { i64 *v; int n, cap; } all = {0};                 /* z, y, x of the spots of all channels, for the alignment */
+    Dense *dense = NULL, *waiting = NULL;                     /* dense regions: running, and prepared for the next start */
+    Saving *saved = NULL;
     for (int k = 0; k < channels.n; k++) {
         const char *ch = channels.v[k];
         const Json *cfg_ch = json_get(c->channels, ch);
@@ -748,6 +816,10 @@ static void spots_image(const Config *c, Image *im) {
         report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
         Focus f = find_focus(stack, py, px, (int)patch[0], (int)patch[1]);
         focus_record(r, ch, &f);
+        /* The dense regions of the channel before start now: reading and the focus need all cores themselves, the
+           filters that follow wait for the graphics card much of the time. Two stacks are in memory at most. */
+        dense_start(waiting);
+        dense = waiting; waiting = NULL;
 
         report(im->stem, str_fmt("background filter (%s)", ch));
         double t_focus = now() - tic, tic2 = now();
@@ -774,20 +846,24 @@ static void spots_image(const Config *c, Image *im) {
         for (int i = 0; i < d.spots.n; i++) for (int q = 0; q < 3; q++) PUSH(all, d.spots.v[(size_t)i * (size_t)d.spots.cols + (size_t)q]);
         t_detect += now() - tic;
 
-        tic = now();
-        decompose_channel(im, ch, stack, d.spots, &s, r);
-        t_decompose += now() - tic;
-        saving_wait(saving);                                  /* an error in writing the filtered stack ends the step here */
-        log_line("....seconds: dense regions %.1f", now() - tic);
+        report(im->stem, str_fmt("decomposing dense spots (%s)", ch));
+        json_set(r, "decomposition_backend", json_str("cpu (C)"));
+        t_decompose += dense_wait(dense); dense = NULL;       /* of the channel before: an error there ends the step here */
+        saving_wait(saved);
+        saved = saving;
+        waiting = dense_prepare(folder, ch, stack, d.spots, &s);
         detection_free(&d);
         focus_free(&f);
-        arr_free(&stack);
     }
+    dense_start(waiting);                                     /* the last channel: beside the alignment */
+    dense = waiting;
     set_time(im, "03-detect-spots", t_detect);
     set_time(im, "04-decompose-spots", t_decompose);
 
     align_spots(c, im, (Table){ all.v, all.n / 3, 3 }, NULL);
     mem_free(all.v);
+    set_time(im, "04-decompose-spots", t_decompose + dense_wait(dense));
+    saving_wait(saved);
     spots_finish(c, im);
 }
 
