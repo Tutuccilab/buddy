@@ -19,6 +19,16 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "buddy runs on Linux (x86_64), Macs with Apple Silicon and Windows, not on $(uname -s) $(uname -m)." >&2; exit 1 ;;
 esac
 
+retry() {     # a dropped connection should not end the installation
+    local attempt
+    for attempt in 1 2 3; do
+        if "$@"; then return 0; fi
+        echo "    That did not work; trying again in $((5 * attempt)) seconds ($((attempt + 1)) of 4)..."
+        sleep $((5 * attempt))
+    done
+    "$@"
+}
+
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FOLDER="${HOME}/buddy-app"
 [ -e "$(dirname "${SOURCE}")/installed-by-buddy.txt" ] && FOLDER="$(dirname "${SOURCE}")"     # started from an installed copy
@@ -84,7 +94,8 @@ if [ ! -x "${PIXI}" ]; then
     echo "==> Downloading pixi ${PIXI_VERSION}"
     mkdir -p "$(dirname "${PIXI}")"
     URL="https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VERSION}/${PIXI_FILE}.tar.gz"
-    if command -v curl >/dev/null 2>&1; then curl -fsSL -o "${PIXI}.tar.gz" "${URL}"; else wget -q -O "${PIXI}.tar.gz" "${URL}"; fi
+    if command -v curl >/dev/null 2>&1; then retry curl -fsSL -o "${PIXI}.tar.gz" "${URL}"
+    else retry wget -q -O "${PIXI}.tar.gz" "${URL}"; fi
     if command -v sha256sum >/dev/null 2>&1; then SUM=$(sha256sum "${PIXI}.tar.gz"); else SUM=$(shasum -a 256 "${PIXI}.tar.gz"); fi
     if [ "${SUM%% *}" != "${PIXI_SHA256}" ]; then
         rm "${PIXI}.tar.gz"; echo "The download of pixi is damaged; please try again." >&2; exit 1
@@ -94,7 +105,7 @@ if [ ! -x "${PIXI}" ]; then
 fi
 
 echo "==> Python and Java"
-"${PIXI}" install --locked --manifest-path "${APP}/pixi.toml"
+retry "${PIXI}" install --locked --manifest-path "${APP}/pixi.toml"
 "${PIXI}" run --locked --manifest-path "${APP}/pixi.toml" python "${APP}/packaging/finish_install.py" --napari-buddy "${PLUGIN}" "${OPTIONS[@]}"
 rm -rf "${TMPDIR}"
 
