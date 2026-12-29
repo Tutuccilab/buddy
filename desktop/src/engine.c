@@ -4,6 +4,8 @@
 #include "engine.h"
 #include "pipeline.h"
 #include "spots.h"
+#include "glint.h"
+#include "cuda.h"
 
 static struct { volatile int running; PipelineRun run; char *cfg_file, *inputdir, *outputdir; } E;
 
@@ -55,6 +57,43 @@ EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double rad
     d.maxima = local_maxima(d.log, px);
     if (copied) arr_free(&s);
     return d;
+}
+EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file) {
+    static Glint *net;
+    static char *net_file;
+    if (n < 1 || target < 0 || target >= n) fail("Read an image first.");
+    if (n > 8) fail("Glint: at most 8 spot channels");
+    for (int k = 0; k < n; k++) {
+        if (!stacks[k].p || stacks[k].d < 2) fail("Glint needs the z-stacks of the spot channels: read an image first.");
+        if (stacks[k].d != stacks[0].d || stacks[k].h != stacks[0].h || stacks[k].w != stacks[0].w) fail("Glint: the spot channels do not have the same size.");
+    }
+    char *file = network_file && *network_file ? str_dup(network_file) : find_weights(GLINT_FILE, NULL, NULL);
+    if (!file_exists(file)) fail("The Glint network %s was not found.", file);
+    if (!net || !str_eq(net_file, file)) {
+        glint_free(net);
+        net = NULL;
+        net = glint_load(file);
+        net_file = file;
+    }
+    glint_use_card(cuda_start());
+    Arr norm[8];
+    for (int k = 0; k < n; k++) {
+        bool copied;
+        Arr s = as_u16(stacks[k], &copied);
+        norm[k] = glint_normalise(s);
+        if (copied) arr_free(&s);
+        check_cancel();
+    }
+    GlintPeaks found = glint_candidates(net, norm, n, target, NULL, NULL);
+    glint_rest();
+    for (int k = 0; k < n; k++) arr_free(&norm[k]);
+    EngineGlint out = {0};
+    out.cut = glint_valley(&found, NULL, stacks[0].h, stacks[0].w, &out.candidates);
+    out.no_valley = out.cut == GLINT_NO_VALLEY;
+    out.on_card = found.tiles_card > 0;
+    out.spots = glint_spots(&found, out.cut, stacks[0].d, stacks[0].h, stacks[0].w);
+    mem_free(found.v);
+    return out;
 }
 EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3], const double radius_nm[3], double alpha, double beta, double gamma) {
     bool copied;

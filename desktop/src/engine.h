@@ -83,6 +83,11 @@ Arr engine_filter(Arr stack, const double sigma[3]);                            
 typedef struct { Arr log, maxima; } EngineDetect;                                   /* LoG-filtered stack (type of the input), local maxima (U8, 0 / 1) */
 EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double radius_nm[3]);
 Table engine_threshold(Arr log, Arr maxima, double threshold);                      /* spots: z, y, x, LoG value (quick) */
+/* Glint on the stacks of all spot channels of one image (same size); the spots of stacks[target]: z, y, x. The cut is
+   set by all candidates of the image (the pipeline uses those inside the cells). network_file NULL or "": the one in
+   the models folder. On the graphics card when there is one. */
+typedef struct { Table spots; double cut; bool no_valley, on_card; int candidates; } EngineGlint;
+EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file);
 typedef struct { Table spots, regions; } EngineDecompose;                           /* spots: z, y, x; dense regions: z, y, x, nb_rna, area */
 EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3], const double radius_nm[3],
                                  double alpha, double beta, double gamma);

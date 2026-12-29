@@ -11,6 +11,7 @@ static struct {
     char vsi[2048], dic[2048], status[900];
     bool bad, started;
     int image, points;                          /* the chosen layers (index in the lists below) */
+    int detector;                               /* Detect: 0 = threshold, 1 = Glint */
     double sigma_z, sigma_yx, threshold, scale_z, scale_yx, radius_z, radius_yx, threshold2, alpha, beta, gamma;
     Meta meta[24];
     int metas;
@@ -264,6 +265,7 @@ static void detect_done(void *ctx, const char *error) {
     char *log_name = str_fmt("%s LoG filtered", j->channel), *max_name = str_fmt("%s local maxima", j->channel);
     char *name = str_fmt("%s spots detected thr=%g", j->channel, j->threshold);
     drop_layer(log_name); drop_layer(max_name);
+    { char *glint = str_fmt("%s spots detected (Glint)", j->channel); drop_layer(glint); mem_free(glint); }
     for (int i = v->layers.n - 1; i >= 0; i--) {              /* spots of an earlier run of this channel */
         char *prefix = str_fmt("%s spots detected thr=", j->channel);
         if (str_starts(v->layers.v[i]->name, prefix)) viewer_remove(v, v->layers.v[i]);
@@ -286,13 +288,71 @@ static void detect_done(void *ctx, const char *error) {
     mem_free(log_name); mem_free(max_name); mem_free(name); mem_free(j->spots.v);
     free(j);
 }
+/* Glint: the network sees the raw stack of the channel and those of the other spot channels */
+typedef struct { Arr in[8]; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; } GlintJob;
+static void glint_work(void *ctx) { GlintJob *j = ctx; j->out = engine_glint(j->in, j->n, j->target, NULL); }
+static void glint_done(void *ctx, const char *error) {
+    GlintJob *j = ctx;
+    if (error) { set_status(true, "%.800s", error); app_error("Glint", error); free(j); return; }
+    Viewer *v = A.viewer;
+    char *name = str_fmt("%s spots detected (Glint)", j->channel), *prefix = str_fmt("%s spots detected thr=", j->channel);
+    for (int i = v->layers.n - 1; i >= 0; i--) if (str_starts(v->layers.v[i]->name, prefix)) viewer_remove(v, v->layers.v[i]);   /* of the threshold */
+    spots_layer(name, j->channel, j->out.spots, SYM_DISC, 10);
+    Meta *m = meta_of(j->channel);
+    m->threshold = j->out.cut;
+    memcpy(m->scale, j->scale, sizeof m->scale);
+    memcpy(m->radius, j->radius, sizeof m->radius);
+    if (j->out.no_valley) set_status(true, "Glint found no clear gap between spots and background in %s, so it kept almost nothing (%d spots). Look at this channel by eye.", j->channel, j->out.spots.n);
+    else set_status(false, "Glint found %d spot(s) in %s, cut %.3f set by the %d candidates of this image (%s).", j->out.spots.n, j->channel, j->out.cut,
+                    j->out.candidates, j->out.on_card ? "graphics card" : "processor");
+    mem_free(name); mem_free(prefix); mem_free(j->out.spots.v);
+    free(j);
+}
+/* the raw stacks of the spot channels (Read image puts them in the group "raw"; DAPI is not a spot channel) */
+static bool glint_inputs(GlintJob *j, const char *channel) {
+    Viewer *v = A.viewer;
+    j->n = 0; j->target = -1;
+    for (int i = v->layers.n - 1; i >= 0; i--) {
+        Layer *l = v->layers.v[i];
+        if (l->kind != LAYER_IMAGE || l->data.d < 2 || !str_eq(l->group, "raw") || str_eq(l->name, "DAPI")) continue;
+        if (j->n == COUNT(j->in)) return false;
+        if (str_eq(l->name, channel)) j->target = j->n;
+        j->in[j->n++] = l->data;
+    }
+    return j->target >= 0;
+}
+static void detect_glint(Rect *col, Layer *l) {
+    Rect row = cut_top(col, ROW);
+    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
+        GlintJob *j = calloc(1, sizeof *j);
+        snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
+        j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
+        j->radius[0] = N.radius_z; j->radius[1] = j->radius[2] = N.radius_yx;
+        if (str_eq(j->channel, "DAPI")) { set_status(true, "DAPI is not a spot channel: choose a FISH channel."); free(j); }
+        else if (!glint_inputs(j, j->channel)) { set_status(true, "Glint needs the raw z-stacks of the spot channels: read the image again (Read image tab) and do not remove its channels."); free(j); }
+        else app_job("Glint is looking for spots\xe2\x80\xa6", glint_work, glint_done, j);
+    }
+    cut_top(col, GAP);
+    row = cut_top(col, ROW);
+    if (ui_button(row, "Use Glint in the pipeline (write to the config)", !busy() ? 0 : UI_DISABLED)) write_config("detector", "spots", "detector", json_str("network"));
+    cut_top(col, GAP);
+    app_note(col, "Glint is slower than the threshold (a full image can take a minute here, longer without a graphics card), and its spot counts for SRL1 "
+             "are not confirmed yet. The threshold is the standard.", true);
+    app_note(col, "Glint works on the raw channel, whichever layer of it is chosen, and looks at the other spot channels too. It sets its own cut, so "
+             "threshold and spot radius are not used; it was trained on voxels of 200 x 65 x 65 nm. Here the cut comes from all candidates of the "
+             "image; the pipeline uses those inside the cells, so its counts can differ a little. Gives the layer \"<channel> spots detected (Glint)\".", false);
+}
 static void write_threshold(const char *channel, double threshold) {
     char *block = str_fmt("channels/%s", channel);
     write_config("threshold", block, "threshold", json_int((double)(i64)threshold));
     mem_free(block);
 }
 static void detect_tab(Rect *col) {
+    static const char *const DETECTORS[] = { "threshold per channel", "Glint (no threshold)" };
+    Rect choice = app_field(col, "detector");
+    ui_combo(choice, "detector", DETECTORS, 2, &N.detector, 0);
     Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.image);
+    if (N.detector == 1) { detect_glint(col, l); return; }
     slider_row(col, "threshold", "Spots are the local maxima of the LoG-filtered image above this value", &N.threshold, 0, 200, 1, 0);
     slider_row(col, "scale z", "Size of a voxel along z in nm", &N.scale_z, 0, 2000, 5, 1);
     slider_row(col, "scale yx", "Size of a pixel in nm", &N.scale_yx, 0, 2000, 5, 1);

@@ -107,6 +107,10 @@ EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double rad
     (void)stack; (void)scale_nm; (void)radius_nm;
     fail("Spot detection " NOT_YET ".");
 }
+EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file) {
+    (void)stacks; (void)n; (void)target; (void)network_file;
+    fail("Glint " NOT_YET ".");
+}
 EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3], const double radius_nm[3], double alpha, double beta, double gamma) {
     (void)stack; (void)spots; (void)scale_nm; (void)radius_nm; (void)alpha; (void)beta; (void)gamma;
     fail("The decomposition of dense regions " NOT_YET ".");
