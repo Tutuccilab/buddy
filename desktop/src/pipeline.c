@@ -14,6 +14,7 @@
 #include "buds.h"
 #include "spots.h"
 #include "align.h"
+#define EDGE_CELLS_FILE "DIC_masks_align.tif"      /* clean-up without removing the cells at the edge: only for the alignment */
 #include "cuda.h"
 #include "reading.h"
 #include "quant.h"
@@ -391,6 +392,20 @@ static void segment_image(const Config *c, const char *folder) {
     CleanUp cu = { (int)json_num(json_get(c->flat, "min_cell_area"), 20), (int)json_num(json_get(c->flat, "expand_px"), 0),
                    json_true(json_get(c->flat, "remove_edge_cells"), false), 0, 0, 0, 0 };
     log_line("postprocessing masks (min_cell_area=%d, expand_px=%d, remove_edge_cells=%s)", cu.min_cell_area, cu.expand_px, cu.remove_edge_cells ? "True" : "False");
+    /* for the alignment in step 3: the same clean-up with the cells at the edge kept. Their spots are detected too, and
+       without their cells the shift is pulled off. Only written when edge cells are removed. */
+    char *with_edge = in(folder, EDGE_CELLS_FILE);
+    if (cu.remove_edge_cells) {
+        size_t count = (size_t)h * (size_t)w;
+        i32 *cells2 = NEW_RAW(i32, count), *nuclei2 = NEW_RAW(i32, count);
+        memcpy(cells2, cells, count * sizeof(i32)); memcpy(nuclei2, nuclei, count * sizeof(i32));
+        CleanUp keep = cu;
+        keep.remove_edge_cells = false;
+        clean_up_masks(cells2, nuclei2, h, w, &keep);
+        Arr e = labels_arr(cells2, h, w), e2 = arr_to(e, cells_raw.type);
+        tiff_write(with_edge, e2, NULL);
+        arr_free(&e); arr_free(&e2); mem_free(cells2); mem_free(nuclei2);
+    } else if (file_exists(with_edge)) file_delete(with_edge);
     clean_up_masks(cells, nuclei, h, w, &cu);
     log_line("....%d cell(s) without DAPI signal removed, %d smaller than %d px, %d touching the image edge; %d DAPI mask(s) without a cell removed",
              cu.without_dapi, cu.too_small, cu.min_cell_area, cu.edge_cells_removed, cu.nuclei_without_cell);
@@ -542,12 +557,23 @@ static void spots_image(const Config *c, Image *im) {
     double tic = now();
     log_line("aligning DIC / cell masks to detected spots");
     Table spots = { all.v, all.n / 3, 3 };
-    /* "alignment_masks" in the config block "spots": "cleaned" (default, as Python buddy) finds the shift with the cleaned-up
-       cell masks, "all" with every cell Omnipose found */
-    const char *which = json_text(json_get(c->flat, "alignment_masks"), "cleaned");
-    if (!str_eq(which, "cleaned") && !str_eq(which, "all")) fail("config: \"alignment_masks\" is \"%s\", it has to be \"cleaned\" or \"all\"", which);
-    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS),
-                         str_eq(which, "all") ? in(folder, "DIC_masks.tif") : NULL };
+    /* "alignment_masks" in the config block "spots": which cells the shift is found with (the cleaned-up masks are what is moved)
+       "with_edge_cells" (default): the cleaned-up cells and those at the image edge that "remove_edge_cells" took out; the same
+                                    as Python buddy when "remove_edge_cells" is false
+       "cleaned": the cleaned-up cells only, as Python buddy 0.6.0;  "all": every cell Omnipose found */
+    const char *which = json_text(json_get(c->flat, "alignment_masks"), "with_edge_cells");
+    const char *shift_masks = NULL;
+    if (str_eq(which, "all")) shift_masks = in(folder, "DIC_masks.tif");
+    else if (str_eq(which, "with_edge_cells")) {
+        shift_masks = in(folder, EDGE_CELLS_FILE);
+        if (!file_exists(shift_masks)) {
+            shift_masks = NULL;
+            const Json *removed = json_get(json_get(json_get(im->meta, "segmentation"), "postprocess"), "remove_edge_cells");
+            if (json_true(removed, false)) log_line("..%s is missing (segmented by an older version): the shift is found without the edge cells; "
+                                                    "run step 2 again to include them", EDGE_CELLS_FILE);
+        }
+    } else if (!str_eq(which, "cleaned")) fail("config: \"alignment_masks\" is \"%s\", it has to be \"with_edge_cells\", \"cleaned\" or \"all\"", which);
+    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS), shift_masks };
     Alignment previous, record;
     bool had = alignment_from(json_get(im->results, "alignment"), &previous);
     AlignSettings as = align_defaults();
@@ -555,6 +581,7 @@ static void spots_image(const Config *c, Image *im) {
     char *corrected = in(folder, "corrected");
     if (align_image(&files, spots, had ? &previous : NULL, true, &as, &record, &aligned_masks, &aligned_dic)) {
         json_set(im->results, "alignment", alignment_json(&record));
+        json_set(json_get(im->results, "alignment"), "shift_masks", json_str(!shift_masks ? "pp" : str_eq(which, "all") ? "all" : "pp+edge"));
     } else log_line("..no spots or no cell masks: nothing aligned");
     arr_free(&aligned_masks); arr_free(&aligned_dic);
     mem_free(all.v);
