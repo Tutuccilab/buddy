@@ -6,9 +6,10 @@
    inside a TRY block of the caller a failure frees everything anyway. */
 #include <stdio.h>
 #include <stdlib.h>
-#include "engine.h"
+#include "engine_internal.h"
 #include "imgproc.h"
 #include "vsi.h"
+#include "spots.h"
 
 /* config_files/config_example.json, as buddy.config.example_config() writes it */
 static const char EXAMPLE_CONFIG[] =
@@ -163,14 +164,6 @@ static Json *pick_keys(const Json *from, const char *const *keys, int n) {
     for (int i = 0; i < n; i++) json_set(out, keys[i], json_copy(json_get(from, keys[i])));
     return out;
 }
-
-/* A checked config (validate() of buddy/config.py). */
-typedef struct {
-    Json *flat;                    /* the "parameters" of buddy <= 0.5: all settings of steps 1-3 in one dict */
-    Json *omni;                    /* cell_model, nucleus_model, tile, use_preset, cells, nuclei */
-    Json *channels, *bud, *cell_flags, *cell_cycle, *experiments;
-    const char *policy, *inputdir, *outputdir;
-} Config;
 
 static Config validate(const Json *cfg) {
     Config c = {0};
@@ -594,7 +587,7 @@ static void differences(const Json *old, const Json *new, const char *prefix, St
     mem_free(keys.v);
 }
 
-EnginePlan engine_plan(const char *cfg_file, const char *inputdir, const char *outputdir, EngineStep step) {
+EnginePlan engine_plan_todo(const char *cfg_file, const char *inputdir, const char *outputdir, EngineStep step, bool overwrite, StrList *todo) {
     EnginePlan plan = {0};
     Json *cfg = load_config(cfg_file, inputdir, outputdir);
     Config c = validate(cfg);
@@ -616,6 +609,7 @@ EnginePlan engine_plan(const char *cfg_file, const char *inputdir, const char *o
     if (step == STEP_REASSIGN) {
         plan.n_new = folders.n;
         plan.text = str_fmt("step 5 (reassign spots): %d image(s)", folders.n);
+        if (todo) { *todo = folders; return plan; }
         strs_free(&folders);
         return plan;
     }
@@ -628,13 +622,14 @@ EnginePlan engine_plan(const char *cfg_file, const char *inputdir, const char *o
         Json *meta = load_quietly(json);
         mem_free(json);
         EngineStage stage = meta ? stage_of(meta) : STAGE_NONE;
-        if (!meta || (int)stage < (int)step + 1) { plan.n_new++; continue; }
+        if (!meta || (int)stage < (int)step + 1) { plan.n_new++; if (todo) PUSH(*todo, str_dup(folders.v[i])); continue; }
         bool reconstructed;
         Json *recorded = recorded_settings(meta, step, folders.v[i], &c, &reconstructed);
         StrList own = {0};
         differences(recorded, current, "", &own);
         if (!own.n) { plan.n_same++; continue; }
         plan.n_changed++;
+        if (todo && overwrite) PUSH(*todo, str_dup(folders.v[i]));
         any_reconstructed |= reconstructed;
         for (int k = 0; k < own.n; k++) {
             bool twice = false;
@@ -713,15 +708,16 @@ void engine_read_free(EngineRead *r) {
 
 Table engine_threshold(Arr log, Arr maxima, double threshold) {
     if (!log.p || !maxima.p || arr_count(log) != arr_count(maxima)) fail("Run Detect first: the LoG image and the local maxima of this channel are needed.");
-    struct { i64 *v; int n, cap; } rows = {0};
-    size_t plane = (size_t)log.h * (size_t)log.w;
-    for (size_t i = 0; i < arr_count(log); i++) {
-        if (!arr_get(maxima, i)) continue;
-        double v = arr_get(log, i);
-        if (!(v > threshold)) continue;
-        PUSH(rows, (i64)(i / plane)); PUSH(rows, (i64)(i % plane / (size_t)log.w)); PUSH(rows, (i64)(i % (size_t)log.w)); PUSH(rows, (i64)v);
+    /* as the pipeline does it: one spot per connected group of maxima above the threshold (Big-FISH spots_thresholding) */
+    Table spots = log.type == U16 && maxima.type == U8 ? spots_above(log, maxima, threshold) : (Table){0};
+    if (!(log.type == U16 && maxima.type == U8)) fail("Run Detect again: the LoG image is not in the expected form.");
+    Table t = { NEW(i64, (size_t)spots.n * 4 + 1), spots.n, 4 };
+    for (int i = 0; i < spots.n; i++) {
+        i64 *r = spots.v + (size_t)i * (size_t)spots.cols, *o = t.v + (size_t)i * 4;
+        o[0] = r[0]; o[1] = r[1]; o[2] = r[2];
+        o[3] = (i64)arr_get(log, ((size_t)r[0] * (size_t)log.h + (size_t)r[1]) * (size_t)log.w + (size_t)r[2]);
     }
-    Table t = { rows.v, rows.n / 4, 4 };
+    mem_free(spots.v);
     return t;
 }
 
@@ -873,3 +869,13 @@ int engine_link_buds(i32 *cells, const u8 *buds, int h, int w) {
     mem_free(own_all.v); mem_free(mark); mem_free(regions.v); mem_free(region_of); mem_free(original);
     return linked;
 }
+
+/* ---- for pipeline.c (engine_internal.h) ---- */
+EnginePlan engine_plan(const char *cfg_file, const char *inputdir, const char *outputdir, EngineStep step) {
+    return engine_plan_todo(cfg_file, inputdir, outputdir, step, false, NULL);
+}
+Json *engine_load_config(const char *cfg_file, const char *inputdir, const char *outputdir) { return load_config(cfg_file, inputdir, outputdir); }
+Config engine_validate(const Json *cfg) { return validate(cfg); }
+Json *engine_preset(const char *organism) { return organism ? preset_of(organism) : parse(PRESET_NUCLEUS); }
+Json *engine_step_settings(const Config *c, EngineStep step) { return step_settings(c, step); }
+char *engine_stem_of(const char *file_name) { return stem_of(file_name); }
