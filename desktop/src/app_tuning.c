@@ -172,6 +172,18 @@ static void vsi_chosen(void) {
         guard_ok(&g);
     }
 }
+/* an image file was dropped on the window (or given at the start): it is read into Spot tuning */
+void tuning_open_file(const char *path) {
+    snprintf(N.vsi, sizeof N.vsi, "%s", path);
+    N.dic[0] = 0;
+    vsi_chosen();
+    if (!A.cfg_file[0]) {                     /* no config chosen yet: a config.json next to the image or one folder up */
+        char *dir = path_dir(path), *up = path_dir(dir), *a = path_join(dir, "config.json"), *b = path_join(up, "config.json");
+        if (file_exists(a)) app_set_config(a); else if (file_exists(b)) app_set_config(b);
+        mem_free(dir); mem_free(up); mem_free(a); mem_free(b);
+    }
+    if (!busy()) app_leave_image(read_start, NULL);
+}
 static void read_tab(Rect *col) {
     if (app_path_row(col, "Config file", A.cfg_file, sizeof A.cfg_file, PICK_OPEN, ".json", "Choose a config file")) app_set_config(A.cfg_file);
     if (app_path_row(col, "Image file", N.vsi, sizeof N.vsi, PICK_OPEN, NULL, "Choose a microscope image (.vsi or a TIFF stack)")) vsi_chosen();
