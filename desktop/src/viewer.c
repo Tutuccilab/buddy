@@ -413,15 +413,15 @@ static void comp_rows(void *ctx, int band) {
                         else if (value == 3) { c = 0xffffffff; alpha = op / 4; }
                         else continue;
                     } else c = viewer_label_color(value);
-                    if (l->contour) {
-                        bool edge = (x > 0 && LAB(y, x - 1) != value) || (x + 1 < lw && LAB(y, x + 1) != value) ||
-                                    (y > 0 && LAB(y - 1, x) != value) || (y + 1 < lh && LAB(y + 1, x) != value);
-                        if (!edge) continue;
-                        alpha = MIN(alpha * 2 + 64, 256);
-                    }
+                    /* a soft tint with a crisp outline in the same colour; "outlines only" leaves the tint out */
+                    bool edge = (x > 0 && LAB(y, x - 1) != value) || (x + 1 < lw && LAB(y, x + 1) != value) ||
+                                (y > 0 && LAB(y - 1, x) != value) || (y + 1 < lh && LAB(y + 1, x) != value);
+                    if (l->contour && !edge) continue;
+                    bool outline = edge && !(l->colors == COLORS_BUDS && value == 3);
+                    if (outline) alpha = MIN(alpha * 2 + 110, 256);
                     int *a = acc + 3 * (x - j->x0);
                     int cr = (int)(c >> 16 & 255), cg = (int)(c >> 8 & 255), cb = (int)(c & 255);
-                    if (l->blend == BLEND_ADDITIVE) { a[0] += cr * alpha >> 8; a[1] += cg * alpha >> 8; a[2] += cb * alpha >> 8; }
+                    if (l->blend == BLEND_ADDITIVE && !outline) { a[0] += cr * alpha >> 8; a[1] += cg * alpha >> 8; a[2] += cb * alpha >> 8; }
                     else {
                         a[0] = (MIN(a[0], 255) * (256 - alpha) + cr * alpha) >> 8; a[1] = (MIN(a[1], 255) * (256 - alpha) + cg * alpha) >> 8;
                         a[2] = (MIN(a[2], 255) * (256 - alpha) + cb * alpha) >> 8;
@@ -580,10 +580,18 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                     inside = hypot(mx - x, my - y) <= h + 1;
                     break;
                 }
+                case SYM_DOT: {
+                    /* a small dot with a dark rim: reads on bright signal and stays out of the way */
+                    double rad = CLAMP(half * 0.32, 1.8 * ui_scale, 3.5 * ui_scale);
+                    draw_disc(x, y, rad + 1.0 * ui_scale, color_alpha(0xff000000, alpha * 0.45));
+                    draw_disc(x, y, rad, c);
+                    inside = hypot(mx - x, my - y) <= rad + 3;
+                    break;
+                }
                 case SYM_DISC: case SYM_RING: default: {
-                    double rad = MAX(half, 4.5 * ui_scale);              /* never smaller than this on the screen */
-                    double ring = l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : thin;
-                    draw_ring(x, y, rad, ring + 1.2 * ui_scale, color_alpha(0xff000000, alpha * 0.4));
+                    double rad = l->symbol == SYM_RING ? MAX(half, 4.5 * ui_scale) : CLAMP(half, 4 * ui_scale, 11 * ui_scale);
+                    double ring = l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : MAX(1.3 * ui_scale, 1);
+                    draw_ring(x, y, rad, ring + 1.4 * ui_scale, color_alpha(0xff000000, alpha * 0.3));
                     draw_ring(x, y, rad, ring, c);
                     inside = hypot(mx - x, my - y) <= rad + 1;
                 }
@@ -847,8 +855,15 @@ void viewer_dims(Viewer *v, Rect r) {
     bool stack = v->nz > 1;
     Rect box = cut_right(&r, S(138));
     bool mp = v->max_proj;
-    if (ui_check(box, "max projection", &mp, stack ? 0 : UI_DISABLED)) { v->max_proj = mp; viewer_changed(v); }
-    ui_tooltip(box, "Show the brightest value of all planes of the stack (and the spots of all planes)");
+    if (!stack && v->projections) {
+        /* opened as projections (fast): unticking opens the z-stacks themselves */
+        mp = true;
+        if (ui_check(box, "max projection", &mp, 0)) v->ask_stacks = true;
+        ui_tooltip(box, "The image was opened as maximum projections (fast). Untick to open the z-stacks and move through the planes.");
+    } else {
+        if (ui_check(box, "max projection", &mp, stack ? 0 : UI_DISABLED)) { v->max_proj = mp; viewer_changed(v); }
+        ui_tooltip(box, "Show the brightest value of all planes of the stack (and the spots of all planes)");
+    }
     cut_right(&r, S(8));
     char t[48];
     snprintf(t, sizeof t, stack ? "%d / %d" : "-", v->z, v->nz - 1);
@@ -873,6 +888,7 @@ static void kind_icon(Rect r, const Layer *l) {
         Color c = l->points.n ? l->points.v[0].color : 0xffffffff;
         if (l->symbol == SYM_SQUARE) draw_box(cx - s + 1, cy - s + 1, cx + s - 1, cy + s - 1, 1.5 * ui_scale, c);
         else if (l->symbol == SYM_TEXT) draw_text_in(r, "S", FONT_NORMAL | FONT_BOLD, 0xffffffff, ALIGN_CENTER);
+        else if (l->symbol == SYM_DOT) draw_disc(cx, cy, s * 0.38, c);
         else draw_ring(cx, cy, s * 0.7, 1.5 * ui_scale, c);
     } else {
         Color c = l->shapes.n ? l->shapes.v[0].edge : 0xffffff00;
@@ -881,26 +897,73 @@ static void kind_icon(Rect r, const Layer *l) {
     }
 }
 
+/* The layer list, in groups per kind of layer; a group folds away with a click on its title and its box shows or hides
+   all its layers. Within a group the top layer comes first, as napari shows them. */
+static const struct { const char *title, *a, *b; } LIST_GROUPS[] = {
+    { "Masks and buds", "masks", "cellcycle" }, { "Spots", "spots", NULL }, { "Filtered channels", "filtered", NULL },
+    { "Raw channels", "raw", NULL }, { "Images", "images", NULL }, { "Other", NULL, NULL } };
+static bool list_folded[COUNT(LIST_GROUPS)] = { false, false, false, true, false, false };
+static int list_group(const Layer *l) {
+    for (int g = 0; g < COUNT(LIST_GROUPS) - 1; g++)
+        if (str_eq(l->group, LIST_GROUPS[g].a) || (LIST_GROUPS[g].b && str_eq(l->group, LIST_GROUPS[g].b))) return g;
+    return COUNT(LIST_GROUPS) - 1;
+}
+static void layer_row(Viewer *v, Rect *col, int i, int indent) {
+    Layer *l = v->layers.v[i];
+    Rect row = cut_top(col, S(26));
+    ui_push_id("layer", i);
+    Rect eye = rect(row.x + S(4) + indent, row.y, S(22), row.h);
+    Rect rest = rect(row.x + S(26) + indent, row.y, row.w - S(26) - indent, row.h);
+    if (ui_selectable(rest, "select", l == v->selected)) viewer_select(v, l);
+    if (l == v->selected) draw_rect(rect(row.x, row.y, S(26) + indent, row.h), T.select);
+    bool vis = l->visible;
+    if (ui_check(eye, "##visible", &vis, 0)) { l->visible = vis; l->wanted = -1; viewer_changed(v); }
+    ui_pop_id();
+    Rect icon = cut_left(&rest, S(24));
+    kind_icon(icon, l);
+    cut_left(&rest, S(4));
+    draw_text_in(rest, l->name, FONT_NORMAL, l->visible ? T.text : T.text_off, ALIGN_LEFT);
+    if (text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, l->name);
+}
 void viewer_layer_list(Viewer *v, Rect r) {
     draw_round(r, S(4), T.field);
     Rect col = ui_scroll_begin("layer list", rect_inset(r, S(3)));
     if (!v->layers.n) draw_text_in(cut_top(&col, S(36)), "  no layers", FONT_NORMAL, T.text_off, ALIGN_LEFT);
-    for (int i = v->layers.n - 1; i >= 0; i--) {                 /* the top layer first, as napari shows them */
-        Layer *l = v->layers.v[i];
-        Rect row = cut_top(&col, S(26));
-        ui_push_id("layer", i);
-        Rect eye = rect(row.x + S(4), row.y, S(22), row.h);
-        Rect rest = rect(row.x + S(26), row.y, row.w - S(26), row.h);
-        if (ui_selectable(rest, "select", l == v->selected)) viewer_select(v, l);
-        if (l == v->selected) draw_rect(rect(row.x, row.y, S(26), row.h), T.select);
-        bool vis = l->visible;
-        if (ui_check(eye, "##visible", &vis, 0)) { l->visible = vis; l->wanted = -1; viewer_changed(v); }
-        ui_pop_id();
-        Rect icon = cut_left(&rest, S(24));
-        kind_icon(icon, l);
-        cut_left(&rest, S(4));
-        draw_text_in(rest, l->name, FONT_NORMAL, l->visible ? T.text : T.text_off, ALIGN_LEFT);
-        if (text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, l->name);
+    int count[COUNT(LIST_GROUPS)] = {0}, shown[COUNT(LIST_GROUPS)] = {0}, groups = 0;
+    for (int i = 0; i < v->layers.n; i++) { int g = list_group(v->layers.v[i]); if (!count[g]++) groups++; shown[g] += v->layers.v[i]->visible; }
+    for (int g = 0; g < COUNT(LIST_GROUPS); g++) {
+        if (!count[g]) continue;
+        if (groups > 1) {
+            Rect head = cut_top(&col, S(26));
+            draw_round(rect(head.x, head.y + S(2), head.w, head.h - S(3)), S(3), T.panel_alt);
+            ui_push_id("layer group", g);
+            Rect box = rect(head.x + S(4), head.y, S(22), head.h), title = rect(head.x + S(26), head.y, head.w - S(26), head.h);
+            bool all = shown[g] > 0;
+            if (ui_check(box, "##group visible", &all, 0)) {
+                for (int i = 0; i < v->layers.n; i++) if (list_group(v->layers.v[i]) == g) { v->layers.v[i]->visible = all; v->layers.v[i]->wanted = -1; }
+                viewer_changed(v);
+            }
+            ui_tooltip(box, "Show or hide all layers of this group");
+            if (ui_selectable(title, "fold", false)) list_folded[g] = !list_folded[g];
+            ui_pop_id();
+            /* a small arrow: down when open, right when folded */
+            double ax = title.x + S(8), ay = title.y + title.h / 2.0, k = 3.5 * ui_scale;
+            if (list_folded[g]) { draw_line(ax - k / 2, ay - k, ax + k / 2, ay, 1.5 * ui_scale, T.text_dim); draw_line(ax + k / 2, ay, ax - k / 2, ay + k, 1.5 * ui_scale, T.text_dim); }
+            else { draw_line(ax - k, ay - k / 2, ax, ay + k / 2, 1.5 * ui_scale, T.text_dim); draw_line(ax, ay + k / 2, ax + k, ay - k / 2, 1.5 * ui_scale, T.text_dim); }
+            char label[64];
+            snprintf(label, sizeof label, "%s", LIST_GROUPS[g].title);
+            draw_text_in(rect(title.x + S(20), title.y, title.w - S(60), title.h), label, FONT_SMALL | FONT_BOLD, T.text_dim, ALIGN_LEFT);
+            char n[24];
+            snprintf(n, sizeof n, shown[g] == count[g] ? "%d" : "%d of %d", shown[g], count[g]);
+            draw_text_in(rect(title.x, title.y, title.w - S(8), title.h), n, FONT_SMALL, T.text_off, ALIGN_RIGHT);
+            if (list_folded[g]) {
+                /* the selected layer stays in sight even in a folded group */
+                for (int i = v->layers.n - 1; i >= 0; i--) if (v->layers.v[i] == v->selected && list_group(v->layers.v[i]) == g) layer_row(v, &col, i, S(6));
+                continue;
+            }
+        }
+        for (int i = v->layers.n - 1; i >= 0; i--) if (list_group(v->layers.v[i]) == g) layer_row(v, &col, i, groups > 1 ? S(6) : 0);
+        if (groups > 1) cut_top(&col, S(3));
     }
     ui_scroll_end(col);
 }

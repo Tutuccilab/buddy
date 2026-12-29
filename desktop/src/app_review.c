@@ -465,13 +465,13 @@ static void add_spots(Load *L, const char *file, const char *name, const char *c
     Layer *l = viewer_add_points(L->nv, name, symbol);
     snprintf(l->group, sizeof l->group, "spots");
     snprintf(l->channel, sizeof l->channel, "%s", channel);
-    l->opacity = 0.5 + 0.3;                                     /* thin rings on a dark image: a little more than napari's 0.5 */
+    l->opacity = symbol == SYM_DOT ? 0.95 : 0.55;              /* the counted spots clear, the rings of the detection quieter */
     l->has_z = !L->max_project;
     for (int i = 0; i < t.n; i++) {
         const i64 *row = t.v + (size_t)i * (size_t)t.cols;
         i32 label = t.cols == 6 ? (i32)row[5] : cells ? viewer_label_at(cells, 0, (int)row[1], (int)row[2]) : 1;
         Color c = label > 0 ? in_cell : outside;
-        viewer_point(l, (double)row[0], (double)row[1], (double)row[2], 10, c, NULL, NULL);
+        viewer_point(l, (double)row[0], (double)row[1], (double)row[2], 9, c, NULL, NULL);
     }
     mem_free(t.v);
 }
@@ -559,7 +559,7 @@ static void load_image(void *ctx) {
         add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, SYM_DISC, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
         path = str_fmt("%s/%s_decomposed_spots.npy", folder, ch);
         char *dname = str_fmt("%s decomposed spots", ch);
-        add_spots(L, path, dname, ch, cell_mask.p ? &probe : NULL, SYM_CROSS, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
+        add_spots(L, path, dname, ch, cell_mask.p ? &probe : NULL, SYM_DOT, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
     }
     Layer *cells = NULL;
     if (cell_mask.p) { cells = add_labels(L, cell_mask, CELLS, COLORS_RANDOM, true, 0.2, BLEND_ADDITIVE); cells->file_type = cell_type; }
@@ -671,6 +671,17 @@ static void loaded(void *ctx, const char *error) {
     update_links(v, &pairs, &orphans);
     Layer *buds = viewer_find(v, BUDS);
     if (buds) { buds->selected = BUD; viewer_select(v, buds); v->tool = TOOL_PAINT; }
+    v->projections = L->max_project;
+    if (v->nz > 1) {
+        /* a stack opens at the plane where the spots are (the middle of the stack without spots), not at the blurred first one */
+        double sum = 0; long count = 0;
+        for (int i = 0; i < v->layers.n; i++) {
+            Layer *pl = v->layers.v[i];
+            if (pl->kind != LAYER_POINTS || !pl->has_z) continue;
+            for (int k = 0; k < pl->points.n; k++) { sum += pl->points.v[k].z; count++; }
+        }
+        v->z = CLAMP(count ? (int)(sum / (double)count + 0.5) : v->nz / 2, 0, v->nz - 1);
+    }
     v->edits = 0;
     R.saved_edits = 0;
     R.current = L->index;
@@ -1003,6 +1014,10 @@ static bool results_stale;
 void review_results_changed(void) { results_stale = true; }
 void review_panel(Rect r) {
     start_once();
+    if (A.viewer->ask_stacks) {
+        A.viewer->ask_stacks = false;
+        if (R.folder[0] && !R.loading) { R.max_project = false; app_leave_image(reopen_now, NULL); }
+    }
     if (results_stale && !R.loading && !A.jobs) {
         results_stale = false;
         if (R.folder[0]) {                                      /* also when the run closed the picture to free its memory */

@@ -376,7 +376,7 @@ static void decompose_done(void *ctx, const char *error) {
     Layer *r = spots_layer(regions, j->channel, j->out.regions, SYM_RING, 16);
     for (int i = 0; i < r->points.n; i++) r->points.v[i].color = 0xff00ffff;
     r->z_range = 0;                                            /* on their own plane, as rings around the spots */
-    spots_layer(name, j->channel, j->out.spots, SYM_CROSS, 10);
+    spots_layer(name, j->channel, j->out.spots, SYM_DOT, 10);
     set_status(false, "%d dense region(s), %d spot(s) after decomposition in %s.", j->out.regions.n, j->out.spots.n, j->channel);
     mem_free(regions); mem_free(name); mem_free(j->out.spots.v); mem_free(j->out.regions.v);
     free(j);

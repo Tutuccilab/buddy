@@ -7,7 +7,7 @@
 
 typedef enum { LAYER_IMAGE, LAYER_LABELS, LAYER_POINTS, LAYER_SHAPES } LayerKind;
 typedef enum { BLEND_ADDITIVE, BLEND_TRANSLUCENT } Blend;
-typedef enum { SYM_RING, SYM_DISC, SYM_CROSS, SYM_SQUARE, SYM_TEXT } Symbol;
+typedef enum { SYM_RING, SYM_DISC, SYM_CROSS, SYM_SQUARE, SYM_TEXT, SYM_DOT } Symbol;      /* SYM_DISC: a thin circle, SYM_DOT: a small filled dot */
 typedef enum { SHAPE_LINE, SHAPE_ELLIPSE, SHAPE_BOX } ShapeKind;
 typedef enum { COLORS_RANDOM, COLORS_BUDS } LabelColors;       /* a colour per label, or bud masks: 1 red, 3 faint white */
 typedef enum { TOOL_PAN, TOOL_PAINT, TOOL_ERASE, TOOL_FILL, TOOL_PICK, TOOL_LINE } Tool;
@@ -67,6 +67,7 @@ typedef struct Viewer {
     int dx0, dy0, dx1, dy1;        /* the part of comp that is out of date */
     struct { Change *v; int n, cap; } undo, redo;
     int group;
+    bool projections, ask_stacks;  /* the layers are maximum projections of stacks that can be opened; the user asked for the stacks */
     bool stroke, panning, lining;
     int grab, grab_part;           /* the drawn line being dragged (-1 = none) and by what: 0 = whole line, 1 = first end, 2 = second end */
     VShape grab_from;              /* that line before the drag, with the mouse position of the grab in grab_y, grab_x */
