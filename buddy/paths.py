@@ -17,6 +17,8 @@ PROJECTIONS = "projections"                  # <stack>_max.tif: 2D maximum proje
 # --- step 2: Omnipose
 CELL_MASKS_RAW = "DIC_masks.tif"             # cells as Omnipose made them (DIC frame)
 CELL_MASKS = "DIC_masks_pp.tif"              # cleaned-up cells (DIC frame)
+SHIFT_MASKS = "DIC_masks_align.tif"          # cleaned-up cells + the removed edge cells: only to find the shift in step 3
+                                             # (only written with "remove_edge_cells": true)
 NUCLEUS_MASKS = "DAPI_masks.tif"             # nuclei (fluorescence frame)
 
 # --- step 3: alignment of the DIC frame to the fluorescence frame
@@ -78,6 +80,9 @@ class ImageFiles:
 
     @property
     def cell_masks(self): return self.folder / CELL_MASKS
+
+    @property
+    def shift_masks(self): return self.folder / SHIFT_MASKS
 
     @property
     def nucleus_masks(self): return self.folder / NUCLEUS_MASKS

@@ -86,6 +86,8 @@ search within ±20 px. Each candidate shift was scored by the mean, over all
 spots, of a Euclidean distance transform of the cell masks (capped at 50 px) at
 the shifted spot positions; capping (rather than zeroing) the distance far from
 cells prevents a degenerate optimum in which spots are pushed into empty space.
+Cells touching the image edge, when excluded from the analysis, were kept in the
+masks used to estimate the shift, because their spots are detected as well.
 The inverse of the estimated shift was applied to the DIC image and the cell
 masks so that both aligned with the fluorescence frame, and the aligned cell mask
 replaced the working cell mask. The nucleus masks, being derived directly from
