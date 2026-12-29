@@ -51,15 +51,18 @@ jobs:
           PY="$HOME/buddy-app/buddy/.pixi/envs/default/bin/python"
           CHECK="my downloads/buddy-main/packaging/check_start.py"
           if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1400x900x24" "$PY" -P "$CHECK"; else "$PY" -P "$CHECK"; fi
-      - name: Prepare the start (Windows)
+      - name: A software graphics driver (GitHub's Windows machines have none; real computers do)
         if: runner.os == 'Windows'
         run: |
-          echo '~/buddy-app/buddy/.pixi/envs/default/python.exe -P "my downloads/buddy-main/packaging/check_start.py"' > start.sh
-      - name: Start buddy (Windows; the action adds the graphics driver that GitHub's machines lack)
+          curl -fsSL -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/25.2.6/mesa3d-25.2.6-release-msvc.7z
+          echo "4d21205818fb946c3a94ae2552364a1ef14d3f8a907ccd98585907cf536510a5  mesa.7z" | sha256sum -c
+          7z x mesa.7z -omesa x64 > /dev/null
+          cp mesa/x64/opengl32.dll mesa/x64/libgallium_wgl.dll ~/buddy-app/buddy/.pixi/envs/default/
+      - name: Start buddy (Windows)
         if: runner.os == 'Windows'
-        uses: aganders3/headless-gui@v2
-        with:
-          run: bash start.sh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: ~/buddy-app/buddy/.pixi/envs/default/python.exe -P "my downloads/buddy-main/packaging/check_start.py"
       - name: Shortcuts (Windows)
         if: runner.os == 'Windows'
         shell: powershell
