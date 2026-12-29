@@ -34,7 +34,10 @@ full launch takes under 0.1 s and halves above 0.3 s. Too small is slow as well:
 Keep any new long-running kernel under about half a second per launch on a slow card.
 
 `buddy --gpu-timing [crops size]` times the convolution variants and launch sizes on the bud network and writes
-`buddy_gpu_timing.txt`. `--large-launches` adds 2^34; do not use that on a computer someone is working on.
+`buddy_gpu_timing.txt`. `--large-launches` adds 2^34 and the two 16-channel variants; do not use that on a computer
+someone is working on. On an RTX 3070 Laptop the default (8 channels per thread, by tile, launches of 2^32) was the
+fastest: 0.35 s for 16 crops against 2.1 s on the processor and 1.9 s with launches of 2^27; the 16-channel variants
+were 10 to 30 times slower.
 
 ## Filters that must match the processor exactly
 
