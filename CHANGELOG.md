@@ -278,4 +278,4 @@ Added after the analysis in the manuscript; results in the manuscript were obtai
 
 ## 0.0.1
 
-Version used for the manuscript (Zenodo: https://doi.org/10.5281/zenodo.22900927).
+Version used for the manuscript (Zenodo: https://doi.org/10.5281/zenodo.23771337).
