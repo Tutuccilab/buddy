@@ -48,3 +48,7 @@ notebooks/crops/
 
 # test data (a 75 MB crop + reference outputs): downloaded from the GitHub release test-data-v1 by the tests
 tests/data/
+
+# the environment and tools made by the installers
+.pixi/
+.tools/

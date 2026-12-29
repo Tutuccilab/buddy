@@ -12,7 +12,7 @@ dependencies:
   # INSTALL.md explains both):
   #   pip install -c constraints/windows.txt -e ".[test,napari,notebooks]"
   #   pip install --no-deps omnipose==1.1.4
-  # The installers (install.ps1 / install.sh) do all of this.
+  # The installers (install-anaconda.ps1 / install-anaconda.sh) do all of this.
   #
   # Java for reading .vsi files (Bio-Formats, which pip installs as bioformats_jar). Activating the env sets JAVA_HOME.
   - openjdk=11
