@@ -73,7 +73,8 @@ jobs:
           cd "my downloads/buddy-main"
           if [ "$RUNNER_OS" = Windows ]; then cmd //c install.bat; else bash install.sh; fi
           cd ~/buddy-app && ls && ls buddy/buddy/models previous-*
-          test "$(ls buddy/buddy/models/*.pt | wc -l)" = 2
+          ls buddy/buddy/models/*.pt | wc -l | grep -qw 2
+          test -e napari-buddy/pyproject.toml && test -e napari-buddy-previous/pyproject.toml
       - name: The log of buddy
         if: always()
         run: cat ~/.buddy/buddy.log || true

@@ -66,7 +66,8 @@ if [ ! -e "${SOURCE}/.git" ]; then
         echo "Made by buddy's installer. To uninstall buddy: delete this folder and the buddy shortcut." > "${MARKER}"
         PREVIOUS="${FOLDER}/previous-$(date +%Y%m%d-%H%M%S)"
         copy_version "${SOURCE}" "${APP}" "${PREVIOUS}"
-        if [ -e "${PLUGIN}/pyproject.toml" ]; then copy_version "${PLUGIN}" "${FOLDER}/napari-buddy" "${PREVIOUS}"; fi
+        if [ -e "${PLUGIN}/pyproject.toml" ]; then copy_version "${PLUGIN}" "${FOLDER}/napari-buddy" "${PREVIOUS}"
+        else OPTIONS+=(--update-napari-buddy); fi     # the zip of GitHub has buddy only
         PLUGIN="${FOLDER}/napari-buddy"
     fi
     # everything in one folder, so deleting it removes everything

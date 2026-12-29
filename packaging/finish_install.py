@@ -92,8 +92,9 @@ def install_torch(gpu):
     uv_install("--no-deps", "--index-url", TORCH_INDEX + build, *(f"{p}=={v}" for p, v in wanted.items()))
 
 
-def get_plugin(plugin):
-    if (plugin / "pyproject.toml").exists():
+def get_plugin(plugin, update=False):
+    there = (plugin / "pyproject.toml").exists()
+    if there and not update:
         return
     say(f"Downloading napari-buddy to {plugin}")
     if (REPO / ".git").exists() and shutil.which("git"):
@@ -101,9 +102,12 @@ def get_plugin(plugin):
         return
     with urllib.request.urlopen(f"{PLUGIN_REPO}/archive/refs/heads/main.zip") as r:
         archive = zipfile.ZipFile(io.BytesIO(r.read()))
-    unpacked = plugin.with_name(plugin.name + "-download")
+    unpacked, old = (plugin.with_name(plugin.name + end) for end in ("-download", "-previous"))
     shutil.rmtree(unpacked, ignore_errors=True)
     archive.extractall(unpacked)
+    if there:
+        shutil.rmtree(old, ignore_errors=True)
+        plugin.rename(old)
     next(unpacked.iterdir()).rename(plugin)
     unpacked.rmdir()
 
@@ -187,6 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cpu", action="store_true", help="do not install the NVIDIA build of PyTorch")
     parser.add_argument("--napari-buddy", type=Path, default=REPO.parent / "napari-buddy", help="folder of napari-buddy")
+    parser.add_argument("--update-napari-buddy", action="store_true", help="download the newest napari-buddy")
     parser.add_argument("--shortcut", action="store_true", help="add buddy to the start menu / applications menu")
     parser.add_argument("--if-needed", action="store_true", help="do nothing when the installation is up to date")
     parser.add_argument("--models", action="store_true", help=argparse.SUPPRESS)
@@ -209,7 +214,7 @@ def main():
     if free < need and not installed("torch"):
         sys.exit(f"Not enough disk space: buddy needs about {need} GB, {free:.0f} GB is free on the disk of {REPO}.")
 
-    get_plugin(plugin)
+    get_plugin(plugin, args.update_napari_buddy)
     install_torch(gpu)
     say("buddy, napari, Jupyter and Omnipose")
     # one command for buddy and the plugin: the plugin asks for "buddy", which is not on PyPI

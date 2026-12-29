@@ -39,6 +39,7 @@ function Copy-Version($From, $To, $Previous) {
 }
 
 try {
+    $Options = @("--shortcut")
     $Source = $PSScriptRoot
     $App = $Source
     if (-not $NapariBuddyPath) { $NapariBuddyPath = Join-Path (Split-Path $Source) "napari-buddy" }
@@ -55,6 +56,7 @@ try {
             $Previous = Join-Path $Folder ("previous-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
             Copy-Version $Source $App $Previous
             if (Test-Path "$NapariBuddyPath\pyproject.toml") { Copy-Version $NapariBuddyPath "$Folder\napari-buddy" $Previous }
+            else { $Options += "--update-napari-buddy" }     # the zip of GitHub has buddy only
             $NapariBuddyPath = "$Folder\napari-buddy"
         }
         # everything in one folder, so deleting it removes everything
@@ -78,7 +80,7 @@ try {
     Write-Host "==> Python and Java"
     & $Pixi install --locked --manifest-path "$App\pixi.toml"
     if ($LASTEXITCODE -ne 0) { throw "Making the environment failed (see the lines above)." }
-    $Options = @("--shortcut", "--napari-buddy", $NapariBuddyPath)
+    $Options += "--napari-buddy", $NapariBuddyPath
     if ($CPU) { $Options += "--cpu" }
     & $Pixi run --locked --manifest-path "$App\pixi.toml" python "$App\packaging\finish_install.py" @Options
     if ($LASTEXITCODE -ne 0) { throw "The installation did not finish (see the lines above)." }
