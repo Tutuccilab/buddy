@@ -19,8 +19,11 @@ Config > Spots > **detector** (in the config file: `"spots": {"detector": "thres
 - `Glint (no threshold)`: the trained 3D network. It needs `models/glint_v5rd250_s0.pt` (or the file named in
   "Glint network") and sets its own cut in every image, so the thresholds of the channels are not used. The dense regions
   are split by the same code and the same alpha, beta and gamma as before.
-- Glint runs on the processor only for now, also with `"use_gpu": true`. A field of 41 x 2304 x 2304 with three colours took
-  about 2.5 minutes on 4 cores (0.6 minutes with thresholds) and 5.2 GB of memory (2.5 GB).
+- With `"gpu_spot_detection": true` and an NVIDIA card Glint runs on the card. The first tile goes through card and
+  processor; when their scores differ by more than 0.001 the processor does the work, and the log says so. Not yet run
+  on a real card, only on the emulated one of the tests.
+- On the processor a field of 41 x 2304 x 2304 with three colours took about 2.2 minutes on 4 cores (0.7 minutes with
+  thresholds) and 5.2 GB of memory (2.5 GB).
 - The Spot tuning panel is for the threshold detector only.
 - Checks: `tests/compare_glint.py` compares the calls with the Python package of Glint.
 

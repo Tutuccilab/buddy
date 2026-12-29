@@ -338,6 +338,36 @@ static void simple_rows(void *ctx, int y) {                        /* one output
     default: break;
     }
 }
+/* One output row of the operations on stacks, written plainly: only for checking the card (glint.c has the fast version). */
+static void stack_rows(void *ctx, int job) {
+    const Run *r = ctx;
+    const Op *o = r->o;
+    int ci = o->ci, co = o->co, D = o->kind == OP_POOL3 ? o->planes / 2 : o->planes, R = r->H / D, z = job / R, y = job % R;
+    float *out = r->out + (size_t)job * (size_t)r->W * (size_t)co;
+    for (int x = 0; x < r->W; x++, out += co) {
+        if (o->kind == OP_CONV3) {
+            for (int c = 0; c < co; c++) out[c] = 0;
+            for (int t = 0; t < 27; t++) {
+                int zz = z + t / 9 - 1, yy = y + t / 3 % 3 - 1, xx = x + t % 3 - 1;
+                if (zz < 0 || zz >= D || yy < 0 || yy >= R || xx < 0 || xx >= r->w) continue;
+                const float *s = r->x + ((size_t)(zz * R + yy) * (size_t)r->w + (size_t)xx) * (size_t)ci, *w = o->w + (size_t)t * (size_t)ci * (size_t)co;
+                for (int i = 0; i < ci; i++, w += co) for (int c = 0; c < co; c++) out[c] += s[i] * w[c];
+            }
+            for (int c = 0; c < co; c++) { float v = out[c] + o->b[c]; out[c] = o->relu && !(v > 0) ? 0 : v; }
+        } else if (o->kind == OP_POOL3) {
+            int rows = r->h / o->planes;
+            for (int c = 0; c < ci; c++) {
+                float m = -INFINITY;
+                for (int t = 0; t < 8; t++) { float v = r->x[((size_t)((2 * z + t / 4) * rows + 2 * y + t / 2 % 2) * (size_t)r->w + (size_t)(2 * x + t % 2)) * (size_t)ci + (size_t)c]; m = v > m ? v : m; }
+                out[c] = m;
+            }
+        } else {
+            int rows = r->h / (D / 2), yy = y + o->cut[0], xx = x + o->cut[1], c2 = co - ci;
+            memcpy(out, r->x + ((size_t)(z / 2 * rows + yy / 2) * (size_t)r->w + (size_t)(xx / 2)) * (size_t)ci, (size_t)ci * 4);
+            memcpy(out + ci, r->y + ((size_t)(z * 2 * rows + yy) * 2 * (size_t)r->w + (size_t)xx) * (size_t)c2, (size_t)c2 * 4);
+        }
+    }
+}
 static void run_op(const Op *o, const float *x, const float *y, float *out, int h, int w, int H, int W) {      /* one image */
     Run r = { o, x, y, out, h, w, H, W, 0, 0 };
     int ci = o->ci;
@@ -356,6 +386,7 @@ static void run_op(const Op *o, const float *x, const float *y, float *out, int 
         break;
     }
     case OP_LINEAR: for (int a = 0; a < o->co; a++) { double v = o->b[a]; for (int c = 0; c < ci; c++) v += (double)o->w[a * ci + c] * x[c]; out[a] = (float)v; } break;
+    case OP_CONV3: case OP_POOL3: case OP_JOIN3: parallel_for(H, stack_rows, &r); break;
     default: parallel_for(H, simple_rows, &r);
     }
 }
@@ -365,6 +396,8 @@ void nn_out_size(const Op *o, int h, int w, int *H, int *W) {
     case OP_MAXPOOL: *H = o->k == 3 ? (h - 1) / 2 + 1 : h / 2; *W = o->k == 3 ? (w - 1) / 2 + 1 : w / 2; break;
     case OP_UP2: case OP_BILINEAR2: *H = 2 * h; *W = 2 * w; break;
     case OP_MEAN: case OP_LINEAR: *H = *W = 1; break;
+    case OP_POOL3: *H = o->planes / 2 * (h / o->planes / 2); *W = w / 2; break;
+    case OP_JOIN3: *H = o->planes * o->cut[2]; *W = o->cut[3]; break;
     default: *H = h; *W = w;
     }
 }

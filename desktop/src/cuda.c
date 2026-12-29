@@ -295,12 +295,13 @@ static int upload_weights(Net *net) {
     net->gpu = (void *)S.session;                           /* from here on cuda_net_free has something to free */
     for (int i = 0; i < net->n; i++) {
         Op *o = &net->v[i];
-        size_t ci = (size_t)o->ci, co = (size_t)o->co, cop = (co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD, rows = (size_t)(o->k * o->k) * ci;
+        size_t ci = (size_t)o->ci, co = (size_t)o->co, pad = o->kind == OP_CONV3 ? CUDA_COPAD3 : CUDA_COPAD, cop = (co + pad - 1) / pad * pad, rows = (size_t)(o->kind == OP_CONV3 ? 27 : o->k * o->k) * ci;
+        bool is_conv = o->kind == OP_CONV || o->kind == OP_CONV3;
         int r = 0;
         if (o->kind == OP_AFFINE) { r = upload(&o->gpu[0], o->w, ci); if (!r) r = upload(&o->gpu[1], o->b, ci); }
         else if (o->kind == OP_LINEAR) { r = upload(&o->gpu[0], o->w, co * ci); if (!r) r = upload(&o->gpu[1], o->b, co); }
-        else if (o->kind == OP_CONV && cop == co) { r = upload(&o->gpu[0], o->w, rows * co); if (!r) r = upload(&o->gpu[1], o->b, co); }
-        else if (o->kind == OP_CONV) {                      /* every row of output channels is filled up with zeros (see k_conv) */
+        else if (is_conv && cop == co) { r = upload(&o->gpu[0], o->w, rows * co); if (!r) r = upload(&o->gpu[1], o->b, co); }
+        else if (is_conv) {                                /* every row of output channels is filled up with zeros (see k_conv) */
             float part[4096];
             size_t fit = sizeof part / 4 / cop;
             if (!fit) { snprintf(S.problem, sizeof S.problem, "network %s: a convolution with %d output channels is not supported on the card", net->name, o->co); return -1; }
@@ -339,6 +340,7 @@ typedef struct { int h[256], w[256], last[256]; size_t peak; bool large; } Plan;
 static i64 threads_for(const Op *o, int H, int W) {
     switch (o->kind) {
     case OP_CONV: return (i64)((H + 1) / 2) * ((W + 1) / 2) * ((o->co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD / CONV[conv_variant].group);
+    case OP_CONV3: return (i64)o->planes * ((H / o->planes + 1) / 2) * ((W + 1) / 2) * ((o->co + CUDA_COPAD3 - 1) / CUDA_COPAD3);
     case OP_MEAN: return o->ci;
     case OP_LINEAR: return o->co;
     default: return (i64)H * W * o->co;
@@ -379,15 +381,18 @@ static int launch(int kernel, Args *a, i64 first, i64 count, int images) {
 }
 static int run_op(const Op *o, Blocks *m, const Plan *p, int images, Block out) {
     static const int kernels[] = { [OP_AFFINE] = CUDA_k_affine, [OP_CONV] = CUDA_k_conv, [OP_ADD] = CUDA_k_add, [OP_CONCAT] = CUDA_k_concat, [OP_MAXPOOL] = CUDA_k_maxpool,
-        [OP_UP2] = CUDA_k_up2, [OP_BILINEAR2] = CUDA_k_bilinear2, [OP_MEAN] = CUDA_k_mean, [OP_LINEAR] = CUDA_k_linear, [OP_ADD_VECTOR] = CUDA_k_add_vector };
+        [OP_UP2] = CUDA_k_up2, [OP_BILINEAR2] = CUDA_k_bilinear2, [OP_MEAN] = CUDA_k_mean, [OP_LINEAR] = CUDA_k_linear, [OP_ADD_VECTOR] = CUDA_k_add_vector,
+        [OP_CONV3] = CUDA_k_conv3, [OP_POOL3] = CUDA_k_pool3, [OP_JOIN3] = CUDA_k_join3 };
     int H = p->h[o->out], W = p->w[o->out];
     Args a = { { m->map[o->in].p, o->in2 >= 0 ? m->map[o->in2].p : 0, out.p, o->gpu[0], o->gpu[1] },
                { p->h[o->in], p->w[o->in], H, W, o->ci, o->co, o->k, o->stride, (o->relu ? CUDA_RELU : 0) | (o->mirror ? CUDA_MIRROR : 0), 0, 0 } };
     i64 threads = threads_for(o, H, W);
+    if (o->kind >= OP_CONV3) a.v[A_STRIDE] = o->planes;
+    if (o->kind == OP_JOIN3) a.v[A_K] = o->cut[0] << 16 | o->cut[1];
     if ((unsigned)o->kind >= (unsigned)COUNT(kernels)) return note(-1, "unknown operation(");
-    if (o->kind == OP_CONV) {                               /* in pieces that do not take long: several images, or part of one */
-        int kernel = CONV[conv_variant].kernel;
-        i64 each = (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(((i64)1 << work_log2) / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
+    if (o->kind == OP_CONV || o->kind == OP_CONV3) {        /* in pieces that do not take long: several images, or part of one */
+        int kernel = o->kind == OP_CONV3 ? CUDA_k_conv3 : CONV[conv_variant].kernel;
+        i64 each = o->kind == OP_CONV3 ? (i64)4 * CUDA_COPAD3 * 27 * o->ci : (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(((i64)1 << work_log2) / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
         int together = (int)MIN(step / MAX(threads, 1), 65535);
         launches_done = launches_full = 0;
 #define LAUNCH(first, count, m, full) do { \
@@ -446,7 +451,7 @@ static int run_images(Net *net, const float *input, int first, int images, const
         if (r) return r;
         CU(cuCtxSynchronize());                             /* an error of the card shows here; also nothing is freed while in use */
         if (op_seconds) op_seconds[i] += now() - tic;
-        if (o->kind == OP_CONV && !work_fixed && launches_full > 0) {      /* launches of this size: too long, or room for more? */
+        if ((o->kind == OP_CONV || o->kind == OP_CONV3) && !work_fixed && launches_full > 0) {      /* launches of this size: too long, or room for more? */
             double each = (now() - tic) / launches_done;
             if (each > .3 && work_log2 > WORK_LEAST) work_log2--;
             else if (each < .1 && launches_full == launches_done && work_log2 < WORK_MOST) work_log2++;
@@ -666,15 +671,13 @@ static int test_op(Net *n, OpKind kind, int in, int in2, int co, int k, int stri
     n->channels[n->maps++] = co;
     if (kind == OP_AFFINE) { o.w = test_values((size_t)co, 2); o.b = test_values((size_t)co, 1); }
     if (kind == OP_CONV) { o.w = test_values((size_t)(k * k * o.ci * co), 4.f / (float)(k * k * o.ci)); o.b = test_values((size_t)co, 1); }
+    if (kind == OP_CONV3) { o.w = test_values((size_t)(27 * o.ci * co), 4.f / (float)(27 * o.ci)); o.b = test_values((size_t)co, 1); }
     if (kind == OP_LINEAR) { o.w = test_values((size_t)(o.ci * co), 1); o.b = test_values((size_t)co, 1); }
     PUSH(*n, o);
     return o.out;
 }
-static bool self_test(void) {
-    enum { N = 3, H = 11, W = 14 };
+static Net *test_images(void) {                             /* for images of 11 x 14 */
     Net *t = NEW(Net, 1);
-    Map a[4] = {{0}}, b[4] = {{0}};
-    test_seed = 12345;
     t->name = (char *)"test";
     t->channels[t->maps++] = 3;
     int m1 = test_op(t, OP_AFFINE, 0, -1, 3, 1, 1, false, true);
@@ -696,7 +699,25 @@ static bool self_test(void) {
     int m17 = test_op(t, OP_MEAN, m16, -1, 32, 1, 1, false, false);
     int m18 = test_op(t, OP_LINEAR, m17, -1, 7, 1, 1, false, false);
     t->outputs[t->n_out++] = m13; t->outputs[t->n_out++] = m14; t->outputs[t->n_out++] = m15; t->outputs[t->n_out++] = m18;
-    float *in = test_values((size_t)N * H * W * 3, 2);
+    return t;
+}
+static Net *test_stack(void) {                              /* for stacks of 4 x 10 x 14 */
+    Net *t = NEW(Net, 1);
+    t->name = (char *)"test of stacks";
+    t->channels[t->maps++] = 3;
+    int m1 = test_op(t, OP_CONV3, 0, -1, 13, 1, 1, false, true);            t->v[t->n - 1].planes = 4;
+    int m2 = test_op(t, OP_POOL3, m1, -1, 13, 1, 1, false, false);          t->v[t->n - 1].planes = 4;      /* 2 x 5 x 7 */
+    int m3 = test_op(t, OP_CONV3, m2, -1, 24, 1, 1, false, false);          t->v[t->n - 1].planes = 2;
+    int m4 = test_op(t, OP_JOIN3, m3, m1, 37, 1, 1, false, false);
+    Op *o = &t->v[t->n - 1];
+    o->planes = 4; o->cut[0] = 1; o->cut[1] = 2; o->cut[2] = 7; o->cut[3] = 9;                              /* 4 x 7 x 9 */
+    int m5 = test_op(t, OP_CONV3, m4, -1, 5, 1, 1, false, false);           t->v[t->n - 1].planes = 4;
+    t->outputs[t->n_out++] = m5; t->outputs[t->n_out++] = m2;
+    return t;
+}
+static bool test_net(Net *t, int N, int H, int W) {
+    Map a[4] = {{0}}, b[4] = {{0}};
+    float *in = test_values((size_t)(N * H * W * 3), 2);
     double worst = 0;
     int bad = -1;
     bool ran = cuda_run(t, in, N, H, W, a);
@@ -725,4 +746,8 @@ static bool self_test(void) {
     if (S.ready) { snprintf(S.problem, sizeof S.problem, "%s computes other numbers than the processor (test output %d differs by %.3g)", S.name, bad, worst); switch_off(); }
     unlock();
     return false;
+}
+static bool self_test(void) {
+    test_seed = 12345;
+    return test_net(test_images(), 3, 11, 14) && test_net(test_stack(), 2, 40, 14);
 }

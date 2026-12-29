@@ -219,6 +219,81 @@ CONV_KERNEL(k_conv, 8, 0)
 CONV_KERNEL(k_conv_g, 8, 1)
 CONV_KERNEL(k_conv16, 16, 0)
 CONV_KERNEL(k_conv16_g, 16, 1)
+/* ================================================================================== stacks (Glint)
+   A stack is one image with its planes below each other: h = planes x rows. stride = the number of planes. */
+
+/* 3 x 3 x 3 convolution, zeros around the stack, bias and relu. As k_conv: one thread computes 2 x 2 neighbouring
+   pixels of a plane for CUDA_COPAD3 output channels. Thread number = group * tiles + tile, the tiles plane by plane.
+   wt is [3][3][3][ci][cop], cop = co rounded up to a multiple of CUDA_COPAD3. */
+KERNEL void k_conv3(CUDA_PARAMS) {
+    INDEX;
+    UNUSED(y); UNUSED(k); UNUSED(H); UNUSED(W);
+    enum { G = CUDA_COPAD3 };
+    int D = stride, R = h / D, cop = (co + G - 1) / G * G, TW = (w + 1) / 2, TH = (R + 1) / 2, tiles = D * TH * TW;
+    if (idx < 0 || (i64)idx >= (i64)tiles * (cop / G)) return;
+    int g = idx / tiles, tile = idx % tiles, tx = tile % TW * 2, ty = tile / TW % TH * 2, tz = tile / TW / TH;
+    const float *xin = x + img * h * w * ci;
+    float a[4][G];
+    for (int j = 0; j < 4; j++) for (int q = 0; q < G; q++) a[j][q] = 0;
+    for (int kz = 0; kz < 3; kz++) {
+        int z = tz + kz - 1;
+        if (z < 0 || z >= D) continue;
+        for (int ky = 0; ky < 3; ky++) for (int kx = 0; kx < 3; kx++) {
+            const float *s[4];
+            int ok[4];
+            for (int j = 0; j < 4; j++) {
+                int v = ty + j / 2 + ky - 1, u = tx + j % 2 + kx - 1;
+                ok[j] = v >= 0 && v < R && u >= 0 && u < w;
+                s[j] = xin + (ok[j] ? ((i64)(z * R + v) * w + u) * ci : 0);
+            }
+            const float *m = wt + (i64)((kz * 3 + ky) * 3 + kx) * ci * cop + g * G;
+            if (ok[0] && ok[1] && ok[2] && ok[3]) {
+                for (int c = 0; c < ci; c++, m += cop) {
+                    float v0 = s[0][c], v1 = s[1][c], v2 = s[2][c], v3 = s[3][c];
+                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; }
+                }
+            } else {
+                for (int c = 0; c < ci; c++, m += cop) {
+                    float v0 = ok[0] ? s[0][c] : 0, v1 = ok[1] ? s[1][c] : 0, v2 = ok[2] ? s[2][c] : 0, v3 = ok[3] ? s[3][c] : 0;
+                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; }
+                }
+            }
+        }
+    }
+    float *o = out + img * h * w * co;
+#define CONV3_STORE(j, r, e) \
+    if (ty + r < R && tx + e < w) { \
+        float *d = o + ((i64)(tz * R + ty + r) * w + tx + e) * co + g * G; \
+        for (int q = 0; q < G && g * G + q < co; q++) { float v = a[j][q] + b[g * G + q]; d[q] = (flags & CUDA_RELU) && !(v > 0) ? 0 : v; } \
+    }
+    CONV3_STORE(0, 0, 0) CONV3_STORE(1, 0, 1) CONV3_STORE(2, 1, 0) CONV3_STORE(3, 1, 1)
+}
+
+/* 2 x 2 x 2 maximum. One thread per value of the output. */
+KERNEL void k_pool3(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, co, k, flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    int R = h / stride, R2 = R / 2, c = idx % ci, px = idx / ci % W, row = idx / ci / W, pz = row / R2, py = row % R2;
+    const float *s = x + img * h * w * ci + c;
+    float m = -__builtin_inff();
+    for (int t = 0; t < 8; t++) {
+        float v = s[((i64)((2 * pz + (t >> 2)) * R + 2 * py + (t >> 1 & 1)) * w + 2 * px + (t & 1)) * ci];
+        m = v > m ? v : m;
+    }
+    out[img * H * W * ci + idx] = m;
+}
+
+/* x (ci channels) doubled in the three directions, then the channels of y (co - ci), which is twice as large as x in
+   every direction; only the rows from k >> 16 and the columns from k & 65535 on. One thread per value of the output. */
+KERNEL void k_join3(CUDA_PARAMS) {
+    INDEX;
+    UNUSED(wt); UNUSED(b); UNUSED(flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * co) return;
+    int R = H / stride, r = h / (stride / 2), c = idx % co, p = idx / co, px = p % W + (k & 65535), row = p / W, pz = row / R, py = row % R + (k >> 16), c2 = co - ci;
+    out[img * H * W * co + idx] = c < ci ? x[((img * h + pz / 2 * r + py / 2) * w + px / 2) * ci + c]
+                                         : y[((img * stride * 2 * r + pz * 2 * r + py) * 2 * w + px) * c2 + (c - ci)];
+}
 /* ================================================================================== filters of the spot detection
    These must give exactly the numbers of spots.c, bit for bit: doubles, the same sums in the same order, and a
    multiplication and an addition never merged into one operation (the pragma; the emulator of the tests is compiled

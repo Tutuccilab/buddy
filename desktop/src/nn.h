@@ -14,14 +14,20 @@ typedef enum {
     OP_BILINEAR2,     /* enlarged 2x, bilinear, pixel centres aligned                                              */
     OP_MEAN,          /* average over the image: 1 x 1 x channels; relu = scaled to length 1 (Omnipose's "style")  */
     OP_LINEAR,        /* out = W in + b on a 1 x 1 map                                                             */
-    OP_ADD_VECTOR     /* out = in + in2, in2 a 1 x 1 map                                                           */
+    OP_ADD_VECTOR,    /* out = in + in2, in2 a 1 x 1 map                                                           */
+    /* for stacks (Glint). A stack is one map with its planes below each other: height = planes x rows */
+    OP_CONV3,         /* 3 x 3 x 3 convolution, zeros around the stack, bias, then relu                            */
+    OP_POOL3,         /* 2 x 2 x 2 maximum                                                                         */
+    OP_JOIN3          /* in doubled in the three directions, then the channels of in2; of both only `cut`          */
 } OpKind;
 typedef struct {
     OpKind kind;
     int in, in2, out;
     int ci, co, k, stride;
     bool mirror, relu;
-    float *w, *b;            /* AFFINE: a, b (ci). CONV: w[k][k][ci][co], b[co]. LINEAR: w[co][ci], b[co] */
+    int planes;              /* CONV3, JOIN3: of the output; POOL3: of the input */
+    int cut[4];              /* JOIN3: first row, first column, rows, columns (in pixels of in2) */
+    float *w, *b;            /* AFFINE: a, b (ci). CONV: w[k][k][ci][co], b[co]. CONV3: w[3][3][3][ci][co], b[co]. LINEAR: w[co][ci], b[co] */
     void *packed;            /* prepared weights of the processor version */
     u64 gpu[2];              /* w, b on the graphics card */
 } Op;

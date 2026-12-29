@@ -305,7 +305,7 @@ static void load_glint(const Config *c) {
     glint_free(M.glint);
     M.glint = NULL;
     M.glint = glint_load(file); M.glint_file = file;
-    log_line("Glint network %s loaded (runs on the processor)", path_name(file));
+    log_line("Glint network %s loaded", path_name(file));
 }
 
 /* ====================================================================================================== step 2 */
@@ -574,7 +574,7 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
         log_line("..Glint was trained on voxels of 200 x 65 x 65 nm; these are %g x %g x %g nm and are not resampled", settings->scale[0], settings->scale[1], settings->scale[2]);
     Arr stack[MOST], norm[MOST];
     Json *result[MOST];
-    double tic = now();
+    double tic = now(), t_focus = 0, t_prepare = 0;
     for (int k = 0; k < channels.n; k++) {
         const char *ch = channels.v[k];
         Json *r = result[k] = json_dict();
@@ -582,11 +582,14 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
         json_set(r, "colormap", json_copy(json_get(json_get(c->channels, ch), "colormap")));
         stack[k] = read_u16(in2(folder, ch, ".tif"));
         report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
+        double t = now();
         Focus f = find_focus(stack[k], py, px, (int)patch[0], (int)patch[1]);
         focus_record(r, ch, &f);
         focus_free(&f);
+        t_focus += now() - t; t = now();
         report(im->stem, str_fmt("Glint: preparing %s", ch));
         norm[k] = glint_normalise(stack[k]);
+        t_prepare += now() - t;
     }
     int d = stack[0].d, h = stack[0].h, w = stack[0].w;
     char *edge_file = in(folder, EDGE_CELLS_FILE);
@@ -604,6 +607,8 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
             PUSH(all, round_even(p->z)); PUSH(all, CLAMP(round_even(p->y), 0, h - 1)); PUSH(all, CLAMP(round_even(p->x), 0, w - 1));
         }
     }
+    log_line("..Glint: %.1f s for the in-focus slices, %.1f s to prepare the channels, %.1f s for the network (%s)", t_focus, t_prepare, now() - tic - t_focus - t_prepare,
+             found[0].tiles_card ? "graphics card" : "processor");
     for (int k = 0; k < channels.n; k++) arr_free(&norm[k]);
     set_time(im, "03-detect-spots", now() - tic);
 
@@ -634,7 +639,7 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
         arr_free(&filtered);
         json_set(r, "filter_backend", json_str(spots_on_card() ? "gpu (C, CUDA)" : "cpu (C)"));
         json_set(r, "threshold", json_null());
-        json_set(r, "detection_backend", json_str("Glint, cpu (C)"));
+        json_set(r, "detection_backend", json_str(found[k].tiles_card ? "Glint, gpu (C, CUDA)" : "Glint, cpu (C)"));
         Json *g = json_dict();
         json_set(g, "network", json_str(path_name(M.glint_file)));
         json_set(g, "cut", json_float(cut));
@@ -937,6 +942,7 @@ static int run_step(const PipelineRun *run) {
         if (est.phase[1].prior <= 0) est.phase[1].prior = 20;
         bool card = json_true(json_get(c.flat, "gpu_spot_detection"), false) && cuda_start();
         spots_use_card(card);
+        glint_use_card(card);
         if (card) log_line("spot filters (background and LoG) run on the graphics card: %s; local maxima and decomposition on the processor", cuda_name());
         else log_line("spot detection and decomposition run on the processor%s", json_true(json_get(c.flat, "gpu_spot_detection"), false) ? " (gpu_spot_detection is true, but no NVIDIA graphics card can be used)" : "");
         if (json_true(json_get(c.bud, "enabled"), false)) {

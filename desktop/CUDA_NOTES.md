@@ -26,6 +26,14 @@ in `src/nn.c` do. `nn_run()` sends it to the card when `use_gpu` is on and a car
 - Network results on the card differ from the processor by rounding (about 1e-5 on the outputs), because sums are made
   in another order. That is accepted for the networks, not for the filters below.
 
+### Stacks (Glint)
+
+`OP_CONV3`, `OP_POOL3` and `OP_JOIN3` work on stacks: one map with the planes below each other (height = planes x
+rows), so that the batch stays "one image = one tile". `card_net` in `src/glint.c` builds the network and `card_run`
+fills in the number of planes and the part of the tile that is kept. The versions of these operations in `nn.c` are
+plain loops, only there to check the card; without a card Glint uses its own faster code (`unet`). Check:
+`tests/check_glint.c` with `card` as the last word compares scores, positions, cut and spots of both ways.
+
 ## Launch sizes
 
 Windows resets the graphics driver when one launch keeps the card busy for 2 seconds. The convolution is therefore cut

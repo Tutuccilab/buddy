@@ -1,6 +1,7 @@
 /* glint.h - Glint, the threshold-free spot detector: a small 3D U-Net scores every voxel, the candidates are the local
    maxima of the score, and the cut is the valley of their score histogram. A port of the Python package "glint"
-   (core.py); the network file is the same one (.pt). Runs on the processor. */
+   (core.py); the network file is the same one (.pt). Runs on the graphics card when one is
+   switched on (cuda.h), else on the processor; the scores then differ by rounding, about 1e-6. */
 #ifndef GLINT_H
 #define GLINT_H
 #include "image.h"
@@ -11,12 +12,13 @@
 typedef struct Glint Glint;
 Glint *glint_load(const char *path);
 void glint_free(Glint *g);
+void glint_use_card(bool on);               /* "gpu_spot_detection" of the config */
 
 /* camera counts -> photo-electrons -> Anscombe units, minus a smooth background (F32) */
 Arr glint_normalise(Arr stack);
 
 typedef struct { double z, y, x; float score; int vz, vy, vx; } GlintPeak;       /* fitted position; score; voxel of the maximum */
-typedef struct { GlintPeak *v; int n, cap; int tiles_run, tiles; } GlintPeaks;
+typedef struct { GlintPeak *v; int n, cap; int tiles_run, tiles, tiles_card; } GlintPeaks;       /* tiles_card: how many of tiles_run the graphics card did */
 /* norm: the normalised stacks of all spot channels; the network sees `target` and the brightest of the others.
    near (h x w, may be NULL): tiles without such a pixel are skipped, and candidates are only kept there.
    score (may be NULL) receives the score of every voxel. */
