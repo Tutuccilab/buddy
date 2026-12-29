@@ -62,6 +62,7 @@ void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);
 void config_defaults(void);
 void config_set_value(const char *cfg_file, const char *block, const char *key, Json *value);   /* change one setting in a config file */
+void tuning_open_file(const char *path);
 void tuning_panel(Rect r);                                 /* app_tuning.c */
 void review_panel(Rect r);                                 /* app_review.c */
 void review_open_folder(const char *folder);               /* one image folder (with img.json), without a config */

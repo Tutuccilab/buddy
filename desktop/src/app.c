@@ -324,6 +324,7 @@ int app_main(int argc, char **argv) {
     if (open) {
         if (str_endsi(open, ".json") && !str_eq(path_name(open), "img.json")) { A.panel = 0; app_set_config(open); }
         else if (str_eq(path_name(open), "img.json")) { char *dir = path_dir(open); review_open_folder(dir); mem_free(dir); }
+        else if ((str_endsi(open, ".vsi") || str_endsi(open, ".tif") || str_endsi(open, ".tiff")) && !dir_exists(open)) { A.panel = 1; tuning_open_file(open); }
         else review_open_folder(open);
     }
     bool first = true;
@@ -341,6 +342,7 @@ int app_main(int argc, char **argv) {
                 const char *p = plat_dropped();
                 if (str_endsi(p, ".json") && !str_eq(path_name(p), "img.json")) { A.panel = 0; app_set_config(p); }
                 else if (str_eq(path_name(p), "img.json")) { char *dir = path_dir(p); review_open_folder(dir); mem_free(dir); }
+                else if ((str_endsi(p, ".vsi") || str_endsi(p, ".tif") || str_endsi(p, ".tiff")) && !dir_exists(p)) { A.panel = 1; tuning_open_file(p); }
                 else review_open_folder(p);
             }
             ui_event(&e);
