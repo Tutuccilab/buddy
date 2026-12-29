@@ -802,9 +802,15 @@ void viewer_canvas(Viewer *v, Rect r) {
         draw_box(floor(sx_of(v, 0)) - 0.5, floor(sy_of(v, 0)) - 0.5, ceil(sx_of(v, v->w)) + 0.5, ceil(sy_of(v, v->h)) + 0.5, 1, 0xff30333a);
     } else {
         draw_rect(r, T.canvas);
-        draw_text_in(r, "No image open", FONT_BIG, T.text_off, ALIGN_CENTER);
-        Rect hint = rect(r.x, r.y + r.h / 2 + S(16), r.w, S(20));
-        draw_text_in(hint, "Correct images \xe2\x86\x92 Images: choose a config file or an image folder", FONT_NORMAL, T.text_off, ALIGN_CENTER);
+        /* the empty canvas says what to do next */
+        int cw = MIN(r.w - S(40), S(520)), ch = S(150);
+        Rect card = rect(r.x + (r.w - cw) / 2, r.y + (r.h - ch) / 2, cw, ch);
+        draw_round(card, S(10), T.panel);
+        draw_round_frame(card, S(10), 1, T.border);
+        draw_text_in(rect(card.x, card.y + S(22), card.w, S(30)), "No image open", FONT_BIG, T.text, ALIGN_CENTER);
+        draw_text_in(rect(card.x, card.y + S(62), card.w, S(20)), "Drop a microscope image (.vsi, .tif), a config file or an image folder here,", FONT_NORMAL, T.text_dim, ALIGN_CENTER);
+        draw_text_in(rect(card.x, card.y + S(84), card.w, S(20)), "or start on the right: 1 choose a config, 2 run the steps, 3 correct the images.", FONT_NORMAL, T.text_dim, ALIGN_CENTER);
+        draw_text_in(rect(card.x, card.y + S(114), card.w, S(18)), "buddy desktop", FONT_SMALL, T.text_off, ALIGN_CENTER);
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);

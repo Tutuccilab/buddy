@@ -316,7 +316,7 @@ int app_main(int argc, char **argv) {
     ui_init(plat_scale());
     make_icon();
     A.viewer = viewer_new();
-    A.left_w = 272; A.right_w = 404; A.panel = 2;
+    A.left_w = 300; A.right_w = 404; A.panel = 0;           /* a new session starts at the pipeline */
     config_defaults();
     log_hook = log_to_window;
     plat_live_redraw(live_redraw);
