@@ -77,7 +77,7 @@ static const char EXAMPLE_CONFIG[] =
     "  },\n"
     "\n"
     "  \"hardware\": {\n"
-    "    \"_about\": \"use_gpu: Omnipose + bud model; gpu_spot_detection: the spot steps in Python buddy (this program does them on the processor); without a GPU all runs on the CPU\",\n"
+    "    \"_about\": \"use_gpu: Omnipose + bud model; gpu_spot_detection: the filters of the spot steps; without a GPU all runs on the CPU\",\n"
     "    \"use_gpu\": true,\n"
     "    \"gpu_spot_detection\": true\n"
     "  },\n"

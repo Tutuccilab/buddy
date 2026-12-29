@@ -2,6 +2,7 @@
    Every step follows the Python version (Big-FISH, SciPy, scikit-image, NumPy) operation by operation: the same
    number types, the same order of additions. Do not "simplify" the sums here: the results are compared exactly. */
 #include "spots.h"
+#include "cuda_filter.h"
 #include <math.h>
 #include <stdlib.h>
 #include <float.h>
@@ -328,6 +329,72 @@ static void filter_strip(void *ctx, int index)
     scratch_give(sc);
 }
 
+/* ---- the filters on the graphics card ---- */
+static bool card_wanted;                      /* "gpu_spot_detection" */
+static int card_state;                        /* 0 not tried, 1 gives the numbers of the processor, -1 not used */
+static bool card_used;
+void spots_use_card(bool on) { card_wanted = on; }
+bool spots_on_card(void) { return card_used; }
+static bool filter_on_card(const FilterJob *j, int rows_most)
+{
+    CudaFilter f = { .kind = j->kind == FILTER_BACKGROUND ? 1 : 2, .d = j->d, .h = j->h, .w = j->w, .in = j->in16, .out = j->out16, .nearest = j->edge == EDGE_NEAREST };
+    for (int a = 0; a < 3; a++) {
+        f.use[a] = j->use[a];
+        for (int o = 0; o < 2; o++) { f.k[a][o] = j->k[a][o].w; f.r[a][o] = j->k[a][o].r; }
+    }
+    return cuda_filter(&f, rows_most);
+}
+static void filter_on_processor(FilterJob *j)
+{
+    static Mutex *one;                        /* one filter at a time: the work memory is shared */
+    if (!one) { one = mutex_new(); scratch_lock = mutex_new(); }
+    mutex_lock(one);
+    Guard g;
+    bool ok = TRY(&g);
+    if (ok) { parallel_for((j->h + STRIP_ROWS - 1) / STRIP_ROWS, filter_strip, j); guard_ok(&g); }
+    scratch_free(ok);
+    mutex_unlock(one);
+    if (!ok) fail("%s", g.message);
+}
+/* Before the card is trusted: a small stack with awkward sizes through this filter on the card (in strips of 16 rows)
+   and on the processor. The sums must be the same doubles, bit for bit, and the pixels made of them the same. Once
+   per kind of filter is enough: the code on the card is the same for every stack. */
+static bool card_agrees(const FilterJob *real)
+{
+    enum { D = 7, H = 45, W = 53 };
+    size_t n = (size_t)D * H * W;
+    u16 *in = NEW_RAW(u16, n), *a = NEW_RAW(u16, n), *b = NEW_RAW(u16, n);
+    double *x = NEW_RAW(double, n), *sum = NEW_RAW(double, n), *part = NEW_RAW(double, n), *card = NEW_RAW(double, n);
+    u32 seed = 2024;
+    for (size_t i = 0; i < n; i++) {                           /* noise, with a few very bright and very dark pixels */
+        seed = seed * 1664525u + 1013904223u;
+        u32 v = seed >> 16;
+        in[i] = (u16)(v % 97 == 0 ? 65535 : v % 89 == 0 ? 0 : v % 6000);
+        x[i] = in[i] * (1.0 / 65535);
+    }
+    /* the sums on the processor: the plain filter makes them with the same passes */
+    FilterJob p = *real;
+    p.kind = FILTER_PLAIN; p.d = D; p.h = H; p.w = W; p.in = x; p.in16 = NULL; p.out16 = NULL;
+    for (int turn = 0; turn < (real->kind == FILTER_LOG ? 3 : 1); turn++) {
+        for (int q = 0; q < 3; q++) p.order[q] = real->kind == FILTER_LOG && q == turn ? 2 : 0;
+        p.out = turn ? part : sum;
+        filter_on_processor(&p);
+        if (turn) for (size_t i = 0; i < n; i++) sum[i] += part[i];
+    }
+    FilterJob j = *real;
+    j.d = D; j.h = H; j.w = W; j.in16 = in;
+    j.out16 = a;
+    filter_on_processor(&j);
+    j.out16 = b;
+    CudaFilter f = { .kind = j.kind == FILTER_BACKGROUND ? 1 : 2, .d = D, .h = H, .w = W, .in = in, .out = b, .nearest = j.edge == EDGE_NEAREST, .raw = card };
+    for (int q = 0; q < 3; q++) { f.use[q] = j.use[q]; for (int o = 0; o < 2; o++) { f.k[q][o] = j.k[q][o].w; f.r[q][o] = j.k[q][o].r; } }
+    bool same = cuda_filter(&f, 16) && !memcmp(sum, card, n * sizeof(double));
+    f.raw = NULL;
+    same = same && cuda_filter(&f, 16) && !memcmp(a, b, n * sizeof(u16));
+    mem_free(in); mem_free(a); mem_free(b); mem_free(x); mem_free(sum); mem_free(part); mem_free(card);
+    return same;
+}
+
 static void filter_run(FilterJob *j, const double sigma[3], bool derivative)
 {
     for (int a = 0; a < 3; a++) {
@@ -338,15 +405,21 @@ static void filter_run(FilterJob *j, const double sigma[3], bool derivative)
         j->k[a][0] = gauss_weights(sigma[a], 0);
         if (derivative) j->k[a][1] = gauss_weights(sigma[a], 2);
     }
-    static Mutex *one;                        /* one filter at a time: the work memory is shared */
-    if (!one) { one = mutex_new(); scratch_lock = mutex_new(); }
-    mutex_lock(one);
-    Guard g;
-    bool ok = TRY(&g);
-    if (ok) { parallel_for((j->h + STRIP_ROWS - 1) / STRIP_ROWS, filter_strip, j); guard_ok(&g); }
-    scratch_free(ok);
-    mutex_unlock(one);
-    if (!ok) fail("%s", g.message);
+    bool done = false;
+    card_used = false;
+    if (j->kind != FILTER_PLAIN && card_wanted && card_state >= 0 && cuda_ready()) {
+        static bool checked[3];
+        if (!checked[j->kind]) {
+            checked[j->kind] = true;
+            if (card_agrees(j)) card_state = 1;
+            else {
+                card_state = -1;
+                log_line("the spot filters on the graphics card do not give exactly the numbers of the processor (or the card cannot run them): the processor does them");
+            }
+        }
+        if (card_state > 0) done = card_used = filter_on_card(j, 0);
+    }
+    if (!done) filter_on_processor(j);
     for (int a = 0; a < 3; a++) { weights_free(j->k[a][0]); weights_free(j->k[a][1]); }
 }
 
@@ -602,6 +675,7 @@ ThresholdCurve threshold_curve(Arr log_image, Arr maxima)
     return c;
 }
 
+double spot_seconds[3];
 /* ---- detection (buddy.spots.detection.detect_spots) --------------------------------------------------- */
 Detection detect_spots(Arr stack, Arr filtered, int ifx_1, int ifx_2, const SpotSettings *s, bool keep)
 {
@@ -612,13 +686,18 @@ Detection detect_spots(Arr stack, Arr filtered, int ifx_1, int ifx_2, const Spot
     memset(&r, 0, sizeof r);
     double px[3];
     spot_radius_px(s, px);
-    Arr log = log_filter(filtered, px), maxima = local_maxima(log, px);
+    double tic = now();
+    Arr log = log_filter(filtered, px);
+    spot_seconds[0] = now() - tic; tic = now();
+    Arr maxima = local_maxima(log, px);
+    spot_seconds[1] = now() - tic; tic = now();
     r.threshold = s->threshold;
     if (isnan(r.threshold)) {
         r.curve = threshold_curve(log, maxima);
         r.threshold = r.curve.chosen;
     }
     Table all = spots_above(log, maxima, r.threshold);
+    spot_seconds[2] = now() - tic;
 
     /* the spots of the in-focus planes, with the pixel under them in the stack and in the filtered stack */
     int n = 0;

@@ -219,6 +219,90 @@ CONV_KERNEL(k_conv, 8, 0)
 CONV_KERNEL(k_conv_g, 8, 1)
 CONV_KERNEL(k_conv16, 16, 0)
 CONV_KERNEL(k_conv16_g, 16, 1)
+/* ================================================================================== filters of the spot detection
+   These must give exactly the numbers of spots.c, bit for bit: doubles, the same sums in the same order, and a
+   multiplication and an addition never merged into one operation (the pragma; the emulator of the tests is compiled
+   with -ffp-contract=off). spots.c compares card and processor on a small stack before it trusts the card.
+
+   Stacks are [planes][rows][w]. Row y of the grid is the plane, the threads count the pixels of a plane of the
+   output (H rows). */
+#ifndef CUDA_EMU
+#pragma clang fp contract(off)
+#endif
+typedef unsigned short pix;
+#define PLANE i64 z = (i64)image + BLOCK_Y; int at = first + THREAD_X
+
+static inline __attribute__((always_inline)) int edge_at(int i, int n, int nearest) {
+    if (nearest) return i < 0 ? 0 : i >= n ? n - 1 : i;
+    int p = 2 * n;
+    i %= p;
+    if (i < 0) i += p;
+    return i < n ? i : p - 1 - i;
+}
+
+/* 16-bit pixels as doubles between 0 and 1. x: pixels [planes][h][w], out: doubles of the same shape. */
+KERNEL void k_s_double(CUDA_PARAMS) {
+    PLANE;
+    UNUSED6(y, wt, b, H, W, ci); UNUSED(co); UNUSED(k); UNUSED(stride); UNUSED(flags);
+    if (at < 0 || (i64)at >= (i64)h * w) return;
+    i64 i = z * h * w + at;
+    ((double *)(void *)out)[i] = ((const pix *)(const void *)x)[i] * (1.0 / 65535);
+}
+
+/* One pass of a symmetric filter along one axis: the middle first, then the pairs of neighbours from the farthest to
+   the nearest, as pass_z, pass_y and pass_x of spots.c.
+   x: doubles [planes][h][w], out: doubles [planes][H][w]; row 0 of out is row `stride` of x, and row 0 of x is row
+   `flags` of the whole image. wt: the 2 k + 1 weights. ci: the axis (0 z, 1 y, 2 x), W: the size of the whole image
+   along it, co: 1 = edge pixels repeated, 0 = mirrored. */
+KERNEL void k_s_pass(CUDA_PARAMS) {
+    PLANE;
+    UNUSED(y); UNUSED(b);
+    if (at < 0 || (i64)at >= (i64)H * w) return;
+    int row = at / w + stride, col = at % w;
+    const double *in = (const double *)(const void *)x, *wm = (const double *)(const void *)wt + k;
+    i64 plane = (i64)h * w, here = z * plane + (i64)row * w + col;
+    double v = in[here] * wm[0];
+    for (int j = k; j >= 1; j--) {
+        i64 m, q;
+        if (ci == 0) { m = (i64)edge_at((int)z - j, W, co) * plane + (i64)row * w + col; q = (i64)edge_at((int)z + j, W, co) * plane + (i64)row * w + col; }
+        else if (ci == 1) { m = z * plane + (i64)(edge_at(flags + row - j, W, co) - flags) * w + col; q = z * plane + (i64)(edge_at(flags + row + j, W, co) - flags) * w + col; }
+        else { m = z * plane + (i64)row * w + edge_at(col - j, W, co); q = z * plane + (i64)row * w + edge_at(col + j, W, co); }
+        v += (in[m] + in[q]) * wm[j];
+    }
+    ((double *)(void *)out)[z * H * w + at] = v;
+}
+
+/* out = x + y, doubles [planes][H][w]. out may be x. */
+KERNEL void k_s_add(CUDA_PARAMS) {
+    PLANE;
+    UNUSED6(wt, b, h, W, ci, co); UNUSED(k); UNUSED(stride); UNUSED(flags);
+    if (at < 0 || (i64)at >= (i64)H * w) return;
+    i64 i = z * H * w + at;
+    ((double *)(void *)out)[i] = ((const double *)(const void *)x)[i] + ((const double *)(const void *)y)[i];
+}
+
+/* The background filter's last step. x: the filtered doubles [planes][H][w], y: the pixels [planes][h][w] (row 0 of
+   x is row `stride` of y), out: pixels [planes][H][w] = pixel - filtered where the pixel is brighter, else 0. */
+KERNEL void k_s_background(CUDA_PARAMS) {
+    PLANE;
+    UNUSED6(wt, b, W, ci, co, k); UNUSED(flags);
+    if (at < 0 || (i64)at >= (i64)H * w) return;
+    double r = ((const double *)(const void *)x)[z * H * w + at];
+    double f = r < 0 ? 0 : r > 1 ? 1 : r;
+    pix g = (pix)__builtin_rint(f * 65535.0), p = ((const pix *)(const void *)y)[z * h * w + (i64)stride * w + at];
+    ((pix *)(void *)out)[z * H * w + at] = p > g ? (pix)(p - g) : 0;
+}
+
+/* The LoG filter's last step: sign turned, negative values 0, back to 16 bits. x: doubles, out: pixels, [planes][H][w]. */
+KERNEL void k_s_log(CUDA_PARAMS) {
+    PLANE;
+    UNUSED6(y, wt, b, h, W, ci); UNUSED(co); UNUSED(k); UNUSED(stride); UNUSED(flags);
+    if (at < 0 || (i64)at >= (i64)H * w) return;
+    double f = -((const double *)(const void *)x)[z * H * w + at];
+    if (!(f > 0)) f = 0;
+    f = __builtin_rint(f * 65535.0);
+    ((pix *)(void *)out)[z * H * w + at] = (pix)(f > 65535 ? 65535 : f);
+}
 #else
 typedef int cuda_kernels_not_used_here;
 #endif

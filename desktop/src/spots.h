@@ -31,6 +31,8 @@ void focus_free(Focus *f);
 /* ---- the stages of the detection (stack: U16; every result is a new array) ---- */
 /* scipy.ndimage.gaussian_filter of a stack of doubles: sigma and order (0, or 2 = second derivative) per axis z, y, x */
 void gauss_filter3(const double *in, double *out, int d, int h, int w, const double sigma[3], const int order[3], Edge e);
+void spots_use_card(bool on);      /* "gpu_spot_detection": the two filters below on an NVIDIA card when cuda_start() found one; same numbers */
+bool spots_on_card(void);          /* the last filter ran on the card */
 Arr remove_background(Arr stack, const double sigma[3]);       /* stack - gaussian(stack), never below 0 */
 Arr log_filter(Arr filtered, const double sigma[3]);           /* -Laplacian of Gaussian, negative values 0 */
 Arr local_maxima(Arr log_image, const double distance[3]);           /* U8: 1 where a pixel is the largest of its neighbourhood */
@@ -54,6 +56,7 @@ typedef struct {
 } Detection;
 Detection detect_spots(Arr stack, Arr filtered, int ifx_1, int ifx_2, const SpotSettings *s, bool keep);
 void detection_free(Detection *d);
+extern double spot_seconds[3];    /* of the last detect_spots: LoG filter, local maxima, threshold and spots (for the log) */
 
 /* ---- dense regions ---- */
 typedef struct {

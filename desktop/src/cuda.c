@@ -246,6 +246,7 @@ bool cuda_start(void) {
 }
 void cuda_enable(bool on) { S.wish = on; }
 bool cuda_on(void) { return S.wish && S.ready; }
+bool cuda_ready(void) { return S.ready; }
 const char *cuda_name(void) { return S.name; }
 const char *cuda_problem(void) { return S.problem; }
 
@@ -511,6 +512,125 @@ done:
     }
     unlock();
     if (r) for (int i = 0; i < net->n_out; i++) { mem_free(out[i].v); out[i].v = NULL; }
+    if (r == STOPPED) fail("stopped");
+    return r == 0;
+}
+
+/* ================================================================================================= spot filters */
+/* The background filter (kind 1) or the LoG filter (kind 2) of spots.c on the card, in strips of rows as there, with
+   the kernels k_s_... The result is that of the processor, bit for bit (spots.c checks that once on a small stack).
+   false: nothing useful is in f->out and the processor must do the work (the card is full, or was switched off). */
+static int filter_strips(const CudaFilter *f, int rows_most) {
+    int d = f->d, h = f->h, w = f->w, reach = 0, r = 0;
+    for (int o = 0; o < 2; o++) if (f->use[1] && f->k[1][o]) reach = MAX(reach, f->r[1][o]);
+    u64 wt[3][2] = {{0}};
+    CUdeviceptr buf[7] = {0};                               /* pixels in, pixels out, a, zf, tmp, sum, v */
+    for (int a = 0; a < 3 && !r; a++) for (int o = 0; o < 2 && !r; o++)
+        if (f->use[a] && f->k[a][o]) {
+            CUdeviceptr p = 0;
+            size_t bytes = (size_t)(2 * f->r[a][o] + 1) * 8;
+            r = note(cuMemAlloc(&p, bytes), "cuMemAlloc(");
+            wt[a][o] = p;
+            if (!r) r = note(cuMemcpyHtoD(p, f->k[a][o] - f->r[a][o], bytes), "cuMemcpyHtoD(");
+        }
+    CUdeviceptr one = 0;
+    const double unit = 1;
+    if (!r) r = note(cuMemAlloc(&one, 8), "cuMemAlloc(");
+    if (!r) r = note(cuMemcpyHtoD(one, &unit, 8), "cuMemcpyHtoD(");
+    size_t free_bytes = 0, total = 0;
+    if (!r) r = note(cuMemGetInfo(&free_bytes, &total), "cuMemGetInfo(");
+    /* rows per strip: as many as fit in half of the free memory, at most rows_most */
+    int rows = MIN(h, rows_most);
+    size_t per_row = (size_t)d * (size_t)w;
+#define NEED(rows) (per_row * ((size_t)((rows) + 2 * reach) * (2 + 16) + (size_t)(rows) * (2 + 24)))
+    while (!r && rows > 8 && NEED(rows) > free_bytes / 2) rows /= 2;
+    if (!r && NEED(rows) > free_bytes / 2) r = CU_OUT_OF_MEMORY;
+    if (!r) {
+        size_t in_n = per_row * (size_t)(MIN(h, rows + 2 * reach)), n = per_row * (size_t)rows;
+        size_t bytes[7] = { in_n * 2, n * 2, in_n * 8, in_n * 8, n * 8, n * 8, n * 8 };
+        for (int i = 0; i < 7 && !r; i++) { r = cuMemAlloc(&buf[i], bytes[i]); if (r != CU_OUT_OF_MEMORY) note(r, "cuMemAlloc("); }
+    }
+    for (int y0 = 0; y0 < h && !r; y0 += rows) {
+        if (cancel_requested) { r = STOPPED; break; }
+        int y1 = MIN(h, y0 + rows), lo = MAX(0, y0 - reach), hi = MIN(h, y1 + reach), in_rows = hi - lo, out_rows = y1 - y0;
+        size_t in_plane = (size_t)in_rows * (size_t)w, plane = (size_t)out_rows * (size_t)w;
+        for (int z = 0; z < d && !r; z++)
+            r = note(cuMemcpyHtoD(buf[0] + (size_t)z * in_plane * 2, f->in + ((size_t)z * (size_t)h + (size_t)lo) * (size_t)w, in_plane * 2), "cuMemcpyHtoD(");
+        if (r) break;
+        Args a = { { buf[0], 0, buf[2], 0, 0 }, { in_rows, w, in_rows, 0, 0, 0, 0, 0, 0, 0, 0 } };
+        r = launch(CUDA_k_s_double, &a, 0, (i64)in_plane, d);
+        /* one pass along an axis; from: rows of the input buffer (in_rows or out_rows), to: rows of the output */
+#define PASS(axis, order, src, src_rows, dst, dst_rows, off, first_row) do { \
+            Args q = { { src, 0, dst, wt[axis][order], 0 }, \
+                       { src_rows, w, dst_rows, axis == 0 ? d : axis == 1 ? h : w, axis, f->nearest, f->r[axis][order], off, first_row, 0, 0 } }; \
+            if (!r) r = launch(CUDA_k_s_pass, &q, 0, (i64)(dst_rows) * w, d); \
+        } while (0)
+        /* as strip_yx of spots.c: src holds in_rows rows; the result in dst (out_rows rows); returns nothing */
+#define YX(src, order_y, order_x, dst) do { \
+            CUdeviceptr s_ = src; int rows_ = in_rows, off_ = y0 - lo; \
+            if (f->use[1]) { PASS(1, order_y, s_, rows_, buf[4], out_rows, off_, lo); s_ = buf[4]; rows_ = out_rows; off_ = 0; } \
+            if (f->use[2]) PASS(2, order_x, s_, rows_, dst, out_rows, off_, 0); \
+            else { Args q = { { s_, 0, dst, one, 0 }, { rows_, w, out_rows, w, 2, 0, 0, off_, 0, 0, 0 } };          /* a copy: times 1 */ \
+                   if (!r) r = launch(CUDA_k_s_pass, &q, 0, (i64)out_rows * w, d); } \
+        } while (0)
+        CUdeviceptr z0 = buf[2];
+        if (f->kind == 2) {
+            CUdeviceptr z2 = buf[2];
+            if (f->use[0]) { PASS(0, 1, buf[2], in_rows, buf[3], in_rows, 0, 0); z2 = buf[3]; }
+            YX(z2, 0, 0, buf[5]);
+            if (f->use[0]) { PASS(0, 0, buf[2], in_rows, buf[3], in_rows, 0, 0); z0 = buf[3]; }
+            YX(z0, 1, 0, buf[6]);
+            Args add = { { buf[5], buf[6], buf[5], 0, 0 }, { out_rows, w, out_rows, 0, 0, 0, 0, 0, 0, 0, 0 } };
+            if (!r) r = launch(CUDA_k_s_add, &add, 0, (i64)plane, d);
+            YX(z0, 0, 1, buf[6]);
+            if (!r) r = launch(CUDA_k_s_add, &add, 0, (i64)plane, d);
+            Args last = { { buf[5], 0, buf[1], 0, 0 }, { out_rows, w, out_rows, 0, 0, 0, 0, 0, 0, 0, 0 } };
+            if (!r && !f->raw) r = launch(CUDA_k_s_log, &last, 0, (i64)plane, d);
+        } else {
+            if (f->use[0]) { PASS(0, 0, buf[2], in_rows, buf[3], in_rows, 0, 0); z0 = buf[3]; }
+            YX(z0, 0, 0, buf[5]);
+            Args last = { { buf[5], buf[0], buf[1], 0, 0 }, { in_rows, w, out_rows, 0, 0, 0, 0, y0 - lo, 0, 0, 0 } };
+            if (!r && !f->raw) r = launch(CUDA_k_s_background, &last, 0, (i64)plane, d);
+        }
+#undef YX
+#undef PASS
+        for (int z = 0; z < d && !r; z++) {
+            size_t to = ((size_t)z * (size_t)h + (size_t)y0) * (size_t)w;
+            if (f->raw) r = note(cuMemcpyDtoH(f->raw + to, buf[5] + (size_t)z * plane * 8, plane * 8), "cuMemcpyDtoH(");
+            else r = note(cuMemcpyDtoH(f->out + to, buf[1] + (size_t)z * plane * 2, plane * 2), "cuMemcpyDtoH(");
+        }
+    }
+    if (r > 0 && r != CU_OUT_OF_MEMORY) note(cuCtxSynchronize(), "cuCtxSynchronize(");
+    for (int i = 0; i < 7; i++) if (buf[i]) note(cuMemFree(buf[i]), "cuMemFree(");
+    if (one) note(cuMemFree(one), "cuMemFree(");
+    for (int a = 0; a < 3; a++) for (int o = 0; o < 2; o++) if (wt[a][o]) note(cuMemFree(wt[a][o]), "cuMemFree(");
+    return r ? r : S.error;
+}
+bool cuda_filter(const CudaFilter *f, int rows_most) {
+    if (!S.ready || f->d < 1 || f->h < 1 || f->w < 1 || f->d > 65535 || (i64)f->h * f->w > 0x7fffff00) return false;
+    lock();
+    int r = -1;
+    bool fatal = false, pushed = false;
+    CUcontext was;
+    S.error = 0; S.where[0] = 0;
+    if (!S.ready) goto done;
+    fatal = true;
+    S.problem[0] = 0;
+    if (note(cuCtxPushCurrent(S.ctx), "cuCtxPushCurrent(")) goto done;
+    pushed = true;
+    r = filter_strips(f, rows_most > 0 ? rows_most : 256);
+    if (r == CU_OUT_OF_MEMORY && !S.error) {
+        if (!S.told_large) log_line("the graphics card has too little free memory for the spot filters: the processor does them");
+        S.told_large = true;
+    }
+    if (!r || r == STOPPED || (r == CU_OUT_OF_MEMORY && !S.error)) fatal = false;
+done:
+    if (pushed && note(cuCtxPopCurrent(&was), "cuCtxPopCurrent(")) { fatal = true; r = S.error; }
+    if (fatal) {
+        if (!S.problem[0]) describe_error("spot filter");
+        switch_off();
+    }
+    unlock();
     if (r == STOPPED) fail("stopped");
     return r == 0;
 }

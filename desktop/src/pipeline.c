@@ -508,15 +508,18 @@ static void spots_image(const Config *c, Image *im) {
         log_line("..channel %s: [%d, %d], max focus slice %d", ch, f.ifx_1, f.ifx_2, f.z_max_focus);
 
         report(im->stem, str_fmt("background filter (%s)", ch));
+        double t_focus = now() - tic, tic2 = now();
         Arr filtered = remove_background(stack, s.sigma);
-        json_set(r, "filter_backend", json_str("cpu (C)"));
+        double t_background = now() - tic2;
+        json_set(r, "filter_backend", json_str(spots_on_card() ? "gpu (C, CUDA)" : "cpu (C)"));
 
         report(im->stem, str_fmt("detecting spots (%s)", ch));
         const Json *thr = json_get(cfg_ch, "threshold");
         s.threshold = json_is_null(thr) ? NAN : thr->num;
         Detection d = detect_spots(stack, filtered, f.ifx_1, f.ifx_2, &s, false);
+        tic2 = now();
         json_set(r, "threshold", json_is_null(thr) ? (isnan(d.threshold) ? json_null() : json_float(d.threshold)) : json_copy(thr));
-        json_set(r, "detection_backend", json_str("cpu (C)"));
+        json_set(r, "detection_backend", json_str(spots_on_card() ? "gpu (C, CUDA) + cpu (C)" : "cpu (C)"));
         /* the filtered stack with the planes outside the focus range emptied, and its projection */
         size_t plane = (size_t)filtered.h * (size_t)filtered.w * sizeof(u16);
         Arr selected = { U16, f.ifx_2 - f.ifx_1, filtered.h, filtered.w, arr_plane(filtered, f.ifx_1) };
@@ -532,6 +535,8 @@ static void spots_image(const Config *c, Image *im) {
         Buf thr_text = {0};
         json_python(&thr_text, json_get(r, "threshold"));
         log_line("..channel %s: found %d spots, threshold=%s", ch, d.spots.n, thr_text.v);
+        log_line("....seconds: focus %.1f, background filter %.1f, LoG filter %.1f, local maxima %.1f, threshold and spots %.1f, saving %.1f",
+                 t_focus, t_background, spot_seconds[0], spot_seconds[1], spot_seconds[2], now() - tic2);
         for (int i = 0; i < d.spots.n; i++) for (int q = 0; q < 3; q++) PUSH(all, d.spots.v[(size_t)i * (size_t)d.spots.cols + (size_t)q]);
         t_detect += now() - tic;
 
@@ -792,7 +797,10 @@ static int run_step(const PipelineRun *run) {
         est.phase[1].prior = prior_seconds(c.outputdir, b, 2);
         if (est.phase[0].prior <= 0) est.phase[0].prior = 80;
         if (est.phase[1].prior <= 0) est.phase[1].prior = 20;
-        log_line("spot detection and decomposition run on the processor%s", json_true(json_get(c.flat, "gpu_spot_detection"), false) ? " (gpu_spot_detection is true, but only Python buddy uses the graphics card for the spot steps)" : "");
+        bool card = json_true(json_get(c.flat, "gpu_spot_detection"), false) && cuda_start();
+        spots_use_card(card);
+        if (card) log_line("spot filters (background and LoG) run on the graphics card: %s; local maxima and decomposition on the processor", cuda_name());
+        else log_line("spot detection and decomposition run on the processor%s", json_true(json_get(c.flat, "gpu_spot_detection"), false) ? " (gpu_spot_detection is true, but no NVIDIA graphics card can be used)" : "");
         if (json_true(json_get(c.bud, "enabled"), false)) {
             gpu_setup(&c);
             emit(ENGINE_WAITING, -1, "Spots: loading the bud model");
