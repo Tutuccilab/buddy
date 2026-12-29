@@ -98,20 +98,24 @@ static void put_row(const Vol *a, bool half, int z, int y, int x0, int x1, float
     default: copy_pixels(s, half, a->c, x0, x1, p, cp);
     }
 }
-/* 3 x 3 x 3 convolution (zeros around the map), bias, relu. low: a map of half the size, doubled, whose channels come first (NULL: none) */
-static Vol conv(const Glint *g, const Conv *o, const Vol *low, const Vol *a) {
+/* 3 x 3 x 3 convolution (zeros around the map), bias, relu. low: a map of half the size, doubled, whose channels come first (NULL: none).
+   use: which 4 x 4 blocks of the result are needed; the others stay 0 */
+static Vol conv(const Glint *g, const Conv *o, const Vol *low, const Vol *a, const u8 *use) {
     const NnKernels *K = g->k;
     int NR = K->vl, ci = o->ci, co = o->co, cp = UP(ci, NR), cop = UP(co, NR), panels = cop / NR, T = 2;
     int D = a->d, H = a->h, W = a->w, nx = (W + 3) / 4;
     if ((low ? low->c : 0) + a->c != ci) fail("Glint: the network does not fit");
     Vol out = { NULL, D, H, W, co };
-    out.v = NEW_RAW(float, vol_size(out));
+    out.v = NEW(float, vol_size(out));
     size_t row = (size_t)(T * 4 + 2) * (size_t)cp, line = (size_t)(D + 2) * (size_t)ci + (size_t)NR;     /* line: one column of tiles, all planes and one more at both ends */
     float *rows = NEW(float, row * 6), *in = NEW(float, 36 * (size_t)T * line), *mid = NEW_RAW(float, 36 * (size_t)T * (size_t)D * (size_t)cop);
     float *bias = NEW(float, cop), *px = NEW_RAW(float, 16 * cop);
     memcpy(bias, o->b, (size_t)co * sizeof(float));
     for (int y0 = 0; y0 < H; y0 += 4) for (int t0 = 0; t0 < nx; t0 += T) {
         int m = MIN(T, nx - t0), x0 = t0 * 4;
+        const u8 *on = use + (size_t)(y0 / 4) * (size_t)nx + (size_t)t0;
+        while (m > 0 && !on[m - 1]) m--;
+        if (!m) continue;
         for (int z = 0; z < D; z++) {
             int xa = MAX(x0 - 1, 0), xb = MIN(x0 + 4 * m + 1, W);              /* the six rows under these tiles */
             memset(rows, 0, row * 6 * sizeof(float));
@@ -122,16 +126,16 @@ static Vol conv(const Glint *g, const Conv *o, const Vol *low, const Vol *a) {
                 if (low) put_row(low, true, z, y, xa, xb, r, cp);
                 put_row(a, false, z, y, xa, xb, r + (low ? low->c : 0), cp);
             }
-            for (int t = 0; t < m; t++) {
+            for (int t = 0; t < m; t++) if (on[t]) {
                 const float *p[6];
                 for (int i = 0; i < 6; i++) p[i] = rows + (size_t)i * row + (size_t)(t * 4) * (size_t)cp;
                 K->win(p, cp, in + (size_t)t * line + (size_t)(z + 1) * (size_t)ci, (size_t)T * line);     /* writes cp - ci zeros into the next plane, which comes after */
             }
         }
-        for (int f = 0; f < 36; f++) for (int q = 0; q < panels; q++) for (int t = 0; t < m; t++)       /* A: the planes of one tile, sliding by one plane */
+        for (int f = 0; f < 36; f++) for (int q = 0; q < panels; q++) for (int t = 0; t < m; t++) if (on[t])       /* A: the planes of one tile, sliding by one plane */
             K->gemm1(D, 3 * ci, in + ((size_t)f * (size_t)T + (size_t)t) * line, ci, o->packed + ((size_t)f * (size_t)panels + (size_t)q) * 3 * (size_t)ci * (size_t)NR,
                     mid + (((size_t)f * (size_t)T + (size_t)t) * (size_t)D) * (size_t)cop + q * NR, cop);
-        for (int t = 0; t < m; t++) for (int z = 0; z < D; z++) {
+        for (int t = 0; t < m; t++) if (on[t]) for (int z = 0; z < D; z++) {
             K->wout(mid + ((size_t)t * (size_t)D + (size_t)z) * (size_t)cop, (size_t)T * (size_t)D * (size_t)cop, cop, bias, true, px, 4 * (size_t)cop);
             int x1 = x0 + t * 4;
             for (int y = 0; y < 4 && y0 + y < H; y++) for (int x = 0; x < 4 && x1 + x < W; x++) {
@@ -144,8 +148,8 @@ static Vol conv(const Glint *g, const Conv *o, const Vol *low, const Vol *a) {
     mem_free(rows); mem_free(in); mem_free(mid); mem_free(bias); mem_free(px);
     return out;
 }
-static Vol block(const Glint *g, const Conv c[2], const Vol *low, const Vol *a) {
-    Vol x = conv(g, &c[0], low, a), y = conv(g, &c[1], NULL, &x);
+static Vol block(const Glint *g, const Conv c[2], const Vol *low, const Vol *a, u8 *const use[2]) {
+    Vol x = conv(g, &c[0], low, a, use[0]), y = conv(g, &c[1], NULL, &x, use[1]);
     vol_free(&x);
     return y;
 }
@@ -164,17 +168,57 @@ static Vol pool2(const Vol *a) {
     }
     return o;
 }
-/* in: d x h x w x 2, all sides multiples of 4; out: the score before the sigmoid */
-static float *unet(const Glint *g, const Vol *in) {
-    Vol s0 = block(g, g->down[0], NULL, in), p0 = pool2(&s0);
-    Vol s1 = block(g, g->down[1], NULL, &p0), p1 = pool2(&s1);
+/* What has to be computed, worked out backwards from the pixels whose score is wanted. A block that is computed gets
+   all 6 x 6 pixels it reads, so its values are the same, bit for bit, as when everything is computed. */
+static u8 *blocks_of(const u8 *want, int h, int w) {                              /* the 4 x 4 blocks with a wanted pixel */
+    int nx = (w + 3) / 4;
+    u8 *b = NEW(u8, (size_t)((h + 3) / 4) * (size_t)nx);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (want[y * w + x]) b[y / 4 * nx + x / 4] = 1;
+    return b;
+}
+static void mark_read(const u8 *use, int h, int w, u8 *want) {                    /* adds the pixels these blocks read */
+    int nx = (w + 3) / 4;
+    for (int b = 0; b < (h + 3) / 4; b++) for (int a = 0; a < nx; a++) if (use[b * nx + a])
+        for (int y = MAX(4 * b - 1, 0); y < MIN(4 * b + 5, h); y++) for (int x = MAX(4 * a - 1, 0); x < MIN(4 * a + 5, w); x++) want[y * w + x] = 1;
+}
+static void plan(const u8 *want, int h, int w, u8 *use[2]) {                      /* the two convolutions of a block() */
+    u8 *t = NEW(u8, (size_t)h * (size_t)w);
+    use[1] = blocks_of(want, h, w);
+    mark_read(use[1], h, w, t);
+    use[0] = blocks_of(t, h, w);
+    mem_free(t);
+}
+/* in: d x h x w x 2, all sides multiples of 4; want: h x w, the pixels to score; out: the score before the sigmoid */
+static float *unet(const Glint *g, const Vol *in, const u8 *want) {
+    int h = in->h, w = in->w, h1 = h / 2, w1 = w / 2, h2 = h / 4, w2 = w / 4;
+    u8 *a0 = NEW(u8, (size_t)h * (size_t)w), *a1 = NEW(u8, (size_t)h1 * (size_t)w1), *a1b = NEW(u8, (size_t)h1 * (size_t)w1), *a2 = NEW(u8, (size_t)h2 * (size_t)w2), *a2b = NEW(u8, (size_t)h2 * (size_t)w2);
+    u8 *use[5][2];                                                                /* down 0, down 1, mid, up 0, up 1 */
+    plan(want, h, w, use[4]);
+    mark_read(use[4][0], h, w, a0);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (a0[y * w + x]) a1[y / 2 * w1 + x / 2] = 1;
+    plan(a1, h1, w1, use[3]);
+    mark_read(use[3][0], h1, w1, a1b);
+    for (int y = 0; y < h1; y++) for (int x = 0; x < w1; x++) if (a1b[y * w1 + x]) a2[y / 2 * w2 + x / 2] = 1;
+    plan(a2, h2, w2, use[2]);
+    mark_read(use[2][0], h2, w2, a2b);
+    for (int y = 0; y < h1; y++) for (int x = 0; x < w1; x++) if (a2b[y / 2 * w2 + x / 2]) a1b[y * w1 + x] = 1;
+    plan(a1b, h1, w1, use[1]);
+    memset(a1, 0, (size_t)h1 * (size_t)w1);
+    mark_read(use[1][0], h1, w1, a1);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (a1[y / 2 * w1 + x / 2]) a0[y * w + x] = 1;
+    plan(a0, h, w, use[0]);
+    mem_free(a0); mem_free(a1); mem_free(a1b); mem_free(a2); mem_free(a2b);
+
+    Vol s0 = block(g, g->down[0], NULL, in, use[0]), p0 = pool2(&s0);
+    Vol s1 = block(g, g->down[1], NULL, &p0, use[1]), p1 = pool2(&s1);
     vol_free(&p0);
-    Vol m = block(g, g->mid, NULL, &p1);
+    Vol m = block(g, g->mid, NULL, &p1, use[2]);
     vol_free(&p1);
-    Vol u0 = block(g, g->up[0], &m, &s1);
+    Vol u0 = block(g, g->up[0], &m, &s1, use[3]);
     vol_free(&m); vol_free(&s1);
-    Vol u1 = block(g, g->up[1], &u0, &s0);
+    Vol u1 = block(g, g->up[1], &u0, &s0, use[4]);
     vol_free(&u0); vol_free(&s0);
+    for (int i = 0; i < 5; i++) for (int k = 0; k < 2; k++) mem_free(use[i][k]);
     size_t n = (size_t)in->d * (size_t)in->h * (size_t)in->w;
     float *out = NEW_RAW(float, n);
     for (size_t i = 0; i < n; i++) { float v = g->head_b; const float *p = u1.v + i * (size_t)u1.c; for (int c = 0; c < u1.c; c++) v += p[c] * g->head_w[c]; out[i] = v; }
@@ -269,10 +313,17 @@ static void score_tile(void *ctx, int job) {
         for (int c = 0; c < s->channels; c++) if (c != s->target) { float v = ((const float *)s->norm[c].p)[at]; other = v > other ? v : other; }
         p[0] = ((const float *)s->norm[s->target].p)[at]; p[1] = other;
     }
-    float *r = unet(s->g, &in);
-    for (int z = 0; z < s->d; z++) for (int y = y0; y < ye; y++) for (int x = x0; x < xe; x++)
+    /* scores are wanted in the middle of the tile, up to 2 px from the wanted area (a peak looks 2 px around itself) */
+    u8 *want = NEW(u8, (size_t)in.h * (size_t)in.w);
+    for (int y = y0; y < ye; y++) for (int x = x0; x < xe; x++) {
+        u8 *q = &want[(y - ya) * in.w + (x - xa)];
+        if (!s->near) { *q = 1; continue; }
+        for (int b = MAX(y - 2, 0); b <= MIN(y + 2, s->h - 1) && !*q; b++) for (int a = MAX(x - 2, 0); a <= MIN(x + 2, s->w - 1); a++) if (s->near[(size_t)b * (size_t)s->w + (size_t)a]) { *q = 1; break; }
+    }
+    float *r = unet(s->g, &in, want);
+    for (int z = 0; z < s->d; z++) for (int y = y0; y < ye; y++) for (int x = x0; x < xe; x++) if (want[(y - ya) * in.w + (x - xa)])
         s->score[((size_t)z * (size_t)s->h + (size_t)y) * (size_t)s->w + (size_t)x] = 1.0f / (1.0f + expf(-r[((size_t)z * (size_t)in.h + (size_t)(y - ya)) * (size_t)in.w + (size_t)(x - xa)]));
-    mem_free(r); mem_free(in.v);
+    mem_free(r); mem_free(in.v); mem_free(want);
 }
 typedef struct { GlintPeak *v; int n, cap; } PeakList;
 typedef struct { const Score *s; PeakList *plane; } Find;
