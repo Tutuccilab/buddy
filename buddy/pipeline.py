@@ -46,7 +46,7 @@ CODE_MAP = {
     "2 segment": [
         ("cell masks", "segment_cells", "buddy/segmentation/masks.py (Omnipose)", '"segmentation": organism, cell_model, tile, min_size, cells', "DIC_masks.tif"),
         ("nucleus masks", "segment_nuclei", "buddy/segmentation/masks.py (Omnipose)", '"segmentation": nucleus_model, nuclei_min_size, nuclei', "DAPI_masks.tif"),
-        ("clean-up", "clean_up_masks", "buddy/segmentation/cleanup.py", '"segmentation": min_cell_area, expand_px, remove_edge_cells', "DIC_masks_pp.tif, DAPI_masks.tif"),
+        ("clean-up", "clean_up_masks", "buddy/segmentation/cleanup.py", '"segmentation": min_cell_area, expand_px, remove_edge_cells', "DIC_masks_pp.tif, DAPI_masks.tif, DIC_masks_align.tif"),
     ],
     "3 spots": [
         ("in-focus slices", "find_focus", "buddy/spots/detection.py", '"spots": patch_size', "img.json (results)"),
@@ -225,13 +225,20 @@ def segment_nuclei(image):
 
 
 def clean_up_masks(image):
-    """Drop cells without a nucleus / too small / at the edge, grow cells, drop nuclei without a cell -> DIC_masks_pp.tif, DAPI_masks.tif."""
+    """
+    Drop cells without a nucleus / too small / at the edge, grow cells, drop nuclei without a cell -> DIC_masks_pp.tif,
+    DAPI_masks.tif; when edge cells are removed also DIC_masks_align.tif (with the edge cells, for the shift of step 3).
+    """
     from buddy.segmentation import cleanup
-    cells, image.dapi_masks, settings = cleanup.clean_up_masks(image.cell_masks, image.dapi_masks, image.experiment.parameters)
+    cells, image.dapi_masks, settings, shift_masks = cleanup.clean_up_masks(image.cell_masks, image.dapi_masks, image.experiment.parameters)
     image.cell_masks_by_area = cells
     _segmentation_settings(image)["postprocess"] = settings
     io.imsave(image.files.nucleus_masks, image.dapi_masks, check_contrast=False)
     io.imsave(image.files.cell_masks, cells, check_contrast=False)
+    if shift_masks is not None:
+        io.imsave(image.files.shift_masks, shift_masks, check_contrast=False)
+    else:
+        image.files.shift_masks.unlink(missing_ok=True)      # of an earlier run with remove_edge_cells
 
 
 def _segmentation_settings(image):
@@ -348,6 +355,7 @@ def decompose_spots(image):
 
 def align_masks(image, overwrite_corrected=False, n_iter=4000, max_shift=200, radius=20, cutoff=50):
     """Shift the DIC frame (DIC + Omnipose masks) onto the spots (buddy/spots/alignment.py) -> aligned_*.tif, corrected/ masks, img.json (alignment)."""
+    from buddy.reading.readers import md5
     from buddy.spots import alignment
     log.info("aligning DIC / cell masks to detected spots")
     found = []
@@ -356,9 +364,14 @@ def align_masks(image, overwrite_corrected=False, n_iter=4000, max_shift=200, ra
             found.append(np.asarray(image.mrna[ch]["spots"])[:, :3])
         elif image.files.spots(ch).is_file():
             found.append(np.load(image.files.spots(ch))[:, :3])
+    buds, by_model = image.files.corrected_buds, image.results.get("bud_classification", {})
+    unedited = buds.is_file() and md5(buds) == by_model.get("bud_mask_md5")
     result = alignment.align_image(image.files, np.concatenate(found) if found else np.zeros((0, 3)),
                                    previous=image.results.get("alignment"), overwrite_corrected=overwrite_corrected,
+                                   cleanup_settings=getattr(image, "segmentation", {}).get("postprocess") or image.parameters,
                                    n_iter=n_iter, max_shift=max_shift, radius=radius, cutoff=cutoff)
+    if unedited:                            # they may have been moved: still the bud model's, not hand-made
+        by_model["bud_mask_md5"] = md5(buds)
     if result is not None:
         image.results["alignment"], image.cell_masks_aligned, image.aligned_DIC = result
 

@@ -19,7 +19,11 @@ def clean_up_masks(cell_masks, nucleus_masks, parameters):
     """
     The clean-up of step 2: cells without a nucleus and cells smaller than min_cell_area are dropped, optionally
     cells touching the image border (remove_edge_cells), then every cell is grown by expand_px; nuclei without a
-    cell are dropped. Returns (cell masks, nucleus masks, settings used).
+    cell are dropped. Returns (cell masks, nucleus masks, settings used, shift masks).
+
+    shift masks: the cell masks with the edge cells still in (what remove_edge_cells = false gives), or None when
+    remove_edge_cells is off. Step 3 finds the DIC -> fluorescence shift with them: the spots of the edge cells are
+    in the image, and without their cells they pull the shift off.
     """
     min_cell_area = parameters.get("min_cell_area", 20)
     expand_px = parameters.get("expand_px", 0)
@@ -29,10 +33,11 @@ def clean_up_masks(cell_masks, nucleus_masks, parameters):
     cells = remove_cell_masks_with_no_dapi(cell_masks, nucleus_masks)[0]
     log.info(f"..discarding masks of size < {min_cell_area}")
     cells = filter_cells_by_area(cells, get_regionprops(cell_masks), min_cell_area=min_cell_area)[0]
-    n_edge = 0
+    n_edge, shift_masks = 0, None
     if remove_edge:                 # cells cut off by the image border are incomplete (too few RNAs, bud possibly outside)
         from skimage.segmentation import clear_border
         before = set(np.unique(cells)) - {0}
+        shift_masks = expand_masks(cells, expand_px) if expand_px else cells
         cells = clear_border(cells)
         n_edge = len(before - set(np.unique(cells)))
         log.info(f"..removed {n_edge} cell(s) touching the image edge")
@@ -42,7 +47,8 @@ def clean_up_masks(cell_masks, nucleus_masks, parameters):
         log.info(f"..expanding cell masks by {expand_px} px")
         cells = expand_masks(cells, expand_px)
     settings = {"min_cell_area": min_cell_area, "expand_px": expand_px, "remove_edge_cells": remove_edge, "edge_cells_removed": n_edge}
-    return cells, nuclei, settings
+    return cells, nuclei, settings, shift_masks
+
 
 # -------------------------------------------------------------------------------------------------
 # mask clean-up helpers (used by clean_up_masks)
