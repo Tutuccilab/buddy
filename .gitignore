@@ -52,3 +52,7 @@ desktop/buddy
 desktop/buddy.exe
 desktop/models/
 desktop/build/
+
+# the environment and tools made by the installers
+.pixi/
+.tools/
