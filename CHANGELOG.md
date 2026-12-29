@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Fixed: in small images with few cells, step 3 could shift the cell masks by up to 200 px. A shift was scored only on the
+  spots that stayed inside the image, so one that threw out nearly all spots and left a few in a cell looked perfect.
+  A shift must now keep at least 75% of the spots inside the image. Images that aligned well keep the same shift.
 - Fixed: with `"remove_edge_cells": true` the DIC -> fluorescence shift of step 3 could be several px off. It was found
   on the masks without the edge cells, while the spots of those cells still counted. The shift is now found with the
   edge cells included (step 2 keeps them in `DIC_masks_align.tif`); cells without DAPI or below `min_cell_area` stay
