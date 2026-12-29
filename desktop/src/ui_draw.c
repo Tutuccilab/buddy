@@ -4,11 +4,11 @@
 #include "font.h"
 
 Theme T = {
-    .window = 0xff1f2126, .panel = 0xff282a30, .panel_alt = 0xff2e3138, .field = 0xff1a1c20, .field_hover = 0xff202329,
-    .border = 0xff3c4049, .border_strong = 0xff565b66, .text = 0xffe4e6ea, .text_dim = 0xffa3a8b3, .text_off = 0xff6b707b,
-    .accent = 0xff3d7edb, .accent_hover = 0xff4d8ce6, .accent_text = 0xffffffff, .button = 0xff3a3e47, .button_hover = 0xff454a55,
-    .button_down = 0xff30333b, .select = 0xff34506f, .error = 0xffe5645f, .warn = 0xffe0b050, .ok = 0xff6cc07a,
-    .canvas = 0xff000000, .shadow = 0x60000000,
+    .window = 0xff16171b, .panel = 0xff1e2025, .panel_alt = 0xff262930, .field = 0xff141519, .field_hover = 0xff1a1c21,
+    .border = 0xff33363f, .border_strong = 0xff4d525d, .text = 0xffe8eaee, .text_dim = 0xffa6abb6, .text_off = 0xff6a6f7a,
+    .accent = 0xff4a86f0, .accent_hover = 0xff5c95f5, .accent_text = 0xffffffff, .button = 0xff2d3038, .button_hover = 0xff393d47,
+    .button_down = 0xff25282e, .select = 0xff2b4466, .error = 0xffec6a64, .warn = 0xffe3b455, .ok = 0xff6fc47d,
+    .canvas = 0xff0a0b0d, .shadow = 0x60000000,
 };
 
 static struct { u32 *px; int w, h; Rect clip[32]; int clips; } D;

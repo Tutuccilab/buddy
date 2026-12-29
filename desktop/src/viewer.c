@@ -908,6 +908,8 @@ static void kind_icon(Rect r, const Layer *l) {
 static const struct { const char *title, *a, *b; } LIST_GROUPS[] = {
     { "Masks and buds", "masks", "cellcycle" }, { "Spots", "spots", NULL }, { "Filtered channels", "filtered", NULL },
     { "Raw channels", "raw", NULL }, { "Images", "images", NULL }, { "Other", NULL, NULL } };
+bool (*viewer_group_shown)(int list_group);
+void (*viewer_group_show)(int list_group, bool on);
 static bool list_folded[COUNT(LIST_GROUPS)] = { false, false, false, true, false, false };
 static int list_group(const Layer *l) {
     for (int g = 0; g < COUNT(LIST_GROUPS) - 1; g++)
@@ -944,9 +946,11 @@ void viewer_layer_list(Viewer *v, Rect r) {
             draw_round(rect(head.x, head.y + S(2), head.w, head.h - S(3)), S(3), T.panel_alt);
             ui_push_id("layer group", g);
             Rect box = rect(head.x + S(4), head.y, S(22), head.h), title = rect(head.x + S(26), head.y, head.w - S(26), head.h);
-            bool all = shown[g] > 0;
+            bool all = shown[g] > 0 && (!viewer_group_shown || viewer_group_shown(g));
             if (ui_check(box, "##group visible", &all, 0)) {
-                for (int i = 0; i < v->layers.n; i++) if (list_group(v->layers.v[i]) == g) { v->layers.v[i]->visible = all; v->layers.v[i]->wanted = -1; }
+                if (viewer_group_show) viewer_group_show(g, all);
+                /* ticking shows every layer of the group, also those that were hidden one by one */
+                for (int i = 0; i < v->layers.n; i++) if (list_group(v->layers.v[i]) == g && (all || !viewer_group_show)) { v->layers.v[i]->visible = all; v->layers.v[i]->wanted = -1; }
                 viewer_changed(v);
             }
             ui_tooltip(box, "Show or hide all layers of this group");

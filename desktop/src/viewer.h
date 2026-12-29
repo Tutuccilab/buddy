@@ -86,6 +86,11 @@ Color viewer_colormap_color(int cmap);
 Color viewer_marker_color(int cmap, bool in_cell);         /* for spot markers of a channel shown in that colormap: a light shade that
                                                               stands out on the signal of the same colour; duller outside the cells */
 void viewer_settings_save(void);                           /* writes the remembered contrast limits when they changed */
+/* Optional, set by the panel that owns the layers: the box of a group in the layer list then asks group_shown for its
+   state and tells group_show when clicked (list group: 0 masks and buds, 1 spots, 2 filtered, 3 raw, 4 images, 5 other),
+   so that the choice can be remembered for the next image. Without them the box just shows or hides the layers. */
+extern bool (*viewer_group_shown)(int list_group);
+extern void (*viewer_group_show)(int list_group, bool on);
 void viewer_distinct_colormaps(const char *const *wanted, int n, const char **out);   /* a colour of its own for every channel */
 Color viewer_label_color(i32 label);
 
