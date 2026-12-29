@@ -13,7 +13,6 @@
 #define LINKS "bud \xe2\x86\x92 mother links"
 #define DRAWN "draw bud \xe2\x86\x94 mother lines"
 static const char *const GROUPS[] = { "images", "raw", "filtered", "spots", "masks", "cellcycle" };
-static const char *const GROUP_TEXT[] = { "Images (DIC, DAPI)", "Raw channels", "Filtered channels", "Spots", "Masks + buds", "Cell-cycle phases" };
 
 static struct {
     EngineImages images;
@@ -84,33 +83,37 @@ static void group_arrived(Layer *l) {
     if (group_visible(l)) l->wanted = -1;
     else { l->wanted = l->visible; l->visible = false; }
 }
-static void layers_tab(Rect r) {
+/* The boxes of the groups in the layer list (viewer.h): a group that is unticked stays hidden when the next image opens.
+   List groups: 0 masks and buds (+ cell-cycle phases), 1 spots, 2 filtered, 3 raw, 4 images. */
+static const int LIST_TO_TYPE[5][2] = { { 4, 5 }, { 3, -1 }, { 2, -1 }, { 1, -1 }, { 0, -1 } };
+static bool list_group_shown(int g) { return g < 0 || g >= 5 || R.type_on[LIST_TO_TYPE[g][0]]; }
+static void list_group_show(int g, bool on) {
+    if (g < 0 || g >= 5) return;
+    for (int k = 0; k < 2; k++) if (LIST_TO_TYPE[g][k] >= 0) { R.type_on[LIST_TO_TYPE[g][k]] = on; group_toggled(false, LIST_TO_TYPE[g][k], on); }
+}
+/* One button per fluorescence channel above the layer list: off hides every layer of that channel (raw, filtered, spots),
+   also in the images opened after this one. */
+void review_channel_buttons(Rect *col) {
     Viewer *v = A.viewer;
-    Rect col = ui_scroll_begin("layers tab", r);
-    bool present[6] = {0}, any_channel = false;
-    for (int i = 0; i < v->layers.n; i++) { int g = group_index(v->layers.v[i]); if (g >= 0) present[g] = true; }
-    if (!v->layers.n) app_note(&col, "No layers yet - open an image first.", false);
-    else ui_heading(&col, "By type");
-    for (int g = 0; g < 6; g++) {
-        if (!present[g]) continue;
-        Rect row = cut_top(&col, ROW);
-        if (ui_check(row, GROUP_TEXT[g], &R.type_on[g], 0)) group_toggled(false, g, R.type_on[g]);
-    }
+    int n = 0, at[COUNT(R.channel)];
     for (int c = 0; c < R.channels; c++) {
         bool here = false;
-        for (int i = 0; i < v->layers.n; i++) if (channel_index(v->layers.v[i]) == c) here = true;
-        if (!here) continue;
-        if (!any_channel) { cut_top(&col, S(6)); ui_heading(&col, "By channel"); any_channel = true; }
-        Rect row = cut_top(&col, ROW);
-        ui_push_id("channel box", c);
-        if (ui_check(row, R.channel[c].name, &R.channel[c].on, 0)) group_toggled(true, c, R.channel[c].on);
+        for (int i = 0; i < v->layers.n && !here; i++) here = channel_index(v->layers.v[i]) == c;
+        if (here) at[n++] = c;
+    }
+    if (!n || A.panel != 2) return;
+    Rect row = cut_top(col, S(24));
+    cut_top(col, S(6));
+    int gap = S(4), w = (row.w - gap * (n - 1)) / n;
+    for (int k = 0; k < n; k++) {
+        int c = at[k];
+        Rect b = cut_left(&row, w);
+        cut_left(&row, gap);
+        ui_push_id("channel button", c);
+        if (ui_button(b, R.channel[c].name, R.channel[c].on ? UI_ON : 0)) { R.channel[c].on = !R.channel[c].on; group_toggled(true, c, R.channel[c].on); }
+        ui_tooltip(b, "Show or hide every layer of this channel. Off stays off for the next images.");
         ui_pop_id();
     }
-    if (v->layers.n) {
-        cut_top(&col, S(10));
-        app_note(&col, "A group that is unticked stays hidden when the next image is opened. Single layers: the check boxes in the list on the left.", false);
-    }
-    ui_scroll_end(col);
 }
 
 /* ================================================================================== bud -> mother links */
@@ -641,7 +644,7 @@ static void load_image(void *ctx) {
                 if (id <= 0 || id > top || !sn[id]) continue;                     /* a cell that is not in the mask */
                 if (!l) { l = viewer_add_points(nv, "cell cycle", SYM_TEXT); snprintf(l->group, sizeof l->group, "cellcycle"); }
                 char *tip = str_fmt("%s: %s\ncell %d", phase, cw >= 0 ? c.cell[r][cw] : "", id);
-                viewer_point(l, 0, sy[id] / sn[id], sx[id] / sn[id], 1, 0xffffffff, tip, phase);
+                viewer_point(l, 0, sy[id] / sn[id] - 9, sx[id] / sn[id] + 7, 1, 0xffffffff, tip, phase);
             }
         }
     }
@@ -1025,10 +1028,12 @@ void review_panel(Rect r) {
             else reopen_now(NULL);
         }
     }
-    static const char *const tabs[] = { "Images", "Buds", "Layers" };
-    ui_tabs(cut_top(&r, S(28)), tabs, 3, &A.sub[2]);
+    static const char *const tabs[] = { "Images", "Buds" };
+    if (A.sub[2] > 1) A.sub[2] = 0;
+    viewer_group_shown = list_group_shown; viewer_group_show = list_group_show;
+    ui_tabs(cut_top(&r, S(28)), tabs, 2, &A.sub[2]);
     cut_top(&r, S(8));
     if (A.sub[2] == 0) images_tab(r);
     else if (A.sub[2] == 1) buds_tab(r);
-    else layers_tab(r);
+
 }

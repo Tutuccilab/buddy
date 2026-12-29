@@ -211,6 +211,7 @@ static void left_dock(Rect r) {
     Rect controls = in;
     int list_h = MAX(in.h - S(240), MIN(S(120), in.h / 2));      /* the controls need about 210, the list gets the rest */
     Rect list = cut_bottom(&in, list_h);
+    review_channel_buttons(&list);
     draw_text_in(cut_bottom(&in, S(24)), "Layers", FONT_SMALL, T.text_off, ALIGN_LEFT);
     cut_bottom(&in, S(6));
     controls.h = in.h;

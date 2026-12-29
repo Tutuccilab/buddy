@@ -223,8 +223,12 @@ bool ui_button(Rect r, const char *label, int flags) {
     if (t.held && t.hover) bg = flags & UI_PRIMARY ? color_mix(T.accent, 0xff000000, 0.2) : T.button_down;
     else if (t.hover) bg = flags & UI_PRIMARY ? T.accent_hover : flags & UI_ON ? color_mix(T.select, 0xffffffff, 0.08) : T.button_hover;
     if (off) bg = color_mix(T.button, T.panel, 0.6);
-    if (!(flags & UI_FLAT) || t.hover || (flags & UI_ON)) draw_round(r, S(4), bg);
-    if (flags & UI_ON) draw_round_frame(r, S(4), 1, T.accent);
+    if (!(flags & UI_FLAT) || t.hover || (flags & UI_ON)) {
+        draw_round(r, S(6), bg);
+        /* a hairline edge lifts the button off the panel; the main action gets none, it is bright enough */
+        if (!(flags & (UI_PRIMARY | UI_ON | UI_FLAT)) && !off) draw_round_frame(r, S(6), 1, color_mix(bg, 0xffffffff, 0.07));
+    }
+    if (flags & UI_ON) draw_round_frame(r, S(6), 1, T.accent);
     Color fg = off ? T.text_off : flags & UI_PRIMARY ? T.accent_text : T.text;
     const char *hash = strstr(label, "##");                     /* "text##id": the part after ## only makes the id unique */
     char shown[256];
@@ -260,7 +264,7 @@ bool ui_check(Rect r, const char *label, bool *value, int flags) {
 
 bool ui_tabs(Rect r, const char *const *names, int n, int *current) {
     bool changed = false;
-    draw_round(r, S(5), T.field);
+    draw_round(r, S(7), T.field);
     Rect in = rect_inset(r, S(2));
     /* equal widths when every name fits, else each tab gets the room its name needs plus an equal share of the rest */
     int tw[16], total = 0;
@@ -280,9 +284,9 @@ bool ui_tabs(Rect r, const char *const *names, int n, int *current) {
         ui_push_id("tab", i);
         Touch t = ui_touch(ui_id(names[i]), seg);
         ui_pop_id();
-        if (i == *current) draw_round(seg, S(4), T.button_hover);
-        else if (t.hover) draw_round(seg, S(4), T.panel_alt);
-        draw_text_in(rect_inset(seg, S(2)), names[i], FONT_NORMAL, i == *current ? T.text : T.text_dim, ALIGN_CENTER);
+        if (i == *current) { draw_round(seg, S(5), T.button_hover); draw_rect(rect(seg.x + S(10), seg.y + seg.h - S(2), seg.w - S(20), S(2)), T.accent); }
+        else if (t.hover) draw_round(seg, S(5), T.panel_alt);
+        draw_text_in(rect_inset(seg, S(2)), names[i], i == *current ? FONT_NORMAL | FONT_BOLD : FONT_NORMAL, i == *current ? T.text : T.text_dim, ALIGN_CENTER);
         if (t.pressed && i != *current) { *current = i; changed = true; U.again = true; }
     }
     return changed;
@@ -472,8 +476,8 @@ bool ui_text(Rect r, const char *name, char *buf, int cap, int flags) {
         if (changed) U.again = true;
     }
     Color bg = off ? color_mix(T.field, T.panel, 0.5) : t.hover || focus ? T.field_hover : T.field;
-    draw_round(r, S(4), bg);
-    draw_round_frame(r, S(4), 1, flags & UI_INVALID ? T.error : focus ? T.accent : t.hover ? T.border_strong : T.border);
+    draw_round(r, S(6), bg);
+    draw_round_frame(r, S(6), 1, flags & UI_INVALID ? T.error : focus ? T.accent : t.hover ? T.border_strong : T.border);
     Rect in = rect(r.x + pad, r.y + 1, r.w - 2 * pad, r.h - 2);
     clip_push(in);
     int ty = r.y + (r.h - line_height(FONT_NORMAL)) / 2;
@@ -554,7 +558,7 @@ bool ui_combo(Rect r, const char *name, const char *const *items, int n, int *cu
     bool open = U.pop.open && U.pop.owner == id;
     if (open) { U.pop.seen = true; U.pop.items = items; U.pop.n = n; U.pop.anchor = r; }
     Touch t = off ? (Touch){0} : ui_touch(id, r);
-    draw_round(r, S(4), off ? color_mix(T.field, T.panel, 0.5) : t.hover || open ? T.button_hover : T.button);
+    draw_round(r, S(6), off ? color_mix(T.field, T.panel, 0.5) : t.hover || open ? T.button_hover : T.button);
     Rect in = rect_inset(r, S(6));
     Rect arrow = cut_right(&in, S(12));
     draw_text_in(in, *current >= 0 && *current < n ? items[*current] : "", FONT_NORMAL, off ? T.text_off : T.text, ALIGN_LEFT);

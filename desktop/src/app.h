@@ -70,6 +70,7 @@ void review_panel(Rect r);                                 /* app_review.c */
 void review_open_folder(const char *folder);               /* one image folder (with img.json), without a config */
 void review_open_experiment(void);                         /* "Open images" */
 bool review_unsaved(void);
+void review_channel_buttons(Rect *col);                    /* per-channel show/hide buttons above the layer list */
 void review_results_changed(void);                         /* after a pipeline step: the open image is read again */
 void review_save(void (*then)(void *ctx), void *ctx);
 void review_keys(void);
