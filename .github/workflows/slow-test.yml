@@ -1,4 +1,4 @@
-# The slow tests once a week (and on demand): Omnipose and the bud model on the CPU, and the one real .vsi
+# The slow tests once a week (and on demand): Omnipose and the bud model on the CPU (also against the desktop app), and the one real .vsi
 # (release test-data-vsi, 400 MB). The fast tests run on every push (tests.yml); this catches what they cannot:
 # a drifting package that changes the masks or the spots, Bio-Formats on a real Olympus file.
 name: slow tests
@@ -45,6 +45,12 @@ jobs:
         run: |
           gh release download bud-models --dir buddy/models --clobber
           ls -l buddy/models
+      - name: Build the desktop app (desktop/), which must give the same results (tests/test_desktop_agreement.py)
+        if: hashFiles('desktop/build.sh') != ''
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libx11-dev
+          sh desktop/build.sh linux
+          echo "BUDDY_REQUIRE_DESKTOP=1" >> "$GITHUB_ENV"
       - name: Slow tests, part 1 (Omnipose and the bud model on the test field)
         env:
           BUDDY_REQUIRE_TEST_DATA: "1"
