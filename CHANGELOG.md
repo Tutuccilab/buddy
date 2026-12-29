@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+- Fixed: with `"remove_edge_cells": true` the DIC -> fluorescence shift of step 3 could be several px off. It was found
+  on the masks without the edge cells, while the spots of those cells still counted. The shift is now found with the
+  edge cells included (step 2 keeps them in `DIC_masks_align.tif`); cells without DAPI or below `min_cell_area` stay
+  out. The edge cells are still left out of the corrected masks and the counts. The method itself has not changed, and with
+  `"remove_edge_cells": false` (the default) neither have the results.
+- Images segmented before this version: running step 3 again recovers the edge cells from `DIC_masks.tif` and the saved
+  nucleus masks. When that is not possible the shift is found as before, with a warning in the log.
+- Bud masks in `corrected/` now move along with the cell masks when a re-run of step 3 changes the shift.
+- `img.json`: the alignment record has `"shift_masks"`: `"pp+edge"` or `"pp"`.
+
 ## 0.6.0 (2026-10-29)
 **The config file has one block per pipeline step.** `"parameters"` held spot detection, segmentation, clean-up,
 GPU and TIFF settings together, and the Omnipose settings were split between it and `"segmentation"`. Now:

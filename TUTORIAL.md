@@ -82,7 +82,8 @@ decides" (`threshold: null` = automatic threshold, `dic_rotation: null` = measur
   `nuclei_min_size`: the smallest cell / nucleus in px. `tile: true` runs the networks on tiles - much less GPU
   memory, a little slower; the fix for *CUDA out of memory* in step 2. Clean-up: cells smaller than `min_cell_area`
   px are dropped, `expand_px` grows every cell, `remove_edge_cells: true` drops cells touching the image edge (they
-  are incomplete: too few RNAs, bud possibly outside the image). The settings actually used are written to the
+  are incomplete: too few RNAs, bud possibly outside the image); step 3 still uses them to find the alignment shift,
+  but they are not counted. The settings actually used are written to the
   image's `img.json`.
 - `hardware` — `use_gpu` (`true`: Omnipose and the bud model on the GPU when one is available) and
   `gpu_spot_detection` (`true`: with a GPU, also the background filter, spot detection and decomposition on it;
@@ -151,7 +152,8 @@ Loads `init_omnipose()` once (so the models aren't reloaded per image), then for
 each field segments cells (from the DIC+DAPI composite) and nuclei (from the DAPI
 projection), post-processes the masks (drops cells with no DAPI, objects < 20 px,
 and nuclei with no cell; optionally cells touching the image edge, see
-`remove_edge_cells`), and writes `DIC_masks_pp.tif`.
+`remove_edge_cells`), and writes `DIC_masks_pp.tif`. When edge cells are removed, the
+masks with them still in are kept in `DIC_masks_align.tif`, for the alignment of Stage 3.
 
 ### Stage 3 — Detect spots
 For each field: detects the in-focus z-range, background-subtracts each channel,
@@ -239,6 +241,7 @@ Installation problems (Java, GPU, Omnipose, bud-model weights, launching napari 
 |---|---|---|
 | `DIC.tif`, `{channel}.tif` | Stage 1 | DIC image and each fluorescence channel |
 | `DIC_masks_pp.tif` | Stage 2 | post-processed cell masks |
+| `DIC_masks_align.tif` | Stage 2 | the same with the edge cells still in, only used to find the alignment shift (with `remove_edge_cells: true`) |
 | `DAPI_masks.tif` | Stage 2 | nucleus masks (cleaned) |
 | `{channel}_filtered.tif` | Stage 3 | background-subtracted channel |
 | `projections/*_max.tif` | Stage 1/3 | 2D maximum projections, used by napari to open images quickly |
