@@ -46,16 +46,20 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-randr0 libxcb-shape0 libxcb-cursor0
       - name: Start buddy (the window must open and stay open)
+        if: runner.os != 'Windows'
         run: |
-          case "$RUNNER_OS" in
-            Windows) PY="$USERPROFILE/buddy-app/buddy/.pixi/envs/default/python.exe" ;;
-            *)       PY="$HOME/buddy-app/buddy/.pixi/envs/default/bin/python" ;;
-          esac
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a -s "-screen 0 1400x900x24" "$PY" -P "my downloads/buddy-main/packaging/check_start.py"
-          else
-            "$PY" -P "my downloads/buddy-main/packaging/check_start.py"
-          fi
+          PY="$HOME/buddy-app/buddy/.pixi/envs/default/bin/python"
+          CHECK="my downloads/buddy-main/packaging/check_start.py"
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1400x900x24" "$PY" -P "$CHECK"; else "$PY" -P "$CHECK"; fi
+      - name: Prepare the start (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          echo '~/buddy-app/buddy/.pixi/envs/default/python.exe -P "my downloads/buddy-main/packaging/check_start.py"' > start.sh
+      - name: Start buddy (Windows; the action adds the graphics driver that GitHub's machines lack)
+        if: runner.os == 'Windows'
+        uses: aganders3/headless-gui@v2
+        with:
+          run: bash start.sh
       - name: Shortcuts (Windows)
         if: runner.os == 'Windows'
         shell: powershell
