@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 # what everything uses
 BASE="src/base.c src/image.c src/deflate.c src/json.c src/vsi.c src/imgproc.c"
 # the window: toolkit, image canvas, the three panels (plat_x11.c and plat_win.c each compile to nothing on the other system)
-UI="src/main.c src/app.c src/app_config.c src/app_pipeline.c src/app_tuning.c src/app_review.c src/viewer.c \
+UI="src/main.c src/icon_data.c src/app.c src/app_config.c src/app_pipeline.c src/app_tuning.c src/app_review.c src/viewer.c \
     src/ui.c src/ui_draw.c src/ui_dialog.c src/font.c src/font_data.c src/plat_x11.c src/plat_win.c"
 # the analysis side of engine.h: engine_files.c (config, image list), engine.c + pipeline.c (the steps) and the parts
 # they call. (src/engine_stub.c holds placeholders for a build of the window alone; it is not used.)
@@ -58,7 +58,12 @@ if [ "$what" = all ] || [ "$what" = windows ]; then
     if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
         echo "building ./buddy.exe"
         K=$(kernels x86_64-w64-mingw32-gcc build/windows -Wa,-muse-unaligned-vector-move)
-        x86_64-w64-mingw32-gcc $FLAGS -Wa,-muse-unaligned-vector-move -static -mwindows -o buddy.exe $SOURCES $K \
+        # the icon of buddy.exe (assets/buddy.ico, made by tools/mkicon.py)
+        ICON=
+        if command -v x86_64-w64-mingw32-windres >/dev/null 2>&1; then
+            x86_64-w64-mingw32-windres assets/buddy.rc -O coff -o build/windows/icon.o && ICON=build/windows/icon.o
+        fi
+        x86_64-w64-mingw32-gcc $FLAGS -Wa,-muse-unaligned-vector-move -static -mwindows -o buddy.exe $SOURCES $K $ICON \
             -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32
     else
         echo "build.sh: x86_64-w64-mingw32-gcc is not installed - buddy.exe not built"

@@ -280,18 +280,9 @@ static void resize(void) {
 }
 static void live_redraw(void) { resize(); frame(); plat_present(pixels, win_w, win_h); }
 
-static void make_icon(void) {                               /* a mother cell with a bud */
-    enum { N = 64 };
-    static u32 icon[N * N];
-    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
-        double m = hypot(x + 0.5 - 25, y + 0.5 - 37) - 21, b = hypot(x + 0.5 - 46, y + 0.5 - 17) - 11, d = MIN(m, b);
-        double cov = CLAMP(0.5 - d, 0, 1), rim = CLAMP(0.5 - fabs(d + 2) + 1.5, 0, 1);
-        Color fill = b < m ? 0xffe5645f : 0xff3d7edb;
-        Color c = color_mix(fill, 0xffffffff, rim * 0.85);
-        icon[y * N + x] = (c & 0xffffff) | (u32)(cov * 255 + 0.5) << 24;
-    }
-    plat_icon(icon, N);
-}
+extern const int icon_size;                                 /* icon_data.c: the logo */
+extern const u32 icon_argb[];
+static void make_icon(void) { plat_icon(icon_argb, icon_size); }
 
 int app_main(int argc, char **argv) {
     const char *volatile open = NULL;

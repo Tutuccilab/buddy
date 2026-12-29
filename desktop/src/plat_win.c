@@ -27,6 +27,7 @@ enum { QUEUE = 256 };
 
 static struct {
     HWND w;
+    bool own_icon;                 /* the window uses the icon linked into the program */
     int width, height, min_w, min_h;
     double scale;
     PlatEvent queue[QUEUE];        /* events made by the window procedure, read by plat_event */
@@ -236,6 +237,10 @@ void plat_open(const char *title, int w, int h, int min_w, int min_h) {
     W.cursors[CUR_NONE] = NULL;
     WNDCLASSEXW c = { .cbSize = sizeof c, .lpfnWndProc = window_proc, .hInstance = inst, .lpszClassName = L"buddy_window",
                       .hCursor = W.cursors[CUR_ARROW], .hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION) };
+    /* the icon linked into the program (assets/buddy.ico, resource 1): Windows picks the size that fits each place */
+    HICON big = LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON small = LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (big) { c.hIcon = big; c.hIconSm = small ? small : big; W.own_icon = true; }
     if (!RegisterClassExW(&c)) fail("cannot make the window (RegisterClassEx failed)");
     W.min_w = (int)(min_w * W.scale); W.min_h = (int)(min_h * W.scale);
     /* not larger than the work area of the screen (1366 x 768 laptops) */
@@ -327,7 +332,7 @@ void plat_title(const char *title) {
 }
 
 void plat_icon(const u32 *argb, int size) {
-    if (!W.w || size <= 0) return;
+    if (!W.w || size <= 0 || W.own_icon) return;              /* the linked icon has every size, this picture only one */
     BITMAPV5HEADER bh = {0};
     bh.bV5Size = sizeof bh;
     bh.bV5Width = size;
