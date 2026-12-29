@@ -105,6 +105,8 @@ static int work_log2 = WORK_START;
 static bool work_fixed;                     /* set by cuda_measure: no adapting */
 static int launches_done, launches_full;    /* of the last convolution: launches, and those of the full size */
 static double launch_longest;               /* when measuring: the longest single launch */
+static double conv_work;                    /* multiplications of the convolutions so far */
+double cuda_multiplications(void) { return conv_work; }
 static int conv_variant;                    /* which of the convolution kernels is used (see cuda_kernels.c) */
 static const struct { int kernel, group; const char *name; } CONV[] = {
     { CUDA_k_conv, 8, "8 channels per thread, by tile" }, { CUDA_k_conv_g, 8, "8 channels per thread, by group" },
@@ -386,6 +388,7 @@ static int run_op(const Op *o, Blocks *m, const Plan *p, int images, Block out) 
     i64 threads = threads_for(o, H, W);
     if ((unsigned)o->kind >= (unsigned)COUNT(kernels)) return note(-1, "unknown operation(");
     if (o->kind == OP_CONV) {                               /* in pieces that do not take long: several images, or part of one */
+        conv_work += (double)images * H * W * o->co * o->k * o->k * o->ci;
         int kernel = CONV[conv_variant].kernel;
         i64 each = (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(((i64)1 << work_log2) / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
         int together = (int)MIN(step / MAX(threads, 1), 65535);

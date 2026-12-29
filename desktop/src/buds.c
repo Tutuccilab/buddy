@@ -1,6 +1,7 @@
 /* buds.c - see buds.h. Sums are taken in the order and precision NumPy uses, so that the tables come out the same. */
 #include "buds.h"
 #include "imgproc.h"
+double cuda_multiplications(void);                             /* cuda.c */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -296,7 +297,7 @@ static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *
     const size_t cn = (size_t)CROP * CROP;
     float *in = NEW_RAW(float, 2 * BATCH * cn * (size_t)nc);
     int corner[BATCH][2];
-    double net_seconds = 0, tic_all = now();
+    double net_seconds = 0, tic_all = now(), work0 = cuda_multiplications();
     for (int first = 0; first < nl; first += BATCH) {
         check_cancel();
         int b = MIN(BATCH, nl - first);
@@ -310,6 +311,7 @@ static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *
         for (int i = 0; i < m->net->n_out; i++) mem_free(o[i].v);
     }
     log_line("..bud model: %d cells in %.1f s (network %.1f s, %s)", nl, now() - tic_all, net_seconds, nn_backend());
+    if (cuda_multiplications() > work0) log_line("....the card did %.0f billion multiplications for it", (cuda_multiplications() - work0) / 1e9);
     mem_free(in); mem_free(labels); mem_free(sy); mem_free(sx); mem_free(area);
     *count = nl;
     return out;
