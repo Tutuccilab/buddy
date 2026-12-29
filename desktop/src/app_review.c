@@ -303,57 +303,101 @@ static char *apply_drawn_lines(Viewer *v) {
 }
 
 /* ================================================================================== reading an image folder */
-static const double DISPLAY_LOW[2][2] = { { 99, 97 }, { 99, 90 } };      /* raw, filtered: z-stack, 2D */
-#define SPOT_PERCENTILE 75
-static const double NO_SPOTS_HIGH[2] = { 99.99, 99.9 };
-
-/* _reader.display_limits: the fluorescence channels open so the spots stand out and the background is dark.
-   low: a high percentile of the image; high: the brightness of the detected spots (or a very high percentile). */
-static bool display_limits(Arr a, const char *group, const char *spots_file, double shown[2], double full[2]) {
-    int which = str_eq(group, "raw") ? 0 : str_eq(group, "filtered") ? 1 : -1;
+/* Automatic contrast (display only). What each kind of picture opens with:
+     DIC       a little dark, so that the colours of the channels show on top of it
+     DAPI      the haze in the cells dark, the nuclei bright; taken from the maximum projection, so that it also fits the planes
+     FISH      low: the glow of the cell right around the spots, so that the cells are dark; high: the brightness of the spots.
+               Without detected spots: percentiles far up in the picture.
+   shown: the limits; full: the range of the sliders. */
+static double spot_surround(Arr a, i64 z, i64 y, i64 x) {
+    double v[200];
+    int n = 0;
+    for (int dy = -7; dy <= 7; dy++) for (int dx = -7; dx <= 7; dx++) {
+        int d = dy * dy + dx * dx;
+        if (d < 16 || d > 49) continue;
+        i64 yy = CLAMP(y + dy, 0, a.h - 1), xx = CLAMP(x + dx, 0, a.w - 1);
+        v[n++] = arr_get(a, ((size_t)z * (size_t)a.h + (size_t)yy) * (size_t)a.w + (size_t)xx);
+    }
+    return quantile_f64(v, (size_t)n, 0.25);
+}
+bool app_auto_contrast(Arr a, const char *kind, const char *spots_file, double shown[2], double full[2]) {
+    bool dic = str_eq(kind, "dic"), dapi = str_eq(kind, "dapi"), raw = str_eq(kind, "raw"), filtered = str_eq(kind, "filtered");
     size_t count = arr_count(a);
-    if (which < 0 || !count) return false;
+    if (!(dic || dapi || raw || filtered) || !count) return false;
     bool stack = a.d > 1;
-    int ndim = stack ? 3 : 2;
     double mn = 1e300, mx = -1e300;
     for (size_t i = 0; i < count; i++) { double v = arr_get(a, i); if (v < mn) mn = v; if (v > mx) mx = v; }
     if (!(mx > mn)) return false;
-    int step = (int)MAX(1, round_even(pow((double)count / 2e6, 1.0 / ndim)));                  /* ~2 million pixels are enough */
+    full[0] = mn; full[1] = mx;
+    double low, high;
     struct { double *v; int n, cap; } sample = {0};
+    if (dic || dapi) {
+        /* about a million pixels of the picture; of a stack its maximum projection */
+        int step = (int)MAX(1, round_even(sqrt((double)a.h * (double)a.w / 1e6)));
+        for (int y = 0; y < a.h; y += step) for (int x = 0; x < a.w; x += step) {
+            double top = -1e300;
+            for (int z = 0; z < a.d; z++) top = MAX(top, arr_get(a, ((size_t)z * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x));
+            PUSH(sample, top);
+        }
+        if (dic) {
+            low = quantile_f64(sample.v, (size_t)sample.n, 0.005);
+            high = low + (quantile_f64(sample.v, (size_t)sample.n, 0.995) - low) * 1.7;
+            full[1] = MAX(mx, high);
+        } else {
+            double haze = quantile_f64(sample.v, (size_t)sample.n, 0.5);
+            high = quantile_f64(sample.v, (size_t)sample.n, 0.997);
+            low = haze + (high - haze) * 0.2;
+        }
+        mem_free(sample.v);
+        if (!(high > low)) return false;
+        shown[0] = MAX(low, mn); shown[1] = high;
+        return true;
+    }
+    int ndim = stack ? 3 : 2;
+    int step = (int)MAX(1, round_even(pow((double)count / 2e6, 1.0 / ndim)));                  /* ~2 million pixels are enough */
     for (int z = 0; z < a.d; z += stack ? step : 1) for (int y = 0; y < a.h; y += step) for (int x = 0; x < a.w; x += step)
         PUSH(sample, arr_get(a, ((size_t)z * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x));
-    double low = quantile_f64(sample.v, (size_t)sample.n, DISPLAY_LOW[which][stack ? 0 : 1] / 100), high = 0;
-    bool have_high = false;
+    /* napari-buddy's low limits: raw, filtered; z-stack, 2D */
+    static const double floor_low[2][2] = { { 99, 97 }, { 99, 90 } }, no_spots_high[2] = { 99.99, 99.9 };
+    double pct_low = quantile_f64(sample.v, (size_t)sample.n, floor_low[filtered][stack ? 0 : 1] / 100);
+    bool have = false;
+    low = pct_low; high = 0;
     if (spots_file && file_exists(spots_file)) {
         Table spots = npy_read(spots_file);
-        if (spots.n && spots.cols >= 3) {
-            double *values = NEW(double, spots.n);
-            for (int i = 0; i < spots.n; i++) {
-                i64 z = CLAMP(spots.v[(size_t)i * (size_t)spots.cols], 0, a.d - 1), y = CLAMP(spots.v[(size_t)i * (size_t)spots.cols + 1], 0, a.h - 1),
-                    x = CLAMP(spots.v[(size_t)i * (size_t)spots.cols + 2], 0, a.w - 1);
-                values[i] = arr_get(a, ((size_t)(stack ? z : 0) * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x);
+        if (spots.n >= 10 && spots.cols >= 3) {
+            int take = MIN(spots.n, 3000), every = spots.n / take;
+            double *values = NEW(double, take), *around = NEW(double, take);
+            for (int i = 0; i < take; i++) {
+                const i64 *row = spots.v + (size_t)(i * every) * (size_t)spots.cols;
+                i64 z = stack ? CLAMP(row[0], 0, a.d - 1) : 0, y = CLAMP(row[1], 0, a.h - 1), x = CLAMP(row[2], 0, a.w - 1);
+                values[i] = arr_get(a, ((size_t)z * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x);
+                around[i] = spot_surround(a, z, y, x);
             }
-            high = quantile_f64(values, (size_t)spots.n, SPOT_PERCENTILE / 100.0);
-            have_high = true;
-            mem_free(values);
+            double glow = quantile_f64(around, (size_t)take, 0.85), glow_mid = quantile_f64(around, (size_t)take, 0.5);
+            double bright = quantile_f64(values, (size_t)take, 0.9), mid = quantile_f64(values, (size_t)take, 0.5);
+            high = MAX(bright, glow + (mid - glow_mid));
+            low = glow;
+            /* the filtered picture has no glow left, only noise: that stays dark too, but never at the cost of the spots */
+            if (filtered) low = MIN(MAX(low, pct_low), glow + 0.4 * (high - glow));
+            have = high > low;
+            mem_free(values); mem_free(around);
         }
         mem_free(spots.v);
     }
-    if (!have_high || !(high > low)) high = quantile_f64(sample.v, (size_t)sample.n, NO_SPOTS_HIGH[stack ? 0 : 1] / 100);
+    if (!have) { low = pct_low; high = quantile_f64(sample.v, (size_t)sample.n, no_spots_high[stack ? 0 : 1] / 100); }
     mem_free(sample.v);
     low = MAX(low, mn);
     high = MIN(MAX(high, low + 1), mx);
-    shown[0] = low; shown[1] = high; full[0] = mn; full[1] = mx;
+    shown[0] = low; shown[1] = high;
     return true;
 }
-static void apply_limits(Layer *l, const char *group, const char *spots_file) {
+static void apply_limits(Layer *l, const char *kind, const char *spots_file) {
     double shown[2], full[2];
-    if (display_limits(l->data, group, spots_file, shown, full)) {
+    if (app_auto_contrast(l->data, kind, spots_file, shown, full)) {
         l->range_lo = full[0]; l->range_hi = full[1];
         l->lo = l->auto_lo = shown[0]; l->hi = l->auto_hi = shown[1];
     }
 }
-
 /* A z-stack as its maximum projection, from projections/<name>_max.tif (written by buddy, or made here the first time
    and saved for the next). Remade when the stack is newer than the saved projection. */
 static Arr read_projection(const char *file) {
@@ -398,7 +442,7 @@ static Layer *add_image(Load *L, const char *file, const char *name, const char 
     if (channel) snprintf(l->channel, sizeof l->channel, "%s", channel);
     l->visible = visible;
     char *spots = channel ? str_fmt("%s/%s_spots.npy", L->folder, channel) : NULL;
-    apply_limits(l, group, spots);
+    apply_limits(l, str_eq(name, "DIC") ? "dic" : str_eq(name, "DAPI") ? "dapi" : group, spots);
     mem_free(spots);
     return l;
 }

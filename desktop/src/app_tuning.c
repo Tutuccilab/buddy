@@ -106,6 +106,11 @@ static void read_work(void *ctx) {
         if (dic.d != 1) dic = max_project(dic);
         Layer *l = viewer_add_image(nv, "DIC", dic, "gray");
         snprintf(l->group, sizeof l->group, "images");
+        double shown[2], full[2];
+        if (app_auto_contrast(l->data, "dic", NULL, shown, full)) {
+            l->range_lo = full[0]; l->range_hi = full[1];
+            l->lo = l->auto_lo = shown[0]; l->hi = l->auto_hi = shown[1];
+        }
     }
     const char **wanted = NEW(const char *, r.n + 1), **colour = NEW(const char *, r.n + 1);
     int fish = 0;
@@ -117,13 +122,11 @@ static void read_work(void *ctx) {
         snprintf(l->channel, sizeof l->channel, "%s", r.channel[i].name);
         snprintf(l->group, sizeof l->group, "raw");
         l->visible = false;
-        /* low: the background, high: far up in the brightest pixels, so spots show when the layer is switched on */
-        size_t n = arr_count(l->data), step = MAX(n / 2000000, 1), k = 0;
-        double *sample = NEW_RAW(double, n / step + 1);
-        for (size_t p = 0; p < n; p += step) sample[k++] = arr_get(l->data, p);
-        double lo = quantile_f64(sample, k, 0.5), hi = quantile_f64(sample, k, 0.9999);
-        if (hi > lo) { l->lo = l->auto_lo = lo; l->hi = l->auto_hi = hi; }
-        mem_free(sample);
+        double limits[2], full[2];
+        if (app_auto_contrast(l->data, str_eq(r.channel[i].name, "DAPI") ? "dapi" : "raw", NULL, limits, full)) {
+            l->range_lo = full[0]; l->range_hi = full[1];
+            l->lo = l->auto_lo = limits[0]; l->hi = l->auto_hi = limits[1];
+        }
     }
     j->channels = r.n;
 }
