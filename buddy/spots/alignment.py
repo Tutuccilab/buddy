@@ -210,16 +210,47 @@ def estimate_alignment_shift(spots, masks, n_iter=4000, max_shift=200,
 # -------------------------------------------------------------------------------------------------
 # the alignment step of the pipeline (step 3)
 # -------------------------------------------------------------------------------------------------
-def pad_to(arr, target_h, target_w):
-    """Place a 2D array in the top-left corner of a (target_h, target_w) canvas (zero padded / cropped)."""
+def pad_to(arr, target_h, target_w, fill=0):
+    """Place a 2D array in the top-left corner of a (target_h, target_w) canvas (padded with fill / cropped)."""
     arr = np.asarray(arr)
-    out = np.zeros((target_h, target_w), arr.dtype)
+    out = np.full((target_h, target_w), fill, arr.dtype)
     h, w = min(arr.shape[0], target_h), min(arr.shape[1], target_w)
     out[:h, :w] = arr[:h, :w]
     return out
 
 
-def align_image(files, spots, previous=None, overwrite_corrected=False, n_iter=4000, max_shift=200, radius=20, cutoff=50):
+def masks_for_shift(files, cell_masks, cleanup_settings=None):
+    """
+    The cell masks to find the shift with: the cleaned-up cells plus the edge cells that "remove_edge_cells" dropped.
+    The spots of those cells are in the image, so without their masks they pull the shift off. Cells dropped for
+    having no nucleus or being too small stay out.
+
+    Step 2 saves them (DIC_masks_align.tif). For folders segmented before it did, they are made again from the Omnipose
+    masks with the clean-up settings recorded in img.json, and used only when that gives exactly the saved cleaned-up
+    masks as well; otherwise the cleaned-up masks are used. Returns (masks, "pp+edge" or "pp").
+    """
+    from skimage import io
+    if files.shift_masks.is_file():
+        return io.imread(files.shift_masks), "pp+edge"
+    settings = cleanup_settings or {}
+    if not settings.get("remove_edge_cells") or not settings.get("edge_cells_removed", True):
+        return cell_masks, "pp"                     # no edge cells were dropped
+    if files.cell_masks_raw.is_file():
+        from buddy.segmentation.cleanup import clean_up_masks
+        raw = io.imread(files.cell_masks_raw)
+        for nuclei_file in sorted(files.folder.glob("DAPI_masks_model=*.tif")):     # DAPI_masks.tif is cleaned up already
+            nuclei = io.imread(nuclei_file)
+            if raw.shape != nuclei.shape:
+                continue
+            cells, _, _, with_edge = clean_up_masks(raw, nuclei, settings)
+            if np.array_equal(cells, cell_masks):
+                return with_edge, "pp+edge"
+    log.warning("..the edge cells removed in step 2 cannot be recovered for this image: shift found without them "
+                "(run step 2 again to include them)")
+    return cell_masks, "pp"
+
+
+def align_image(files, spots, previous=None, overwrite_corrected=False, cleanup_settings=None, n_iter=4000, max_shift=200, radius=20, cutoff=50):
     """
     Estimate the DIC -> fluorescence shift of one image from its spots and apply it to the DIC image and the
     Omnipose cell masks (files: buddy.paths.ImageFiles of the image folder).
@@ -229,7 +260,10 @@ def align_image(files, spots, previous=None, overwrite_corrected=False, n_iter=4
     when it exists and was aligned before (`previous` = the alignment recorded in img.json), it is only moved by
     the change in shift since then (normally none), so running the step again never shifts it twice.
 
-    The shift is always estimated on the Omnipose masks with a fixed random seed (same result on every run).
+    Hand-made or bud-model masks in corrected/bud_corrected_masks.tif move along with the cell masks.
+
+    The shift is always estimated on the Omnipose masks (cleaned up, with the edge cells: masks_for_shift;
+    cleanup_settings = the clean-up settings recorded in img.json) with a fixed random seed (same result on every run).
     Returns (alignment record for img.json, aligned cell masks, aligned DIC) or None when nothing could be aligned.
     """
     from skimage import io
@@ -241,6 +275,7 @@ def align_image(files, spots, previous=None, overwrite_corrected=False, n_iter=4
         log.warning("..no cell masks found, skipping alignment")
         return None
     cell_masks = io.imread(files.cell_masks)
+    shift_masks, shift_source = masks_for_shift(files, cell_masks, cleanup_settings)
     dic = io.imread(files.dic) if files.dic.is_file() else None
 
     # common canvas so that every spot coordinate indexes validly into every layer
@@ -248,18 +283,23 @@ def align_image(files, spots, previous=None, overwrite_corrected=False, n_iter=4
     target_h = max([s[0] for s in shapes] + [int(spots[:, 1].max()) + 1])
     target_w = max([s[1] for s in shapes] + [int(spots[:, 2].max()) + 1])
     cell_masks = pad_to(cell_masks, target_h, target_w)
+    shift_masks = pad_to(shift_masks, target_h, target_w)
     if dic is not None:
         dic = pad_to(dic, target_h, target_w)
 
-    mask_shift, spot_shift = estimate_alignment_shift(spots, cell_masks, n_iter=n_iter, max_shift=max_shift,
+    mask_shift, spot_shift = estimate_alignment_shift(spots, shift_masks, n_iter=n_iter, max_shift=max_shift,
                                                       radius=radius, cutoff=cutoff, rng=np.random.default_rng(0))
     dy, dx = mask_shift
-    log.info("..spots->mask shift %s, applying (dy=%d, dx=%d) to DIC + cell masks (cell mask source: pp)", spot_shift, dy, dx)
+    log.info("..spots->mask shift %s, applying (dy=%d, dx=%d) to DIC + cell masks (shift found with: %s)", spot_shift, dy, dx, shift_source)
     record = {"mask_shift": [int(dy), int(dx)], "spot_shift": [int(spot_shift[0]), int(spot_shift[1])],
-              "cell_mask_source": "pp", "target_shape": [int(target_h), int(target_w)], "n_spots": int(len(spots))}
+              "cell_mask_source": "pp", "shift_masks": shift_source, "target_shape": [int(target_h), int(target_w)], "n_spots": int(len(spots))}
 
     move = lambda a, s: ndi_shift(a, shift=s, order=0, mode="constant", cval=0)
     aligned_masks = move(cell_masks, (dy, dx))
+    # corrected cell masks that are still the aligned masks of the last run (nobody edited them): made anew, not moved,
+    # because the last shift may have pushed a part of them out of the field
+    unedited = files.corrected_cells.is_file() and files.aligned_cell_masks.is_file() and \
+        np.array_equal(io.imread(files.corrected_cells), io.imread(files.aligned_cell_masks))
     io.imsave(files.aligned_cell_masks, aligned_masks, check_contrast=False)
     aligned_dic = None
     if dic is not None:
@@ -275,8 +315,14 @@ def align_image(files, spots, previous=None, overwrite_corrected=False, n_iter=4
         elif previous is not None and previous.get("cell_mask_source") == "pp":
             ddy, ddx = dy - previous["mask_shift"][0], dx - previous["mask_shift"][1]
             if ddy or ddx:
-                io.imsave(dst, move(pad_to(io.imread(dst), target_h, target_w), (ddy, ddx)), check_contrast=False)
-                log.info(f"..moved corrected cell masks by the change in shift ({ddy}, {ddx})")
+                moved = aligned_masks if unedited else move(pad_to(io.imread(dst), target_h, target_w), (ddy, ddx))
+                io.imsave(dst, moved, check_contrast=False)
+                if files.corrected_buds.is_file():
+                    from buddy.buds.bud_tools import BACKGROUND
+                    buds = pad_to(io.imread(files.corrected_buds), target_h, target_w, fill=BACKGROUND)
+                    buds = ndi_shift(buds, shift=(ddy, ddx), order=0, mode="constant", cval=BACKGROUND)
+                    io.imsave(files.corrected_buds, buds, check_contrast=False)
+                log.info(f"..moved corrected cell masks (and bud masks) by the change in shift ({ddy}, {ddx})")
             else:
                 log.info("..corrected cell masks already aligned, left as they are")
         elif previous is None:

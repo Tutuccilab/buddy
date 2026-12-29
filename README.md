@@ -37,7 +37,7 @@ The module expects a directory containing the following files:
   Plugins → napari-buddy → Create config file.
 
 # Download code and example data
-Go to https://doi.org/10.5281/zenodo.22900927 to download buddy, napari-buddy and some test data.
+Go to https://doi.org/10.5281/zenodo.23771337 to download buddy, napari-buddy and some test data.
 The folder structure of the zipped file should allow you to directly start with the tutorial after installation.
 Note: newer versions of the code can be downloaded by cloning this repo.
 
@@ -61,7 +61,7 @@ file and function in buddy, and what to do when the cause is known.
 |---|---|---|---|---|
 | 1 read | `read_image` | `reading/readers.py`, `reading/vsi.py` (.vsi, Bio-Formats), `reading/tiff_input.py` | `channels` (`tiff_input` for TIFF stacks) | `{channel}.tif`, `DIC.tif`, `projections/` |
 | 2 segment | `segment_cells`, `segment_nuclei` | `segmentation/masks.py` (Omnipose) | `segmentation` (organism, models, tile, min sizes, cells / nuclei) | `DIC_masks.tif`, `DAPI_masks.tif` |
-|  | `clean_up_masks` | `segmentation/cleanup.py` | `segmentation` (min_cell_area, expand_px, remove_edge_cells) | `DIC_masks_pp.tif`, `DAPI_masks.tif` |
+|  | `clean_up_masks` | `segmentation/cleanup.py` | `segmentation` (min_cell_area, expand_px, remove_edge_cells) | `DIC_masks_pp.tif`, `DAPI_masks.tif`, `DIC_masks_align.tif` (with remove_edge_cells) |
 | 3 spots | `find_focus`, `filter_background`, `detect_spots`, `decompose_spots` | `spots/detection.py` (Big-FISH; `spots/gpu_detection.py` on the GPU) | `spots` (scale, spot_radius, sigma, patch_size, decomposition), `channels` (threshold), `hardware` | `{channel}_spots.npy`, `_filtered.tif`, `_decomposed_spots.npy`, `_dense_regions.npy` |
 |  | `align_masks` | `spots/alignment.py` | - | `aligned_DIC.tif`, `aligned_DIC_masks.tif`, `corrected/` masks |
 |  | `classify_buds` | `buds/bud_model.py`, `buds/unet.py` | `bud_classification` | `corrected/bud_corrected_masks.tif`, `bud_flags.csv`, `bud_pairs.csv` |
