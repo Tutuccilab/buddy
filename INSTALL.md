@@ -26,7 +26,8 @@ buddy is installed in the folder `buddy-app` in your user folder, so you can del
 - **Repair:** run the installer again; it continues with what is missing.
 - **Uninstall:** delete the folder `buddy-app` and the buddy shortcuts. The Omnipose models are in `.cellpose` in your
   user folder.
-- **Another folder:** `install.bat -Folder "D:\buddy-app"` or `bash install.sh --folder /data/buddy-app`.
+- **Another folder or drive:** on Windows, the installer offers another drive when yours is nearly full. To choose the
+  folder yourself: `install.bat -Folder "D:\buddy-app"` or `bash install.sh --folder /data/buddy-app`.
 - **Notebooks:** open a terminal in `buddy-app/buddy` and run the pixi program in `.tools`, for example on Windows
   `.tools\pixi-0.87.0\pixi.exe run notebook`.
 

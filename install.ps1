@@ -2,7 +2,8 @@
 # Nothing else is needed (no Anaconda, no Git, no administrator rights). macOS / Linux: install.sh (same steps).
 #
 #   -CPU                      do not install the NVIDIA build of PyTorch
-#   -Folder "D:\buddy-app"    where to install (default: buddy-app in your user folder)
+#   -Folder "D:\buddy-app"    where to install (default: buddy-app in your user folder;
+#                             the installer offers another drive when that one is nearly full)
 #   -NapariBuddyPath "..."    the napari-buddy folder (default: next to this one; downloaded when it is not there)
 #
 # In a git clone buddy is installed in the clone itself, so changes to the code work at once. Unpacked from a zip it
@@ -12,13 +13,36 @@
 
 param(
     [switch]$CPU,
-    [string]$Folder = (Join-Path $env:USERPROFILE "buddy-app"),
+    [string]$Folder = "",
     [string]$NapariBuddyPath = ""
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"      # Windows PowerShell downloads very slowly with its progress bar on
 $PixiVersion = "0.87.0"
 $PixiSha256 = "1228849939ff63824c5747942f3b18afa6d8daca3803eab22e34f7e9a0587420"
+
+function Select-Folder {
+    # buddy-app in the user folder, or on another drive when that one is nearly full
+    $Default = Join-Path $env:USERPROFILE "buddy-app"
+    $NeedGB = 20     # up to 12 GB for buddy, and some room for Windows itself
+    # an earlier installation: the shortcut in the start menu knows where it is
+    $Shell = New-Object -ComObject WScript.Shell
+    $Link = Join-Path $Shell.SpecialFolders.Item("Programs") "buddy.lnk"
+    if ((Test-Path $Link) -and $Shell.CreateShortcut($Link).TargetPath -match "^(.+)\\buddy\\\.pixi\\") {
+        $Installed = $Matches[1]
+        if (Test-Path "$Installed\installed-by-buddy.txt") { return $Installed }
+    }
+    if ((Test-Path $Default) -or $env:BUDDY_NO_PAUSE) { return $Default }
+    $Drives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq "Fixed" -and $_.IsReady })
+    $Home_ = $Drives | Where-Object { $Default.StartsWith($_.Name, "OrdinalIgnoreCase") } | Select-Object -First 1
+    if (-not $Home_ -or $Home_.AvailableFreeSpace / 1GB -ge $NeedGB) { return $Default }
+    $Best = $Drives | Sort-Object AvailableFreeSpace -Descending | Select-Object -First 1
+    if ($Best.Name -eq $Home_.Name -or $Best.AvailableFreeSpace / 1GB -lt $NeedGB) { return $Default }
+    $Other = Join-Path $Best.Name "buddy-app"
+    Write-Host ("Drive {0} has {1:N0} GB free, drive {2} has {3:N0} GB. buddy needs up to 12 GB." -f $Home_.Name, ($Home_.AvailableFreeSpace / 1GB), $Best.Name, ($Best.AvailableFreeSpace / 1GB))
+    if ((Read-Host "Install in ${Other}? Press Enter for yes, or type n for $Default") -match "^\s*n") { return $Default }
+    return $Other
+}
 
 function Copy-Version($From, $To, $Previous) {
     # the new version goes next to the old one first; the environment and the downloaded models move over, and the
@@ -44,6 +68,9 @@ try {
     $App = $Source
     if (-not $NapariBuddyPath) { $NapariBuddyPath = Join-Path (Split-Path $Source) "napari-buddy" }
     if (-not (Test-Path "$Source\.git")) {
+        # started from an installed copy: repair that one
+        if (-not $Folder -and (Test-Path "$(Split-Path $Source)\installed-by-buddy.txt")) { $Folder = Split-Path $Source }
+        if (-not $Folder) { $Folder = Select-Folder }
         $App = Join-Path $Folder "buddy"
         $Marker = Join-Path $Folder "installed-by-buddy.txt"
         if ((Test-Path $Folder) -and (Get-ChildItem $Folder -Force) -and -not (Test-Path $Marker)) {

@@ -21,6 +21,7 @@ esac
 
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FOLDER="${HOME}/buddy-app"
+[ -e "$(dirname "${SOURCE}")/installed-by-buddy.txt" ] && FOLDER="$(dirname "${SOURCE}")"     # started from an installed copy
 PLUGIN="$(dirname "${SOURCE}")/napari-buddy"
 OPTIONS=(--shortcut)
 while [ $# -gt 0 ]; do
