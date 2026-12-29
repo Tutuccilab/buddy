@@ -21,7 +21,7 @@
 
 #define CUDA_KERNELS(K) \
     K(k_affine) K(k_conv) K(k_conv_g) K(k_conv16) K(k_conv16_g) K(k_add) K(k_add_vector) K(k_concat) K(k_maxpool) K(k_up2) K(k_bilinear2) K(k_mean) K(k_unit) K(k_linear) \
-    K(k_s_double) K(k_s_pass) K(k_s_add) K(k_s_background) K(k_s_log)
+    K(k_s_double) K(k_s_pass) K(k_s_add) K(k_s_background) K(k_s_log) K(k_s_max) K(k_s_peak)
 #define CUDA_ENUM(name) CUDA_##name,
 enum { CUDA_KERNELS(CUDA_ENUM) CUDA_KERNEL_COUNT };
 

@@ -182,6 +182,100 @@ static inline void turned(int k, int y, int x, int *sy, int *sx)
     }
 }
 
+/* One batch of cells: the crops are made and the answers of the network read on all cores, a cell per task. */
+typedef struct {
+    const float *const *image; const i32 *cells; int h, w, k, nc, first, b;
+    const i32 *labels; const double *sy, *sx, *area;
+    float *in; int (*corner)[2];
+    const Map *o; Cell *out;
+} Batch;
+static void batch_crop(void *ctx, int j)
+{
+    Batch *t = ctx;
+    const float *const *image = t->image; const i32 *cells = t->cells, *labels = t->labels; const double *sy = t->sy, *sx = t->sx, *area = t->area;
+    int h = t->h, w = t->w, k = t->k, nc = t->nc, first = t->first, b = t->b;
+    float *in = t->in; int (*corner)[2] = t->corner;
+    const size_t cn = (size_t)CROP * CROP;
+    float *crop = NEW_RAW(float, cn * (size_t)nc);
+        i32 l = labels[first + j];
+        double cy = sy[l] / area[l], cx = sx[l] / area[l];
+        int y0 = (int)cy - CROP / 2, x0 = (int)cx - CROP / 2;
+        corner[j][0] = y0; corner[j][1] = x0;
+        double dy = 0, dx = 0, dn = 0;
+        for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
+            int yy = y + y0, xx = x + x0;
+            if (yy >= 0 && yy < h && xx >= 0 && xx < w && cells[(size_t)yy * (size_t)w + (size_t)xx] == l) { dy += y; dx += x; dn++; }
+        }
+        if (dn > 0) { dy /= dn; dx /= dn; } else { dy = cy - y0; dx = cx - x0; }
+        /* channels: DIC, DAPI, a dot on the cell, (ASH1/CLB2) */
+        for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
+            int yy = y + y0, xx = x + x0;
+            bool inside = yy >= 0 && yy < h && xx >= 0 && xx < w;
+            size_t at = (size_t)yy * (size_t)w + (size_t)xx;
+            float *c = crop + ((size_t)y * CROP + (size_t)x) * (size_t)nc;
+            c[0] = inside ? image[0][at] : 0;
+            c[1] = inside ? image[1][at] : 0;
+            c[2] = (float)exp(-((y - dy) * (y - dy) + (x - dx) * (x - dx)) / (2 * DOT_SIGMA * DOT_SIGMA));
+            if (nc == 4) c[3] = inside ? image[2][at] : 0;
+        }
+        /* the crop turned to the reference lighting, and its mirror image over the other diagonal */
+        float *a = in + (size_t)j * cn * (size_t)nc, *a2 = in + (size_t)(b + j) * cn * (size_t)nc;
+        for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
+            int ty, tx;
+            turned(k, y, x, &ty, &tx);
+            memcpy(a + ((size_t)y * CROP + (size_t)x) * (size_t)nc, crop + ((size_t)ty * CROP + (size_t)tx) * (size_t)nc, (size_t)nc * sizeof(float));
+        }
+        for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++)
+            memcpy(a2 + ((size_t)y * CROP + (size_t)x) * (size_t)nc, a + ((size_t)(CROP - 1 - x) * CROP + (size_t)(CROP - 1 - y)) * (size_t)nc, (size_t)nc * sizeof(float));
+    mem_free(crop);
+}
+static void batch_read(void *ctx, int j)
+{
+    Batch *t = ctx;
+    int h = t->h, w = t->w, k = t->k, first = t->first, b = t->b;
+    const i32 *labels = t->labels; int (*corner)[2] = t->corner; const Map *o = t->o; Cell *out = t->out;
+    const size_t cn = (size_t)CROP * CROP;
+    const int big = 2 * CROP;
+    float *bm = NEW_RAW(float, cn), *sg = NEW_RAW(float, (size_t)big * big);
+        Cell *c = &out[first + j];
+        c->label = labels[first + j];
+        c->margin = INFINITY;
+        const float *m1 = o[0].v + (size_t)j * big * big * 2, *m2 = o[0].v + (size_t)(b + j) * big * big * 2;
+        for (int y = 0; y < big; y++) for (int x = 0; x < big; x++) {
+            float s1 = 1 / (1 + expf(-m1[((size_t)y * big + (size_t)x) * 2]));
+            float s2 = 1 / (1 + expf(-m2[((size_t)(big - 1 - x) * big + (size_t)(big - 1 - y)) * 2]));
+            sg[(size_t)y * big + (size_t)x] = (s1 + s2) / 2;
+        }
+        for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++)
+            bm[(size_t)y * CROP + (size_t)x] = (sg[(size_t)(2 * y) * big + (size_t)(2 * x)] + sg[(size_t)(2 * y) * big + (size_t)(2 * x + 1)]
+                                              + sg[(size_t)(2 * y + 1) * big + (size_t)(2 * x)] + sg[(size_t)(2 * y + 1) * big + (size_t)(2 * x + 1)]) / 4;
+        float p[2][3];
+        for (int r = 0; r < 2; r++) {
+            const float *z = o[1].v + (size_t)(r ? b + j : j) * 3;
+            float mx = MAX(z[0], MAX(z[1], z[2])), e[3], s = 0;
+            for (int q = 0; q < 3; q++) { e[q] = expf(z[q] - mx); s += e[q]; }
+            for (int q = 0; q < 3; q++) p[r][q] = e[q] / s;
+        }
+        for (int q = 0; q < 3; q++) c->p[q] = (p[0][q] + p[1][q]) / 2;
+        /* back to the frame of the image */
+        int y0 = corner[j][0], x0 = corner[j][1], cap = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            int q = 0;
+            for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
+                int ty, tx;
+                turned(4 - k, y, x, &ty, &tx);
+                float v = bm[(size_t)ty * CROP + (size_t)tx];
+                int yy = y + y0, xx = x + x0;
+                if (!(v > 0.1f) || yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
+                if (pass) { c->pixels[q] = yy * w + xx; c->prob[q] = v; }
+                q++;
+            }
+            if (!pass) { cap = q; c->pixels = NEW(i32, cap + 1); c->prob = NEW(float, cap + 1); }
+            c->n = q;
+        }
+    mem_free(bm); mem_free(sg);
+}
+
 static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *cells, int h, int w, int k, int *count)
 {
     size_t n = (size_t)h * (size_t)w;
@@ -200,93 +294,23 @@ static Cell *predict_cells(const BudModel *m, const float *image[3], const i32 *
     for (i32 l = 1; l <= top; l++) if (area[l] > 0) labels[nl++] = l;
 
     const size_t cn = (size_t)CROP * CROP;
-    float *in = NEW_RAW(float, 2 * BATCH * cn * (size_t)nc), *crop = NEW_RAW(float, cn * (size_t)nc);
+    float *in = NEW_RAW(float, 2 * BATCH * cn * (size_t)nc);
     int corner[BATCH][2];
     double net_seconds = 0, tic_all = now();
     for (int first = 0; first < nl; first += BATCH) {
         check_cancel();
         int b = MIN(BATCH, nl - first);
-        for (int j = 0; j < b; j++) {
-            i32 l = labels[first + j];
-            double cy = sy[l] / area[l], cx = sx[l] / area[l];
-            int y0 = (int)cy - CROP / 2, x0 = (int)cx - CROP / 2;
-            corner[j][0] = y0; corner[j][1] = x0;
-            double dy = 0, dx = 0, dn = 0;
-            for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
-                int yy = y + y0, xx = x + x0;
-                if (yy >= 0 && yy < h && xx >= 0 && xx < w && cells[(size_t)yy * (size_t)w + (size_t)xx] == l) { dy += y; dx += x; dn++; }
-            }
-            if (dn > 0) { dy /= dn; dx /= dn; } else { dy = cy - y0; dx = cx - x0; }
-            /* channels: DIC, DAPI, a dot on the cell, (ASH1/CLB2) */
-            for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
-                int yy = y + y0, xx = x + x0;
-                bool inside = yy >= 0 && yy < h && xx >= 0 && xx < w;
-                size_t at = (size_t)yy * (size_t)w + (size_t)xx;
-                float *c = crop + ((size_t)y * CROP + (size_t)x) * (size_t)nc;
-                c[0] = inside ? image[0][at] : 0;
-                c[1] = inside ? image[1][at] : 0;
-                c[2] = (float)exp(-((y - dy) * (y - dy) + (x - dx) * (x - dx)) / (2 * DOT_SIGMA * DOT_SIGMA));
-                if (nc == 4) c[3] = inside ? image[2][at] : 0;
-            }
-            /* the crop turned to the reference lighting, and its mirror image over the other diagonal */
-            float *a = in + (size_t)j * cn * (size_t)nc, *a2 = in + (size_t)(b + j) * cn * (size_t)nc;
-            for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
-                int ty, tx;
-                turned(k, y, x, &ty, &tx);
-                memcpy(a + ((size_t)y * CROP + (size_t)x) * (size_t)nc, crop + ((size_t)ty * CROP + (size_t)tx) * (size_t)nc, (size_t)nc * sizeof(float));
-            }
-            for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++)
-                memcpy(a2 + ((size_t)y * CROP + (size_t)x) * (size_t)nc, a + ((size_t)(CROP - 1 - x) * CROP + (size_t)(CROP - 1 - y)) * (size_t)nc, (size_t)nc * sizeof(float));
-        }
         Map o[4];
+        Batch t = { image, cells, h, w, k, nc, first, b, labels, sy, sx, area, in, corner, o, out };
+        parallel_for(b, batch_crop, &t);
         double tic_net = now();
         nn_run(m->net, in, 2 * b, CROP, CROP, o);
         net_seconds += now() - tic_net;
-        const int big = 2 * CROP;
-        float *bm = NEW_RAW(float, cn), *sg = NEW_RAW(float, (size_t)big * big);
-        for (int j = 0; j < b; j++) {
-            Cell *c = &out[first + j];
-            c->label = labels[first + j];
-            c->margin = INFINITY;
-            const float *m1 = o[0].v + (size_t)j * big * big * 2, *m2 = o[0].v + (size_t)(b + j) * big * big * 2;
-            for (int y = 0; y < big; y++) for (int x = 0; x < big; x++) {
-                float s1 = 1 / (1 + expf(-m1[((size_t)y * big + (size_t)x) * 2]));
-                float s2 = 1 / (1 + expf(-m2[((size_t)(big - 1 - x) * big + (size_t)(big - 1 - y)) * 2]));
-                sg[(size_t)y * big + (size_t)x] = (s1 + s2) / 2;
-            }
-            for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++)
-                bm[(size_t)y * CROP + (size_t)x] = (sg[(size_t)(2 * y) * big + (size_t)(2 * x)] + sg[(size_t)(2 * y) * big + (size_t)(2 * x + 1)]
-                                                  + sg[(size_t)(2 * y + 1) * big + (size_t)(2 * x)] + sg[(size_t)(2 * y + 1) * big + (size_t)(2 * x + 1)]) / 4;
-            float p[2][3];
-            for (int r = 0; r < 2; r++) {
-                const float *z = o[1].v + (size_t)(r ? b + j : j) * 3;
-                float mx = MAX(z[0], MAX(z[1], z[2])), e[3], s = 0;
-                for (int q = 0; q < 3; q++) { e[q] = expf(z[q] - mx); s += e[q]; }
-                for (int q = 0; q < 3; q++) p[r][q] = e[q] / s;
-            }
-            for (int q = 0; q < 3; q++) c->p[q] = (p[0][q] + p[1][q]) / 2;
-            /* back to the frame of the image */
-            int y0 = corner[j][0], x0 = corner[j][1], cap = 0;
-            for (int pass = 0; pass < 2; pass++) {
-                int q = 0;
-                for (int y = 0; y < CROP; y++) for (int x = 0; x < CROP; x++) {
-                    int ty, tx;
-                    turned(4 - k, y, x, &ty, &tx);
-                    float v = bm[(size_t)ty * CROP + (size_t)tx];
-                    int yy = y + y0, xx = x + x0;
-                    if (!(v > 0.1f) || yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
-                    if (pass) { c->pixels[q] = yy * w + xx; c->prob[q] = v; }
-                    q++;
-                }
-                if (!pass) { cap = q; c->pixels = NEW(i32, cap + 1); c->prob = NEW(float, cap + 1); }
-                c->n = q;
-            }
-        }
-        mem_free(bm); mem_free(sg);
+        parallel_for(b, batch_read, &t);
         for (int i = 0; i < m->net->n_out; i++) mem_free(o[i].v);
     }
     log_line("..bud model: %d cells in %.1f s (network %.1f s, %s)", nl, now() - tic_all, net_seconds, nn_backend());
-    mem_free(in); mem_free(crop); mem_free(labels); mem_free(sy); mem_free(sx); mem_free(area);
+    mem_free(in); mem_free(labels); mem_free(sy); mem_free(sx); mem_free(area);
     *count = nl;
     return out;
 }

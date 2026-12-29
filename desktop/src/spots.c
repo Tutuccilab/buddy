@@ -512,6 +512,19 @@ static void max_x_plane(void *ctx, int z)
     mem_free(line);
 }
 
+static void maxima_on_processor(Arr log, const int reach[3], Arr mask)
+{
+    size_t n = arr_count(log);
+    u16 *a = NEW_RAW(u16, n), *b = NEW_RAW(u16, n);
+    MaxJob j = { log.p, a, mask.p, log.p, log.d, log.h, log.w, reach[0] };
+    parallel_for(log.h, max_z_row, &j);
+    j.in = a; j.out = b; j.reach = reach[1];
+    parallel_for(log.d, max_y_plane, &j);
+    j.in = b; j.reach = reach[2];
+    parallel_for(log.d, max_x_plane, &j);
+    mem_free(a); mem_free(b);
+}
+
 /* bigfish local_maximum_detection: scipy.ndimage.maximum_filter of size 2 * ceil(distance) + 1 per axis, edges mirrored */
 Arr local_maxima(Arr log, const double distance[3])
 {
@@ -523,15 +536,22 @@ Arr local_maxima(Arr log, const double distance[3])
         reach[a] = (int)c;
     }
     Arr mask = arr_new(U8, log.d, log.h, log.w);
-    size_t n = arr_count(log);
-    u16 *a = NEW_RAW(u16, n), *b = NEW_RAW(u16, n);
-    MaxJob j = { log.p, a, mask.p, log.p, log.d, log.h, log.w, reach[0] };
-    parallel_for(log.h, max_z_row, &j);
-    j.in = a; j.out = b; j.reach = reach[1];
-    parallel_for(log.d, max_y_plane, &j);
-    j.in = b; j.reach = reach[2];
-    parallel_for(log.d, max_x_plane, &j);
-    mem_free(a); mem_free(b);
+    if (card_wanted && card_state >= 0 && cuda_ready()) {
+        /* once: a small stack on the card (in strips of 16 rows) and on the processor must give the same */
+        static int agrees;
+        if (!agrees) {
+            enum { D = 7, H = 45, W = 53 };
+            Arr t = arr_new(U16, D, H, W), m1 = arr_new(U8, D, H, W), m2 = arr_new(U8, D, H, W);
+            u32 seed = 77;
+            for (size_t i = 0; i < arr_count(t); i++) { seed = seed * 1664525u + 1013904223u; ((u16 *)t.p)[i] = (u16)((seed >> 16) % 40); }
+            maxima_on_processor(t, reach, m1);
+            agrees = cuda_maxima(t.p, m2.p, D, H, W, reach, 16) && !memcmp(m1.p, m2.p, arr_count(t)) ? 1 : -1;
+            if (agrees < 0) log_line("the local maxima on the graphics card differ from the processor (or the card cannot run them): the processor does them");
+            arr_free(&t); arr_free(&m1); arr_free(&m2);
+        }
+        if (agrees > 0 && cuda_maxima(log.p, mask.p, log.d, log.h, log.w, reach, 0)) return mask;
+    }
+    maxima_on_processor(log, reach, mask);
     return mask;
 }
 

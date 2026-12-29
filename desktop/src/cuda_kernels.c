@@ -303,6 +303,39 @@ KERNEL void k_s_log(CUDA_PARAMS) {
     f = __builtin_rint(f * 65535.0);
     ((pix *)(void *)out)[z * H * w + at] = (pix)(f > 65535 ? 65535 : f);
 }
+/* The largest pixel within k pixels along one axis, edges mirrored (the maximum filter of the local maxima).
+   x: pixels [planes][h][w], out: pixels [planes][H][w]; row 0 of out is row `stride` of x, and row 0 of x is row
+   `flags` of the whole image. ci: the axis (0 z, 1 y), W: the size of the whole image along it. */
+KERNEL void k_s_max(CUDA_PARAMS) {
+    PLANE;
+    UNUSED(y); UNUSED(wt); UNUSED(b); UNUSED(co);
+    if (at < 0 || (i64)at >= (i64)H * w) return;
+    int row = at / w + stride, col = at % w;
+    const pix *in = (const pix *)(const void *)x;
+    i64 plane = (i64)h * w;
+    pix m = in[z * plane + (i64)row * w + col];
+    for (int j = -k; j <= k; j++) {
+        if (!j) continue;
+        pix v = ci == 0 ? in[(i64)edge_at((int)z + j, W, 0) * plane + (i64)row * w + col]
+                        : in[z * plane + (i64)(edge_at(flags + row + j, W, 0) - flags) * w + col];
+        m = v > m ? v : m;
+    }
+    ((pix *)(void *)out)[z * H * w + at] = m;
+}
+
+/* The last step of the local maxima: 1 where the pixel equals the largest within k pixels along x, else 0.
+   x: pixels [planes][H][w] (after k_s_max along z and y), y: the unfiltered pixels [planes][h][w] (row 0 of x is row
+   `stride` of y), out: bytes [planes][H][w]. */
+KERNEL void k_s_peak(CUDA_PARAMS) {
+    PLANE;
+    UNUSED6(wt, b, W, ci, co, flags);
+    if (at < 0 || (i64)at >= (i64)H * w) return;
+    int col = at % w;
+    const pix *in = (const pix *)(const void *)x + z * H * w + (i64)(at / w) * w;
+    pix m = in[edge_at(col - k, w, 0)];
+    for (int j = -k + 1; j <= k; j++) { pix v = in[edge_at(col + j, w, 0)]; m = v > m ? v : m; }
+    ((unsigned char *)(void *)out)[z * H * w + at] = ((const pix *)(const void *)y)[z * h * w + (i64)stride * w + at] == m;
+}
 #else
 typedef int cuda_kernels_not_used_here;
 #endif

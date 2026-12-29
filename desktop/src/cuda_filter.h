@@ -7,5 +7,6 @@
 typedef struct { int kind, d, h, w; const unsigned short *in; unsigned short *out; const double *k[3][2]; int r[3][2]; bool use[3]; bool nearest;
                  double *raw;   /* for the check of spots.c: when set, the sums before the last step go here as doubles, and out is not used */ } CudaFilter;
 bool cuda_filter(const CudaFilter *f, int rows_most);   /* kind 1 background, 2 LoG; rows_most 0 = as many rows per strip as fit */
+bool cuda_maxima(const unsigned short *in, unsigned char *out, int d, int h, int w, const int reach[3], int rows_most);   /* local maxima, see spots.c */
 bool cuda_ready(void);                      /* a card is switched on (whatever "use_gpu" says) */
 #endif

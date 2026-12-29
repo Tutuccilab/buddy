@@ -545,6 +545,7 @@ static int filter_strips(const CudaFilter *f, int rows_most) {
 #define NEED(rows) (per_row * ((size_t)((rows) + 2 * reach) * (2 + 16) + (size_t)(rows) * (2 + 24)))
     while (!r && rows > 8 && NEED(rows) > free_bytes / 2) rows /= 2;
     if (!r && NEED(rows) > free_bytes / 2) r = CU_OUT_OF_MEMORY;
+#undef NEED
     if (!r) {
         size_t in_n = per_row * (size_t)(MIN(h, rows + 2 * reach)), n = per_row * (size_t)rows;
         size_t bytes[7] = { in_n * 2, n * 2, in_n * 8, in_n * 8, n * 8, n * 8, n * 8 };
@@ -628,6 +629,67 @@ done:
     if (pushed && note(cuCtxPopCurrent(&was), "cuCtxPopCurrent(")) { fatal = true; r = S.error; }
     if (fatal) {
         if (!S.problem[0]) describe_error("spot filter");
+        switch_off();
+    }
+    unlock();
+    if (r == STOPPED) fail("stopped");
+    return r == 0;
+}
+
+/* The local maxima of spots.c on the card: 1 where a pixel is the largest within reach[z, y, x] pixels, edges mirrored.
+   Whole numbers only, so the result is that of the processor. false: the processor must do it. */
+static int maxima_strips(const unsigned short *in, unsigned char *out, int d, int h, int w, const int reach[3], int rows_most) {
+    int r = 0, ry = reach[1];
+    CUdeviceptr buf[4] = {0};                               /* pixels in, after z, after y, the result */
+    size_t free_bytes = 0, total = 0, per_row = (size_t)d * (size_t)w;
+    r = note(cuMemGetInfo(&free_bytes, &total), "cuMemGetInfo(");
+    int rows = MIN(h, rows_most);
+#define NEED(rows) (per_row * ((size_t)((rows) + 2 * ry) * 4 + (size_t)(rows) * 3))
+    while (!r && rows > 8 && NEED(rows) > free_bytes / 2) rows /= 2;
+    if (!r && NEED(rows) > free_bytes / 2) r = CU_OUT_OF_MEMORY;
+#undef NEED
+    if (!r) {
+        size_t in_n = per_row * (size_t)(MIN(h, rows + 2 * ry)), n = per_row * (size_t)rows;
+        size_t bytes[4] = { in_n * 2, in_n * 2, n * 2, n };
+        for (int i = 0; i < 4 && !r; i++) { r = cuMemAlloc(&buf[i], bytes[i]); if (r != CU_OUT_OF_MEMORY) note(r, "cuMemAlloc("); }
+    }
+    for (int y0 = 0; y0 < h && !r; y0 += rows) {
+        if (cancel_requested) { r = STOPPED; break; }
+        int y1 = MIN(h, y0 + rows), lo = MAX(0, y0 - ry), hi = MIN(h, y1 + ry), in_rows = hi - lo, out_rows = y1 - y0;
+        size_t in_plane = (size_t)in_rows * (size_t)w, plane = (size_t)out_rows * (size_t)w;
+        for (int z = 0; z < d && !r; z++)
+            r = note(cuMemcpyHtoD(buf[0] + (size_t)z * in_plane * 2, in + ((size_t)z * (size_t)h + (size_t)lo) * (size_t)w, in_plane * 2), "cuMemcpyHtoD(");
+        Args az = { { buf[0], 0, buf[1], 0, 0 }, { in_rows, w, in_rows, d, 0, 0, reach[0], 0, 0, 0, 0 } };
+        if (!r) r = launch(CUDA_k_s_max, &az, 0, (i64)in_plane, d);
+        Args ay = { { buf[1], 0, buf[2], 0, 0 }, { in_rows, w, out_rows, h, 1, 0, ry, y0 - lo, lo, 0, 0 } };
+        if (!r) r = launch(CUDA_k_s_max, &ay, 0, (i64)plane, d);
+        Args ax = { { buf[2], buf[0], buf[3], 0, 0 }, { in_rows, w, out_rows, w, 2, 0, reach[2], y0 - lo, 0, 0, 0 } };
+        if (!r) r = launch(CUDA_k_s_peak, &ax, 0, (i64)plane, d);
+        for (int z = 0; z < d && !r; z++)
+            r = note(cuMemcpyDtoH(out + ((size_t)z * (size_t)h + (size_t)y0) * (size_t)w, buf[3] + (size_t)z * plane, plane), "cuMemcpyDtoH(");
+    }
+    if (r > 0 && r != CU_OUT_OF_MEMORY) note(cuCtxSynchronize(), "cuCtxSynchronize(");
+    for (int i = 0; i < 4; i++) if (buf[i]) note(cuMemFree(buf[i]), "cuMemFree(");
+    return r ? r : S.error;
+}
+bool cuda_maxima(const unsigned short *in, unsigned char *out, int d, int h, int w, const int reach[3], int rows_most) {
+    if (!S.ready || d < 1 || h < 1 || w < 1 || d > 65535 || (i64)h * w > 0x7fffff00) return false;
+    lock();
+    int r = -1;
+    bool fatal = false, pushed = false;
+    CUcontext was;
+    S.error = 0; S.where[0] = 0;
+    if (!S.ready) goto done;
+    fatal = true;
+    S.problem[0] = 0;
+    if (note(cuCtxPushCurrent(S.ctx), "cuCtxPushCurrent(")) goto done;
+    pushed = true;
+    r = maxima_strips(in, out, d, h, w, reach, rows_most > 0 ? rows_most : 512);
+    if (!r || r == STOPPED || (r == CU_OUT_OF_MEMORY && !S.error)) fatal = false;
+done:
+    if (pushed && note(cuCtxPopCurrent(&was), "cuCtxPopCurrent(")) { fatal = true; r = S.error; }
+    if (fatal) {
+        if (!S.problem[0]) describe_error("local maxima");
         switch_off();
     }
     unlock();
