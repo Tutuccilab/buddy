@@ -114,7 +114,7 @@ static const char SEGMENTATION_FILE_DEFAULTS[] =
     "{\"organism\": \"S.cerevisiae\", \"cell_model\": \"cyto2_omni\", \"nucleus_model\": \"nuclei\", \"tile\": false, \"min_size\": 10, "
     "\"nuclei_min_size\": 10, \"use_preset\": false, \"cells\": {}, \"nuclei\": {}, \"min_cell_area\": 20, \"expand_px\": 0, \"remove_edge_cells\": false}";
 static const char BUD_DEFAULTS[] =
-    "{\"enabled\": false, \"model\": \"DIC_DAPI_only\", \"ash_channel\": \"ASH1CLB2\", \"overwrite_manual_corrections\": false, "
+    "{\"enabled\": true, \"model\": \"DIC_DAPI_only\", \"ash_channel\": \"ASH1CLB2\", \"overwrite_manual_corrections\": false, "
     "\"weights_dir\": null, \"snap\": true, \"dic_rotation\": null}";
 static const char CELL_FLAG_DEFAULTS[] =
     "{\"enabled\": true, \"ash_channel\": null, \"fold\": 8, \"nucleus_area\": 0.5, \"nucleus_intensity\": 0.7, \"max_gap_px\": 10}";

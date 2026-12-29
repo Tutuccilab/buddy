@@ -66,7 +66,7 @@ static void form_from(ConfigForm *f, const Json *c) {
     f->remove_edge = json_true(json_get(seg, "remove_edge_cells"), false);
     f->use_gpu = json_true(json_get(hw, "use_gpu"), true);
     f->gpu_spots = json_true(json_get(hw, "gpu_spot_detection"), true);
-    f->bud_enabled = json_true(json_get(bud, "enabled"), false);
+    f->bud_enabled = json_true(json_get(bud, "enabled"), true);
     f->bud_model = index_of(BUD_MODELS, 2, json_text(json_get(bud, "model"), ""), 0);
     snprintf(f->ash_channel, sizeof f->ash_channel, "%s", json_text(json_get(bud, "ash_channel"), "ASH1CLB2"));
     numbers_text(f->patch_size, sizeof f->patch_size, json_get(spots, "patch_size"));
