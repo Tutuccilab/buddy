@@ -160,6 +160,7 @@ void pipeline_event(const EngineEvent *e) {
         if (P.progress && e->failed >= 0 && !P.stop_asked) P.done = P.total;
         set_status(e->failed != 0, "%s", e->text);
         show_done();
+        review_results_changed();
         if (e->failed < 0) { P.chained = 0; app_error("The step stopped with an error", e->text); }
         else continue_chain();
         break;
@@ -177,6 +178,38 @@ void pipeline_tick(void) {
 
 static void review_go(void *ctx) { (void)ctx; A.panel = 2; A.sub[2] = 0; review_open_experiment(); }
 static void open_output(void) { if (dir_exists(A.outputdir)) plat_open_folder(A.outputdir); }
+
+/* "bud_classification": {"enabled": ...} of the chosen config file, shown and changed right in this panel: with it off
+   step 3 predicts no buds and no cell gets a cell-cycle phase beyond G1 */
+static struct { char file[2048]; i64 time; bool known, enabled; } B;
+static void bud_setting_read(void) {
+    i64 t = A.cfg_file[0] && !dir_exists(A.cfg_file) ? plat_file_time(A.cfg_file) : 0;
+    if (!strcmp(B.file, A.cfg_file) && t == B.time) return;
+    snprintf(B.file, sizeof B.file, "%s", A.cfg_file);
+    B.time = t; B.known = false;
+    if (!t) return;
+    Guard g;
+    if (TRY(&g)) {
+        Json *c = json_load(A.cfg_file);
+        B.enabled = json_true(json_get(json_get(c, "bud_classification"), "enabled"), true);
+        B.known = c->type == J_DICT;
+        guard_ok(&g);
+    }
+}
+static void bud_setting_write(bool enabled) {
+    Guard g;
+    if (TRY(&g)) {
+        Json *c = json_load(A.cfg_file);
+        Json *bud = json_get(c, "bud_classification");
+        if (!bud || bud->type != J_DICT) { json_set(c, "bud_classification", json_dict()); bud = json_get(c, "bud_classification"); }
+        json_set(bud, "enabled", json_bool(enabled));
+        char *text = json_dump(c, 1, false);
+        file_write(A.cfg_file, text, strlen(text));
+        guard_ok(&g);
+        set_status(false, "Bud prediction switched %s in %s", enabled ? "on" : "off", path_name(A.cfg_file));
+    } else set_status(true, "Could not change %s: %s", path_name(A.cfg_file), g.message);
+    B.file[0] = 0;                                              /* read again */
+}
 
 static void pipeline_tab(Rect r) {
     bool busy = P.running;
@@ -212,6 +245,15 @@ static void pipeline_tab(Rect r) {
         } else cut_top(&col, S(6));
     }
     cut_top(&col, S(2));
+    bud_setting_read();
+    if (B.known) {
+        Rect br = cut_top(&col, ROW);
+        bool on = B.enabled;
+        if (ui_check(br, "predict buds with the bud model (in step 3)", &on, busy ? UI_DISABLED : 0)) bud_setting_write(on);
+        ui_tooltip(br, "\"bud_classification\": \"enabled\" in the config file. Needed for the bud masks, the mother-bud pairs and the cell-cycle phases S, G2 and M.");
+        if (!B.enabled) app_note(&col, "Bud prediction is OFF in this config: step 3 predicts no buds, and the cell-cycle phases stay G1 or unknown. "
+                                       "Tick the box and run step 3 again, or annotate the buds by hand in Correct images.", true);
+    }
     Rect all = cut_top(&col, ROW);
     if (ui_button(all, "Run 1-3  (read, segment, spots + buds + counts)", (busy ? UI_DISABLED : 0) | UI_PRIMARY)) run(STEP_READ, true);
     cut_top(&col, S(10));

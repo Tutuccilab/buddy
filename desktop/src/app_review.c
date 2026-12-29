@@ -997,8 +997,19 @@ static void buds_tab(Rect r) {
 static void folder_picked(const char *path, void *ctx) { (void)ctx; review_open_folder(path); }
 static void review_pick_folder(void) { dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", R.folder[0] ? R.folder : A.outputdir, NULL, folder_picked, NULL); }
 
+/* The pipeline wrote new results: the open image is read again the next time this panel shows, unless it has unsaved
+   corrections (those are never thrown away without asking) */
+static bool results_stale;
+void review_results_changed(void) { results_stale = true; }
 void review_panel(Rect r) {
     start_once();
+    if (results_stale && !R.loading && !A.jobs) {
+        results_stale = false;
+        if (R.folder[0]) {                                      /* also when the run closed the picture to free its memory */
+            if (review_unsaved()) set_status(true, "The pipeline wrote new results for this image; it is not read again because of your unsaved corrections.");
+            else reopen_now(NULL);
+        }
+    }
     static const char *const tabs[] = { "Images", "Buds", "Layers" };
     ui_tabs(cut_top(&r, S(28)), tabs, 3, &A.sub[2]);
     cut_top(&r, S(8));
