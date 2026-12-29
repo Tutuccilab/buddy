@@ -97,8 +97,14 @@ static const char *error_name(int r) {
 /* ================================================================================================= state */
 /* Multiplications in one launch of the convolution. Windows resets the driver when one launch keeps the card busy for
    2 seconds, so long work is cut up; but a launch must be large enough to keep all of the card busy (2^27, as it was
-   at first, gives a launch of a dozen blocks, which leaves most of a big card idle). */
-static i64 work_per_launch = (i64)1 << 32;
+   at first, gives a launch of a dozen blocks, which leaves most of a big card idle).
+   The size adapts to the card: it starts at 2^30 (well under a tenth of a second on the slowest card that can be used),
+   doubles up to 2^32 while a full launch takes less than 0.1 s and halves when one takes more than 0.3 s. */
+enum { WORK_START = 30, WORK_MOST = 32, WORK_LEAST = 24 };
+static int work_log2 = WORK_START;
+static bool work_fixed;                     /* set by cuda_measure: no adapting */
+static int launches_done, launches_full;    /* of the last convolution: launches, and those of the full size */
+static double launch_longest;               /* when measuring: the longest single launch */
 static int conv_variant;                    /* which of the convolution kernels is used (see cuda_kernels.c) */
 static const struct { int kernel, group; const char *name; } CONV[] = {
     { CUDA_k_conv, 8, "8 channels per thread, by tile" }, { CUDA_k_conv_g, 8, "8 channels per thread, by group" },
@@ -380,20 +386,28 @@ static int run_op(const Op *o, Blocks *m, const Plan *p, int images, Block out) 
     if ((unsigned)o->kind >= (unsigned)COUNT(kernels)) return note(-1, "unknown operation(");
     if (o->kind == OP_CONV) {                               /* in pieces that do not take long: several images, or part of one */
         int kernel = CONV[conv_variant].kernel;
-        i64 each = (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(work_per_launch / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
+        i64 each = (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(((i64)1 << work_log2) / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
         int together = (int)MIN(step / MAX(threads, 1), 65535);
+        launches_done = launches_full = 0;
+#define LAUNCH(first, count, m, full) do { \
+            double tic_ = op_seconds ? now() : 0; \
+            int r_ = launch(kernel, &a, first, count, m); \
+            if (r_) return r_; \
+            launches_done++; launches_full += (full); \
+            if (op_seconds) { CU(cuCtxSynchronize()); launch_longest = MAX(launch_longest, now() - tic_); } \
+        } while (0)
         for (int j = 0; j < images; ) {
             a.v[A_IMAGE] = j;
             if (together >= 1) {
                 int m = MIN(together, images - j);
-                int r = launch(kernel, &a, 0, threads, m);
-                if (r) return r;
+                LAUNCH(0, threads, m, m == together);
                 j += m;
                 continue;
             }
-            for (i64 first = 0; first < threads; first += step) { int r = launch(kernel, &a, first, MIN(step, threads - first), 1); if (r) return r; }
+            for (i64 first = 0; first < threads; first += step) LAUNCH(first, MIN(step, threads - first), 1, threads - first >= step);
             j++;
         }
+#undef LAUNCH
         return 0;
     }
     if (o->kind == OP_MEAN && o->relu) {                    /* the averages, then scaled to length 1 */
@@ -423,13 +437,19 @@ static int run_images(Net *net, const float *input, int first, int images, const
         bool same = in_place(o, i, p->last);
         Block b = m->map[o->in];
         if (!same && (r = block_get(m, n * (size_t)p->h[o->out] * (size_t)p->w[o->out] * (size_t)o->co * 4, &b)) != 0) return r;
-        double tic = op_seconds ? now() : 0;
+        double tic = now();
+        launches_done = launches_full = 0;
         r = run_op(o, m, p, images, b);
         if (same) m->map[o->in].p = 0;
         m->map[o->out] = b;
         if (r) return r;
         CU(cuCtxSynchronize());                             /* an error of the card shows here; also nothing is freed while in use */
         if (op_seconds) op_seconds[i] += now() - tic;
+        if (o->kind == OP_CONV && !work_fixed && launches_full > 0) {      /* launches of this size: too long, or room for more? */
+            double each = (now() - tic) / launches_done;
+            if (each > .3 && work_log2 > WORK_LEAST) work_log2--;
+            else if (each < .1 && launches_full == launches_done && work_log2 < WORK_MOST) work_log2++;
+        }
         if (p->last[o->in] == i) block_put(m, &m->map[o->in]);
         if (o->in2 >= 0 && p->last[o->in2] == i) block_put(m, &m->map[o->in2]);
     }
@@ -498,14 +518,20 @@ done:
 /* ================================================================================================= measuring */
 int cuda_conv_variants(void) { return COUNT(CONV); }
 const char *cuda_conv_name(int v) { return CONV[v].name; }
-/* For buddy --gpu-timing: the kernel and the size of a launch for the runs that follow (variant < 0, work_log2 < 1: as
-   it was), and where the time per operation is added up (NULL: not measured). Not while networks are running. */
-void cuda_measure(int variant, int work_log2, double *seconds_per_op) {
+/* For buddy --gpu-timing: the kernel and the size of a launch for the runs that follow (variant < 0: as it was;
+   launch_log2 0: as it was, < 0: adapting again), and where the time per operation is added up (NULL: not measured;
+   measuring waits after every launch, which costs a little). Returns the longest single launch since the last call,
+   in seconds. Not while networks are running. */
+double cuda_measure(int variant, int launch_log2, double *seconds_per_op) {
     lock();
+    double longest = launch_longest;
     if (variant >= 0 && variant < COUNT(CONV)) conv_variant = variant;
-    if (work_log2 >= 1 && work_log2 < 62) work_per_launch = (i64)1 << work_log2;
+    if (launch_log2 >= WORK_LEAST && launch_log2 <= 36) { work_log2 = launch_log2; work_fixed = true; }
+    else if (launch_log2 < 0) { work_log2 = WORK_START; work_fixed = false; }
     op_seconds = seconds_per_op;
+    launch_longest = 0;
     unlock();
+    return longest;
 }
 
 /* ================================================================================================= test at the start */

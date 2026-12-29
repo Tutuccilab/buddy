@@ -7,6 +7,7 @@
    The exit code is 0 when every image went well, 1 when some failed, 2 when the step itself failed. */
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include "pipeline.h"
 #include "engine_internal.h"
@@ -54,7 +55,7 @@ static double largest_difference(const Map *a, const Map *b, int n) {
     }
     return d;
 }
-static int gpu_timing(int crops, int size) {
+static int gpu_timing(int crops, int size, bool large) {
     volatile int code = 0;
     Guard g;
     log_to_file("buddy_gpu_timing.txt");
@@ -80,26 +81,39 @@ static int gpu_timing(int crops, int size) {
         double *per_op = NEW(double, net->n + 1);
         if (!cuda_run(net, in, N, SIZE, SIZE, card)) fail("the card did not run the network: %s", cuda_problem());     /* weights to the card, kernels compiled */
         for (int i = 0; i < net->n_out; i++) mem_free(card[i].v);
+        /* Launch sizes from small to large. A size is only tried when, going by the longest launch of the size before,
+           no launch will take more than half a second: Windows resets the graphics driver after 2 seconds. */
         static const int works[] = { 27, 30, 32, 34 };
+        int sizes = large ? 4 : 3;
         double best = 1e30;
         int best_v = 0, best_w = 0;
-        for (int v = 0; v < cuda_conv_variants(); v++) for (int k = 0; k < COUNT(works); k++) {
-            double fastest = 1e30, diff = 0;
-            for (int r = 0; r < REPEATS; r++) {
-                cuda_measure(v, works[k], NULL);
-                tic = now();
+        for (int v = 0; v < cuda_conv_variants(); v++) {
+            double longest = 0;
+            for (int k = 0; k < sizes; k++) {
+                if (k && longest * (double)(1 << (works[k] - works[k - 1])) > .5) {
+                    log_line("card, %-32s launches of 2^%d and larger: not tried (a launch of 2^%d took %.3f s)", cuda_conv_name(v), works[k], works[k - 1], longest);
+                    break;
+                }
+                cuda_measure(v, works[k], per_op);
                 if (!cuda_run(net, in, N, SIZE, SIZE, card)) fail("the card stopped: %s", cuda_problem());
-                fastest = MIN(fastest, now() - tic);
-                if (!r) diff = largest_difference(card, cpu, net->n_out);
+                double diff = largest_difference(card, cpu, net->n_out), fastest = 1e30;
                 for (int i = 0; i < net->n_out; i++) mem_free(card[i].v);
+                longest = cuda_measure(v, works[k], NULL);
+                for (int r = 0; r < REPEATS; r++) {
+                    tic = now();
+                    if (!cuda_run(net, in, N, SIZE, SIZE, card)) fail("the card stopped: %s", cuda_problem());
+                    fastest = MIN(fastest, now() - tic);
+                    for (int i = 0; i < net->n_out; i++) mem_free(card[i].v);
+                }
+                log_line("card, %-32s launches of 2^%d: %6.3f s   (longest launch %.3f s, largest difference from the processor %.2g)", cuda_conv_name(v), works[k], fastest, longest, diff);
+                if (fastest < best) { best = fastest; best_v = v; best_w = works[k]; }
             }
-            log_line("card, %-32s launches of 2^%d: %6.3f s   (largest difference from the processor %.2g)", cuda_conv_name(v), works[k], fastest, diff);
-            if (fastest < best) { best = fastest; best_v = v; best_w = works[k]; }
         }
         log_line("fastest: %s, launches of 2^%d: %.3f s for %d crops", cuda_conv_name(best_v), best_w, best, N);
+        memset(per_op, 0, sizeof(double) * (size_t)(net->n + 1));
         cuda_measure(best_v, best_w, per_op);
         if (!cuda_run(net, in, N, SIZE, SIZE, card)) fail("the card stopped: %s", cuda_problem());
-        cuda_measure(-1, 0, NULL);
+        cuda_measure(0, -1, NULL);
         double by_kind[COUNT(kinds)] = {0}, all = 0;
         for (int i = 0; i < net->n; i++) { by_kind[net->v[i].kind] += per_op[i]; all += per_op[i]; }
         for (int i = 0; i < COUNT(kinds); i++) if (by_kind[i] > 0) log_line("  %-12s %6.3f s  %3.0f %%", kinds[i], by_kind[i], 100 * by_kind[i] / all);
@@ -137,7 +151,8 @@ int cli_main(int argc, char **argv) {
         }
         else if (str_eq(a, "--overwrite")) overwrite = true;
     }
-    bool timing = false;
+    bool timing = false, large = false;                      /* --large-launches: also launches of 2^34 */
+    for (int i = 1; i < argc; i++) if (str_eq(argv[i], "--large-launches")) large = true;
     int crops = 16, size = 192;                              /* --gpu-timing [crops size]: smaller for a quick check */
     for (int i = 1; i < argc; i++) if (str_eq(argv[i], "--gpu-timing")) {
         timing = true;
@@ -148,7 +163,7 @@ int cli_main(int argc, char **argv) {
     /* a program without a console window: show the text in the console it was started from, when there is one */
     if (AttachConsole(ATTACH_PARENT_PROCESS)) { freopen("CONOUT$", "w", stderr); freopen("CONOUT$", "w", stdout); }
 #endif
-    if (timing) return gpu_timing(crops, size);
+    if (timing) return gpu_timing(crops, size, large);
     static const char *const names[] = { "read", "segment", "spots", "reassign" };
     int first = -1, last = -1;
     if (!step_name || str_eq(step_name, "all")) { first = 0; last = 2; }

@@ -11,5 +11,5 @@ bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out);    /
 void cuda_net_free(Net *net);
 int cuda_conv_variants(void);                /* the convolution kernels, for buddy --gpu-timing */
 const char *cuda_conv_name(int variant);
-void cuda_measure(int variant, int work_log2, double *seconds_per_op);
+double cuda_measure(int variant, int launch_log2, double *seconds_per_op);
 #endif
