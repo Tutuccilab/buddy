@@ -12,6 +12,7 @@
 typedef struct Glint Glint;
 Glint *glint_load(const char *path);
 void glint_free(Glint *g);
+char *glint_card_times(const Glint *g);     /* where the time on the card went, for the log */
 void glint_use_card(bool on);               /* "gpu_spot_detection" of the config */
 
 /* camera counts -> photo-electrons -> Anscombe units, minus a smooth background (F32) */

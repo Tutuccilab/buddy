@@ -109,6 +109,7 @@ static int conv_variant;                    /* which of the convolution kernels 
 static const struct { int kernel, group; const char *name; } CONV[] = {
     { CUDA_k_conv, 8, "8 channels per thread, by tile" }, { CUDA_k_conv_g, 8, "8 channels per thread, by group" },
     { CUDA_k_conv16, 16, "16 channels per thread, by tile" }, { CUDA_k_conv16_g, 16, "16 channels per thread, by group" } };
+double *cuda_clock;                         /* see cuda.h */
 static double *op_seconds;                  /* when set: time per operation of the network is added here (cuda_measure) */
 static struct {
     Mutex *lock;                    /* one thread at a time uses the card */
@@ -289,19 +290,32 @@ static int upload(u64 *at, const float *v, size_t n) {
     CU(cuMemcpyHtoD(p, v, n * 4));
     return 0;
 }
+/* the weights of a 3 x 3 x 3 convolution as k_wino_mul wants them: [36][group][ci][3 planes][CUDA_COPAD3] */
+static float *wino_weights(const Op *o, size_t *n) {
+    static const double M[6][3] = { {.25,0,0}, {-1./6,-1./6,-1./6}, {-1./6,1./6,-1./6}, {1./24,1./12,1./6}, {1./24,-1./12,1./6}, {0,0,1} };
+    size_t G = CUDA_COPAD3, ci = (size_t)o->ci, co = (size_t)o->co, groups = (co + G - 1) / G;
+    float *v = NEW(float, *n = 36 * groups * ci * 3 * G);
+    for (size_t c = 0; c < co; c++) for (size_t i = 0; i < ci; i++) for (size_t z = 0; z < 3; z++) for (size_t f = 0; f < 36; f++) {
+        double u = 0;
+        for (size_t y = 0; y < 3; y++) for (size_t x = 0; x < 3; x++) u += M[f / 6][y] * M[f % 6][x] * o->w[(((z * 3 + y) * 3 + x) * ci + i) * co + c];
+        v[(((f * groups + c / G) * ci + i) * 3 + z) * G + c % G] = (float)u;
+    }
+    return v;
+}
 static int upload_weights(Net *net) {
     if ((uintptr_t)net->gpu == S.session) return 0;
     for (int i = 0; i < net->n; i++) net->v[i].gpu[0] = net->v[i].gpu[1] = 0;
     net->gpu = (void *)S.session;                           /* from here on cuda_net_free has something to free */
     for (int i = 0; i < net->n; i++) {
         Op *o = &net->v[i];
-        size_t ci = (size_t)o->ci, co = (size_t)o->co, pad = o->kind == OP_CONV3 ? CUDA_COPAD3 : CUDA_COPAD, cop = (co + pad - 1) / pad * pad, rows = (size_t)(o->kind == OP_CONV3 ? 27 : o->k * o->k) * ci;
-        bool is_conv = o->kind == OP_CONV || o->kind == OP_CONV3;
+        size_t ci = (size_t)o->ci, co = (size_t)o->co, cop = (co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD, rows = (size_t)(o->k * o->k) * ci;
         int r = 0;
         if (o->kind == OP_AFFINE) { r = upload(&o->gpu[0], o->w, ci); if (!r) r = upload(&o->gpu[1], o->b, ci); }
         else if (o->kind == OP_LINEAR) { r = upload(&o->gpu[0], o->w, co * ci); if (!r) r = upload(&o->gpu[1], o->b, co); }
-        else if (is_conv && cop == co) { r = upload(&o->gpu[0], o->w, rows * co); if (!r) r = upload(&o->gpu[1], o->b, co); }
-        else if (is_conv) {                                /* every row of output channels is filled up with zeros (see k_conv) */
+        else if (o->kind == OP_CONV && cop == co) { r = upload(&o->gpu[0], o->w, rows * co); if (!r) r = upload(&o->gpu[1], o->b, co); }
+        else if (o->kind == OP_CONV3) { float *v = wino_weights(o, &rows); r = upload(&o->gpu[0], v, rows); mem_free(v); if (!r) r = upload(&o->gpu[1], o->b, co); }
+        else if (o->kind == OP_SUM3) { r = upload(&o->gpu[0], o->w, ci); if (!r) r = upload(&o->gpu[1], o->b, 1); }
+        else if (o->kind == OP_CONV) {                      /* every row of output channels is filled up with zeros (see k_conv) */
             float part[4096];
             size_t fit = sizeof part / 4 / cop;
             if (!fit) { snprintf(S.problem, sizeof S.problem, "network %s: a convolution with %d output channels is not supported on the card", net->name, o->co); return -1; }
@@ -334,13 +348,20 @@ void cuda_net_free(Net *net) {
 }
 
 /* ================================================================================================= running a network */
-typedef struct { int h[256], w[256], last[256]; size_t peak; bool large; } Plan;
+typedef struct { int h[256], w[256], last[256]; size_t peak, extra; bool large; } Plan;      /* extra: once, however many images */
 
+/* a 3 x 3 x 3 convolution of h x w (h = planes x rows): tiles, and the values in each of the two maps in between */
+static void wino_size(const Op *o, int h, int w, i64 *tiles, i64 *in, i64 *out) {
+    *tiles = ((i64)((w + 3) / 4) * ((h / o->planes + 3) / 4) + CUDA_TILES - 1) / CUDA_TILES * CUDA_TILES;
+    *in = 36 * *tiles * o->planes * o->ci;
+    *out = 36 * *tiles * o->planes * ((o->co + CUDA_COPAD3 - 1) / CUDA_COPAD3 * CUDA_COPAD3);
+}
 /* number of threads one image needs for an operation with output size H x W */
 static i64 threads_for(const Op *o, int H, int W) {
     switch (o->kind) {
     case OP_CONV: return (i64)((H + 1) / 2) * ((W + 1) / 2) * ((o->co + CUDA_COPAD - 1) / CUDA_COPAD * CUDA_COPAD / CONV[conv_variant].group);
-    case OP_CONV3: return (i64)o->planes * ((H / o->planes + 1) / 2) * ((W + 1) / 2) * ((o->co + CUDA_COPAD3 - 1) / CUDA_COPAD3);
+    case OP_CONV3: { i64 t, a, b; wino_size(o, H, W, &t, &a, &b); return MAX(a / 36, b / 36 * 3); }           /* k_wino_mul: 36 tiles x planes / 4 x groups of 12 */
+    case OP_SUM3: return (i64)H * W;
     case OP_MEAN: return o->ci;
     case OP_LINEAR: return o->co;
     default: return (i64)H * W * o->co;
@@ -353,7 +374,7 @@ static bool in_place(const Op *o, int i, const int *last) {    /* element-wise o
 static void plan(const Net *net, int h, int w, Plan *p) {
     size_t size[256] = {0}, now_bytes;
     nn_last_use(net, p->last);
-    p->h[0] = h; p->w[0] = w; p->large = false;
+    p->h[0] = h; p->w[0] = w; p->large = false; p->extra = 0;
     now_bytes = p->peak = size[0] = (size_t)h * (size_t)w * (size_t)net->channels[0] * 4;
     for (int i = 0; i < net->n; i++) {
         const Op *o = &net->v[i];
@@ -361,6 +382,7 @@ static void plan(const Net *net, int h, int w, Plan *p) {
         int H = p->h[o->out], W = p->w[o->out];
         if (H < 1 || W < 1 || o->ci < 1 || o->co < 1 || threads_for(o, H, W) > 0x7fffff00 || (i64)p->h[o->in] * p->w[o->in] * MAX(o->ci, o->co) > 0x7fffff00) p->large = true;
         size[o->out] = (size_t)H * (size_t)W * (size_t)o->co * 4;
+        if (o->kind == OP_CONV3) { i64 t, a, b; wino_size(o, H, W, &t, &a, &b); p->extra = MAX(p->extra, (size_t)(a + b) * 4); }
         if (in_place(o, i, p->last)) size[o->in] = 0; else now_bytes += size[o->out];
         p->peak = MAX(p->peak, now_bytes + (o->kind == OP_MEAN ? size[o->out] : 0));
         if (p->last[o->in] == i) { now_bytes -= size[o->in]; size[o->in] = 0; }
@@ -382,7 +404,7 @@ static int launch(int kernel, Args *a, i64 first, i64 count, int images) {
 static int run_op(const Op *o, Blocks *m, const Plan *p, int images, Block out) {
     static const int kernels[] = { [OP_AFFINE] = CUDA_k_affine, [OP_CONV] = CUDA_k_conv, [OP_ADD] = CUDA_k_add, [OP_CONCAT] = CUDA_k_concat, [OP_MAXPOOL] = CUDA_k_maxpool,
         [OP_UP2] = CUDA_k_up2, [OP_BILINEAR2] = CUDA_k_bilinear2, [OP_MEAN] = CUDA_k_mean, [OP_LINEAR] = CUDA_k_linear, [OP_ADD_VECTOR] = CUDA_k_add_vector,
-        [OP_CONV3] = CUDA_k_conv3, [OP_POOL3] = CUDA_k_pool3, [OP_JOIN3] = CUDA_k_join3 };
+        [OP_CONV3] = CUDA_k_wino_mul, [OP_POOL3] = CUDA_k_pool3, [OP_JOIN3] = CUDA_k_join3, [OP_SUM3] = CUDA_k_sum3 };
     int H = p->h[o->out], W = p->w[o->out];
     Args a = { { m->map[o->in].p, o->in2 >= 0 ? m->map[o->in2].p : 0, out.p, o->gpu[0], o->gpu[1] },
                { p->h[o->in], p->w[o->in], H, W, o->ci, o->co, o->k, o->stride, (o->relu ? CUDA_RELU : 0) | (o->mirror ? CUDA_MIRROR : 0), 0, 0 } };
@@ -390,9 +412,30 @@ static int run_op(const Op *o, Blocks *m, const Plan *p, int images, Block out) 
     if (o->kind >= OP_CONV3) a.v[A_STRIDE] = o->planes;
     if (o->kind == OP_JOIN3) a.v[A_K] = o->cut[0] << 16 | o->cut[1];
     if ((unsigned)o->kind >= (unsigned)COUNT(kernels)) return note(-1, "unknown operation(");
-    if (o->kind == OP_CONV || o->kind == OP_CONV3) {        /* in pieces that do not take long: several images, or part of one */
-        int kernel = o->kind == OP_CONV3 ? CUDA_k_conv3 : CONV[conv_variant].kernel;
-        i64 each = o->kind == OP_CONV3 ? (i64)4 * CUDA_COPAD3 * 27 * o->ci : (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(((i64)1 << work_log2) / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
+    if (o->kind == OP_CONV3) {                              /* one image at a time: three kernels, two maps in between */
+        i64 tiles, in, half;
+        wino_size(o, H, W, &tiles, &in, &half);
+        Block t1 = {0}, t2 = {0};
+        int r = block_get(m, (size_t)in * 4, &t1);
+        if (!r) r = block_get(m, (size_t)half * 4, &t2);
+        i64 mul = 36 * tiles * ((o->planes + 3) / 4) * ((o->co + CUDA_COPAD3 - 1) / CUDA_COPAD3);
+        i64 step = MAX(((i64)1 << 32) / ((i64)12 * CUDA_COPAD3 * o->ci) / CUDA_BLOCK, 1) * CUDA_BLOCK;       /* threads of one launch (see WORK_MOST) */
+        for (int j = 0; j < images && !r; j++) {
+            a.v[A_IMAGE] = j;
+            a.p[0] = m->map[o->in].p; a.p[2] = t1.p;
+            r = launch(CUDA_k_wino_in, &a, 0, in / 36, 1);
+            a.p[0] = t1.p; a.p[2] = t2.p;
+            for (i64 first = 0; first < mul && !r; first += step) r = launch(CUDA_k_wino_mul, &a, first, MIN(step, mul - first), 1);
+            a.p[0] = t2.p; a.p[2] = out.p;
+            if (!r) r = launch(CUDA_k_wino_out, &a, 0, tiles * o->planes * o->co, 1);
+        }
+        if (!r) r = note(cuCtxSynchronize(), "cuCtxSynchronize(");
+        block_put(m, &t1); block_put(m, &t2);
+        return r;
+    }
+    if (o->kind == OP_CONV) {                               /* in pieces that do not take long: several images, or part of one */
+        int kernel = CONV[conv_variant].kernel;
+        i64 each = (i64)4 * CONV[conv_variant].group * o->k * o->k * o->ci, step = MAX(((i64)1 << work_log2) / each / CUDA_BLOCK, 1) * CUDA_BLOCK;
         int together = (int)MIN(step / MAX(threads, 1), 65535);
         launches_done = launches_full = 0;
 #define LAUNCH(first, count, m, full) do { \
@@ -436,12 +479,15 @@ static int run_images(Net *net, const float *input, int first, int images, const
     size_t n = (size_t)images, bytes = n * (size_t)p->h[0] * (size_t)p->w[0] * (size_t)net->channels[0] * 4;
     int r = block_get(m, bytes, &m->map[0]);
     if (r) return r;
+    double start = now();
     CU(cuMemcpyHtoD(m->map[0].p, input + (size_t)first * (bytes / n / 4), bytes));
     for (int i = 0; i < net->n; i++) {
         const Op *o = &net->v[i];
         if (cancel_requested) return STOPPED;
         bool same = in_place(o, i, p->last);
         Block b = m->map[o->in];
+        double t0 = now();
+        if (i == 0 && cuda_clock) cuda_clock[0] += t0 - start;
         if (!same && (r = block_get(m, n * (size_t)p->h[o->out] * (size_t)p->w[o->out] * (size_t)o->co * 4, &b)) != 0) return r;
         double tic = now();
         launches_done = launches_full = 0;
@@ -451,7 +497,8 @@ static int run_images(Net *net, const float *input, int first, int images, const
         if (r) return r;
         CU(cuCtxSynchronize());                             /* an error of the card shows here; also nothing is freed while in use */
         if (op_seconds) op_seconds[i] += now() - tic;
-        if ((o->kind == OP_CONV || o->kind == OP_CONV3) && !work_fixed && launches_full > 0) {      /* launches of this size: too long, or room for more? */
+        if (cuda_clock) cuda_clock[2 + i] += now() - t0;
+        if (o->kind == OP_CONV && !work_fixed && launches_full > 0) {      /* launches of this size: too long, or room for more? */
             double each = (now() - tic) / launches_done;
             if (each > .3 && work_log2 > WORK_LEAST) work_log2--;
             else if (each < .1 && launches_full == launches_done && work_log2 < WORK_MOST) work_log2++;
@@ -459,15 +506,28 @@ static int run_images(Net *net, const float *input, int first, int images, const
         if (p->last[o->in] == i) block_put(m, &m->map[o->in]);
         if (o->in2 >= 0 && p->last[o->in2] == i) block_put(m, &m->map[o->in2]);
     }
+    start = now();
     for (int i = 0; i < net->n_out; i++) {
         size_t size = (size_t)out[i].h * (size_t)out[i].w * (size_t)out[i].c * 4;
         CU(cuMemcpyDtoH((char *)out[i].v + (size_t)first * size, m->map[net->outputs[i]].p, n * size));
     }
+    if (cuda_clock) cuda_clock[1] += now() - start;
     for (int i = 0; i < net->maps; i++) block_put(m, &m->map[i]);
     return S.error;
 }
+static Blocks blocks;                                       /* used with the lock held */
+static bool keep;
+/* true: the memory on the card is kept from one cuda_run to the next, for many runs in a row; false: given back */
+void cuda_keep(bool on) {
+    lock();
+    keep = on;
+    if (!on && S.ready && blocks.spares) {
+        CUcontext was;
+        if (cuCtxPushCurrent(S.ctx) == 0) { blocks_free(&blocks); cuCtxPopCurrent(&was); }
+    }
+    unlock();
+}
 bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) {
-    static Blocks blocks;                                   /* used with the lock held */
     Plan p;
     if (!S.ready || n < 1 || h < 1 || w < 1 || net->n < 1 || net->n_out < 1) return false;
     plan(net, h, w, &p);
@@ -482,7 +542,6 @@ bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) {
     bool fatal = false, pushed = false;
     size_t free_bytes = 0, total = 0;
     CUcontext was;
-    memset(&blocks, 0, sizeof blocks);
     S.error = 0; S.where[0] = 0;
     if (!S.ready) goto done;                                /* switched off while this thread waited */
     fatal = true;
@@ -490,7 +549,8 @@ bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) {
     if (note(cuCtxPushCurrent(S.ctx), "cuCtxPushCurrent(")) goto done;
     pushed = true;
     if (upload_weights(net) || note(cuMemGetInfo(&free_bytes, &total), "cuMemGetInfo(")) goto done;
-    i64 fit = (i64)((double)free_bytes * .9 / (double)p.peak);
+    for (int i = 0; i < blocks.spares; i++) free_bytes += blocks.spare[i].bytes;
+    i64 fit = (i64)(((double)free_bytes * .9 - (double)p.extra) / (double)p.peak);
     if (fit < 1) {                                          /* not an error of the card: the next, smaller image may fit */
         if (!S.told_large) log_line("network %s: one %d x %d image needs %.0f MB on the graphics card and %.0f MB are free: the processor does this one", net->name, w, h, (double)p.peak / 1e6, (double)free_bytes / 1e6);
         S.told_large = true; fatal = false;
@@ -506,7 +566,7 @@ bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) {
     }
     if (r == CU_OUT_OF_MEMORY) note(r, "cuMemAlloc(");
     if (r == STOPPED) fatal = false;
-    blocks_free(&blocks);
+    if (r || !keep) blocks_free(&blocks);
     if (!r && S.error) r = S.error;                         /* giving memory back failed */
     if (!r) fatal = false;
 done:
@@ -672,6 +732,7 @@ static int test_op(Net *n, OpKind kind, int in, int in2, int co, int k, int stri
     if (kind == OP_AFFINE) { o.w = test_values((size_t)co, 2); o.b = test_values((size_t)co, 1); }
     if (kind == OP_CONV) { o.w = test_values((size_t)(k * k * o.ci * co), 4.f / (float)(k * k * o.ci)); o.b = test_values((size_t)co, 1); }
     if (kind == OP_CONV3) { o.w = test_values((size_t)(27 * o.ci * co), 4.f / (float)(27 * o.ci)); o.b = test_values((size_t)co, 1); }
+    if (kind == OP_SUM3) { o.w = test_values((size_t)o.ci, 1); o.b = test_values(1, 1); }
     if (kind == OP_LINEAR) { o.w = test_values((size_t)(o.ci * co), 1); o.b = test_values((size_t)co, 1); }
     PUSH(*n, o);
     return o.out;
@@ -701,18 +762,19 @@ static Net *test_images(void) {                             /* for images of 11 
     t->outputs[t->n_out++] = m13; t->outputs[t->n_out++] = m14; t->outputs[t->n_out++] = m15; t->outputs[t->n_out++] = m18;
     return t;
 }
-static Net *test_stack(void) {                              /* for stacks of 4 x 10 x 14 */
+static Net *test_stack(void) {                              /* for stacks of 6 x 10 x 14 */
     Net *t = NEW(Net, 1);
     t->name = (char *)"test of stacks";
     t->channels[t->maps++] = 3;
-    int m1 = test_op(t, OP_CONV3, 0, -1, 13, 1, 1, false, true);            t->v[t->n - 1].planes = 4;
-    int m2 = test_op(t, OP_POOL3, m1, -1, 13, 1, 1, false, false);          t->v[t->n - 1].planes = 4;      /* 2 x 5 x 7 */
-    int m3 = test_op(t, OP_CONV3, m2, -1, 24, 1, 1, false, false);          t->v[t->n - 1].planes = 2;
+    int m1 = test_op(t, OP_CONV3, 0, -1, 13, 1, 1, false, true);            t->v[t->n - 1].planes = 6;
+    int m2 = test_op(t, OP_POOL3, m1, -1, 13, 1, 1, false, false);          t->v[t->n - 1].planes = 6;      /* 3 x 5 x 7 */
+    int m3 = test_op(t, OP_CONV3, m2, -1, 24, 1, 1, false, false);          t->v[t->n - 1].planes = 3;
     int m4 = test_op(t, OP_JOIN3, m3, m1, 37, 1, 1, false, false);
     Op *o = &t->v[t->n - 1];
-    o->planes = 4; o->cut[0] = 1; o->cut[1] = 2; o->cut[2] = 7; o->cut[3] = 9;                              /* 4 x 7 x 9 */
-    int m5 = test_op(t, OP_CONV3, m4, -1, 5, 1, 1, false, false);           t->v[t->n - 1].planes = 4;
-    t->outputs[t->n_out++] = m5; t->outputs[t->n_out++] = m2;
+    o->planes = 6; o->cut[0] = 1; o->cut[1] = 2; o->cut[2] = 7; o->cut[3] = 9;                              /* 6 x 7 x 9 */
+    int m5 = test_op(t, OP_CONV3, m4, -1, 5, 1, 1, false, false);           t->v[t->n - 1].planes = 6;
+    int m6 = test_op(t, OP_SUM3, m5, -1, 1, 1, 1, false, false);            t->v[t->n - 1].planes = 6;
+    t->outputs[t->n_out++] = m5; t->outputs[t->n_out++] = m2; t->outputs[t->n_out++] = m6;
     return t;
 }
 static bool test_net(Net *t, int N, int H, int W) {
@@ -749,5 +811,5 @@ static bool test_net(Net *t, int N, int H, int W) {
 }
 static bool self_test(void) {
     test_seed = 12345;
-    return test_net(test_images(), 3, 11, 14) && test_net(test_stack(), 2, 40, 14);
+    return test_net(test_images(), 3, 11, 14) && test_net(test_stack(), 2, 60, 14);
 }

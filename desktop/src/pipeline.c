@@ -609,6 +609,7 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
     }
     log_line("..Glint: %.1f s for the in-focus slices, %.1f s to prepare the channels, %.1f s for the network (%s)", t_focus, t_prepare, now() - tic - t_focus - t_prepare,
              found[0].tiles_card ? "graphics card" : "processor");
+    if (found[0].tiles_card) log_line("....seconds: %s", glint_card_times(M.glint));
     for (int k = 0; k < channels.n; k++) arr_free(&norm[k]);
     set_time(im, "03-detect-spots", now() - tic);
 

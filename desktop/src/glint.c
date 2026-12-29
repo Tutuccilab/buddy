@@ -229,7 +229,8 @@ static float *unet(const Glint *g, const Vol *in, const u8 *want) {
 }
 
 /* ================================================================================================= the network on the card */
-/* The same network as a list of operations for cuda.c. A tile is one map with its planes below each other. */
+/* The same network as a list of operations for cuda.c. A tile is one map with its planes below each other, first
+   everything of the target channel, then of the others (the maps of the processor version are channels last). */
 static int add_op(Net *n, OpKind kind, int in, int in2, int co) {
     Op o = { .kind = kind, .in = in, .in2 = in2, .out = n->maps, .ci = n->channels[in], .co = co, .k = 1, .stride = 1 };
     n->channels[n->maps++] = co;
@@ -256,7 +257,7 @@ static Net *card_net(const Glint *g) {
     int m = add_conv3(n, &g->mid[1], add_conv3(n, &g->mid[0], add_op(n, OP_POOL3, s1, -1, 2 * a)));
     int u0 = add_conv3(n, &g->up[0][1], add_conv3(n, &g->up[0][0], add_op(n, OP_JOIN3, m, s1, 6 * a)));
     int u1 = add_conv3(n, &g->up[1][1], add_conv3(n, &g->up[1][0], add_op(n, OP_JOIN3, u0, s0, 3 * a)));
-    n->outputs[n->n_out++] = add_op(n, OP_CONV, u1, -1, 1);
+    n->outputs[n->n_out++] = add_op(n, OP_SUM3, u1, -1, 1);
     Op *o = &n->v[n->n - 1];
     o->w = NEW_RAW(float, a); o->b = NEW_RAW(float, 1);
     memcpy(o->w, g->head_w, (size_t)a * sizeof(float));
@@ -415,12 +416,34 @@ static void score_tile(void *ctx, int job) {
 static bool card_wanted;
 void glint_use_card(bool on) { card_wanted = on; }
 enum { TOGETHER = 8 };
+static double card_clock[2 + 256], host_clock[3];                                   /* seconds: see cuda.h; cutting the tiles, their scores, the peaks */
+/* the seconds since the last call, for the log */
+char *glint_card_times(const Glint *g) {
+    static const char *const names[] = { [OP_CONV3] = "conv", [OP_POOL3] = "pool", [OP_JOIN3] = "join", [OP_SUM3] = "sum" };
+    Buf b = {0};
+    double sum = 0;
+    if (!g->net) return str_dup("");
+    for (int i = 0; i < g->net->n; i++) sum += card_clock[2 + i];
+    buf_fmt(&b, "cutting tiles %.2f, copying to the card %.2f, network %.2f, copying back %.2f, scores %.2f, peaks %.2f; network:", host_clock[0], card_clock[0], sum, card_clock[1], host_clock[1], host_clock[2]);
+    for (int i = 0; i < g->net->n; i++) { const Op *o = &g->net->v[i]; buf_fmt(&b, " %s %d>%d %.2f%s", names[o->kind], o->ci, o->co, card_clock[2 + i], i + 1 < g->net->n ? "," : ""); }
+    memset(card_clock, 0, sizeof card_clock); memset(host_clock, 0, sizeof host_clock);
+    return b.v;
+}
 typedef struct { const Score *s; int job[TOGETHER], n; Vol in; size_t size; int cut[4]; const float *r; } CardTiles;
-static void card_input(void *ctx, int i) {
+static void card_input(void *ctx, int i) {                                        /* tile_input, the target first, then the others */
     const CardTiles *c = ctx;
-    Vol in = c->in;
-    in.v += (size_t)i * c->size;
-    tile_input(c->s, tile_at(c->s, c->job[i]), in);
+    const Score *s = c->s;
+    Tile t = tile_at(s, c->job[i]);
+    size_t n = c->size / 2, W = (size_t)c->in.w;
+    float *a = c->in.v + (size_t)i * c->size;
+    for (int z = 0; z < c->in.d; z++) for (int y = 0; y < c->in.h; y++, a += W) {
+        size_t at = ((size_t)MIN(z, s->d - 1) * (size_t)s->h + (size_t)(t.ya + (y < t.th ? y : 2 * t.th - 2 - y))) * (size_t)s->w + (size_t)t.xa;
+        float *b = a + n;
+        memcpy(a, (const float *)s->norm[s->target].p + at, (size_t)t.tw * sizeof(float));
+        for (int x = 0; x < t.tw; x++) b[x] = s->channels > 1 ? -INFINITY : 0;
+        for (int k = 0; k < s->channels; k++) if (k != s->target) { const float *q = (const float *)s->norm[k].p + at; for (int x = 0; x < t.tw; x++) b[x] = q[x] > b[x] ? q[x] : b[x]; }
+        for (int x = t.tw; x < c->in.w; x++) { a[x] = a[2 * t.tw - 2 - x]; b[x] = b[2 * t.tw - 2 - x]; }
+    }
 }
 static void card_scores(void *ctx, int i) {
     const CardTiles *c = ctx;
@@ -434,13 +457,18 @@ static void card_scores(void *ctx, int i) {
 /* A small piece of the first tile through card and processor, once. The sums are made in another order, so the scores differ in the last digits. */
 static bool card_agrees(Glint *g, const Vol *in) {
     int d = MIN(in->d, 16), h = MIN(in->h, 48), w = MIN(in->w, 48), cut[4] = { 6, 6, h - 12, w - 12 };
-    Vol a = { NULL, d, h, w, 2 };
-    a.v = NEW_RAW(float, vol_size(a));
-    for (int z = 0; z < d; z++) for (int y = 0; y < h; y++)
-        memcpy(a.v + (size_t)(z * h + y) * (size_t)w * 2, in->v + ((size_t)((in->d - d) / 2 + z) * (size_t)in->h + (size_t)((in->h - h) / 2 + y)) * (size_t)in->w * 2 + (size_t)((in->w - w) / 2) * 2, (size_t)w * 2 * sizeof(float));
+    size_t n = (size_t)d * (size_t)h * (size_t)w;
+    Vol a = { NULL, d, h, w, 2 };                                                   /* for the processor; b: the same values for the card */
+    a.v = NEW_RAW(float, 2 * n);
+    float *b = NEW_RAW(float, 2 * n);
+    for (size_t i = 0; i < n; i++) for (int k = 0; k < 2; k++) {
+        size_t z = i / (size_t)(h * w), y = i / (size_t)w % (size_t)h, x = i % (size_t)w;
+        a.v[2 * i + (size_t)k] = b[(size_t)k * n + i] =
+            in->v[(((size_t)(k * in->d + (in->d - d) / 2) + z) * (size_t)in->h + (size_t)((in->h - h) / 2) + y) * (size_t)in->w + (size_t)((in->w - w) / 2) + x];
+    }
     Map m = {0};
     double worst = 0;
-    bool ran = card_run(g, a.v, 1, d, h, w, cut, &m);
+    bool ran = card_run(g, b, 1, d, h, w, cut, &m);
     if (ran) {
         u8 *want = NEW(u8, (size_t)h * (size_t)w);
         memset(want, 1, (size_t)h * (size_t)w);
@@ -453,7 +481,7 @@ static bool card_agrees(Glint *g, const Vol *in) {
         if (worst > 1e-3) log_line("Glint: the graphics card computes other scores than the processor (largest difference %.2g): the processor does it", worst);
         else log_line("Glint runs on the graphics card: %s (scores compared with the processor: largest difference %.1e)", cuda_name(), worst);
     }
-    mem_free(a.v); mem_free(m.v);
+    mem_free(a.v); mem_free(b); mem_free(m.v);
     return ran && worst <= 1e-3;
 }
 /* scores as many tiles as the card can do; the others stay in s->todo. Returns how many are left. */
@@ -462,6 +490,8 @@ static int score_on_card(Glint *g, const Score *s, int n) {
     if (!g->net) g->net = card_net(g);
     bool *done = NEW(bool, n);
     int left = n;
+    cuda_clock = card_clock;
+    cuda_keep(true);
     for (int first = 0; first < n; first++) {
         if (done[first]) continue;
         check_cancel();
@@ -473,7 +503,9 @@ static int score_on_card(Glint *g, const Score *s, int n) {
         }
         c.size = vol_size(c.in);
         c.in.v = NEW_RAW(float, c.size * (size_t)c.n);
+        double tic = now();
         parallel_for(c.n, card_input, &c);
+        host_clock[0] += now() - tic;
         if (!g->card) g->card = card_agrees(g, &c.in) ? 1 : -1;
         c.cut[0] = MAX(a.y0 - a.ya - 2, 0); c.cut[2] = MIN(a.ye - a.ya + 2, c.in.h) - c.cut[0];
         c.cut[1] = MAX(a.x0 - a.xa - 2, 0); c.cut[3] = MIN(a.xe - a.xa + 2, c.in.w) - c.cut[1];
@@ -481,13 +513,17 @@ static int score_on_card(Glint *g, const Score *s, int n) {
         bool ran = g->card > 0 && card_run(g, c.in.v, c.n, c.in.d, c.in.h, c.in.w, c.cut, &m);
         if (ran) {
             c.r = m.v;
+            tic = now();
             parallel_for(c.n, card_scores, &c);
+            host_clock[1] += now() - tic;
             for (int i = 0; i < c.n; i++) done[c.job[i]] = true;
             left -= c.n;
         }
         mem_free(c.in.v); mem_free(m.v);
         if (!ran) break;
     }
+    cuda_keep(false);
+    cuda_clock = NULL;
     int k = 0;
     for (int i = 0; i < n; i++) if (!done[i]) { s->todo[2 * k] = s->todo[2 * i]; s->todo[2 * k + 1] = s->todo[2 * i + 1]; k++; }
     mem_free(done);
@@ -542,7 +578,9 @@ GlintPeaks glint_candidates(Glint *g, const Arr *norm, int channels, int target,
     out.tiles_card = out.tiles_run - left;
     parallel_for(left, score_tile, &s);
     Find f = { &s, NEW(PeakList, t.d) };
+    double tic = now();
     parallel_for(t.d, find_peaks, &f);
+    host_clock[2] += now() - tic;
     for (int z = 0; z < t.d; z++) { for (int i = 0; i < f.plane[z].n; i++) PUSH(out, f.plane[z].v[i]); mem_free(f.plane[z].v); }
     mem_free(f.plane); mem_free(s.todo);
     if (score) *score = map; else arr_free(&map);

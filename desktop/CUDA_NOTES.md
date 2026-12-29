@@ -28,10 +28,14 @@ in `src/nn.c` do. `nn_run()` sends it to the card when `use_gpu` is on and a car
 
 ### Stacks (Glint)
 
-`OP_CONV3`, `OP_POOL3` and `OP_JOIN3` work on stacks: one map with the planes below each other (height = planes x
-rows), so that the batch stays "one image = one tile". `card_net` in `src/glint.c` builds the network and `card_run`
+`OP_CONV3`, `OP_POOL3`, `OP_JOIN3` and `OP_SUM3` work on stacks: one map with the planes below each other (height = planes x
+rows), stored channel by channel. The batch stays "one image = one tile". `card_net` in `src/glint.c` builds the network and `card_run`
 fills in the number of planes and the part of the tile that is kept. The versions of these operations in `nn.c` are
-plain loops, only there to check the card; without a card Glint uses its own faster code (`unet`). Check:
+plain loops, only there to check the card; without a card Glint uses its own faster code (`unet`). The first
+version of the convolution (direct sums, channels last) took 80 ms per tile on an RTX 3070 Laptop, slower than its
+processor: neighbouring threads read values far apart, so nearly every read left the cache. Now it is Winograd in three
+kernels (`k_wino_in`, `k_wino_mul`, `k_wino_out`) with neighbouring threads reading neighbouring values. The log gives
+the seconds per operation. Check:
 `tests/check_glint.c` with `card` as the last word compares scores, positions, cut and spots of both ways.
 
 ## Launch sizes
