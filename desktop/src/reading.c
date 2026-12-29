@@ -825,6 +825,26 @@ ReadResult read_step(const char *image_file, const char *dic_file, const char *i
     return r;
 }
 
+StackRead read_stack_memory(const char *image_file, const Json *channels, const Json *parameters) {
+    StackRead r = {0};
+    if (!channels || channels->type != J_DICT) fail("the config has no \"channels\" block");
+    Layout layout = { 1, 1, false };
+    int dic_channel = -1;
+    log_line("reading fluorescence image (TIFF stack): %s", image_file);
+    Picks picks = stack_picks(image_file, channels, parameters, &layout, &dic_channel);
+    r.stacks = NEW(Arr, picks.n + 1);
+    for (int i = 0; i < picks.n; i++) {
+        check_cancel();
+        Pick *p = &picks.v[i];
+        r.stacks[i] = tiff_read_range(image_file, page_of(layout, p->index, 0), layout.nz, layout.c_outer ? 1 : layout.nc);
+        PUSH(r.names, str_dup(p->name));
+        mem_free(p->name); mem_free(p->source);
+    }
+    mem_free(picks.v);
+    if (dic_channel >= 0) r.dic = tiff_read_range(image_file, page_of(layout, dic_channel, layout.nz > 1 ? layout.nz / 2 : 0), 1, 1);
+    return r;
+}
+
 Json *read_results(const ReadResult *r, const Json *channels) {
     Json *results = json_dict(), *settings = json_dict(), *read = json_dict(), *filters = json_dict();
     for (int i = 0; i < r->channels.n; i++) if (!str_eq(r->channels.v[i], "DAPI")) json_set(results, r->channels.v[i], json_dict());

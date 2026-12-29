@@ -44,6 +44,11 @@ typedef struct {
 } StackInfo;
 bool stack_info(const char *path, StackInfo *info);             /* is_stack(): false for a 2D image or another file type */
 
+/* A TIFF stack read into memory (for looking at it, nothing is written): the channels of the config found in it, and
+   its DIC channel (dic.p = NULL when the stack has none). */
+typedef struct { StrList names; Arr *stacks; Arr dic; } StackRead;
+StackRead read_stack_memory(const char *image_file, const Json *channels, const Json *parameters);
+
 /* ---- the files of an image folder ---- */
 void save_channel_stack(const char *image_folder, const char *name, Arr stack);     /* <name>.tif (OME-TIFF) + its projection */
 void save_projection(const char *stack_file, Arr stack);        /* projections/<stem of stack_file>_max.tif next to it */
