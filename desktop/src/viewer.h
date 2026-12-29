@@ -68,6 +68,9 @@ typedef struct Viewer {
     struct { Change *v; int n, cap; } undo, redo;
     int group;
     bool stroke, panning, lining;
+    int grab, grab_part;           /* the drawn line being dragged (-1 = none) and by what: 0 = whole line, 1 = first end, 2 = second end */
+    VShape grab_from;              /* that line before the drag, with the mouse position of the grab in grab_y, grab_x */
+    double grab_y, grab_x;
     double last_y, last_x, line_y, line_x, pan_x, pan_y;
     u8 *touched;
     struct { int *v; int n, cap; } stroke_idx;
@@ -79,6 +82,8 @@ extern const char *const viewer_colormaps[];
 extern const int viewer_colormap_count;
 int viewer_colormap(const char *name);                     /* gray when the name is unknown */
 Color viewer_colormap_color(int cmap);
+Color viewer_marker_color(int cmap, bool in_cell);         /* for spot markers of a channel shown in that colormap: a light shade that
+                                                              stands out on the signal of the same colour; duller outside the cells */
 void viewer_settings_save(void);                           /* writes the remembered contrast limits when they changed */
 void viewer_distinct_colormaps(const char *const *wanted, int n, const char **out);   /* a colour of its own for every channel */
 Color viewer_label_color(i32 label);

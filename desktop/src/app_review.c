@@ -413,22 +413,20 @@ static Layer *add_labels(Load *L, Arr data, const char *name, LabelColors colors
     l->visible = visible; l->opacity = opacity; l->blend = blend; l->editable = true;
     return l;
 }
-static void add_spots(Load *L, const char *file, const char *name, const char *channel, const Layer *cells, bool by_label, Color fixed) {
+/* in_cell / outside: the two shades of the channel's colour; without cells every spot gets in_cell */
+static void add_spots(Load *L, const char *file, const char *name, const char *channel, const Layer *cells, Symbol symbol, Color in_cell, Color outside) {
     if (!file_exists(file)) return;
     Table t = npy_read(file);
     if (t.cols != 3 && t.cols != 5 && t.cols != 6) fail("%s: unexpected number of columns (%d)", path_name(file), t.cols);
-    Layer *l = viewer_add_points(L->nv, name, SYM_DISC);
+    Layer *l = viewer_add_points(L->nv, name, symbol);
     snprintf(l->group, sizeof l->group, "spots");
     snprintf(l->channel, sizeof l->channel, "%s", channel);
     l->opacity = 0.5 + 0.3;                                     /* thin rings on a dark image: a little more than napari's 0.5 */
     l->has_z = !L->max_project;
     for (int i = 0; i < t.n; i++) {
         const i64 *row = t.v + (size_t)i * (size_t)t.cols;
-        Color c = fixed;
-        if (by_label) {
-            i32 label = t.cols == 6 ? (i32)row[5] : cells ? viewer_label_at(cells, 0, (int)row[1], (int)row[2]) : -1;
-            c = label > 0 ? viewer_label_color(label) : 0xffff3030;      /* red: not in a cell (or no cell masks) */
-        }
+        i32 label = t.cols == 6 ? (i32)row[5] : cells ? viewer_label_at(cells, 0, (int)row[1], (int)row[2]) : 1;
+        Color c = label > 0 ? in_cell : outside;
         viewer_point(l, (double)row[0], (double)row[1], (double)row[2], 10, c, NULL, NULL);
     }
     mem_free(t.v);
@@ -513,10 +511,11 @@ static void load_image(void *ctx) {
         buf_fmt(&name, "%s spots detected thr=", ch);
         if (thr) json_python(&name, thr); else buf_str(&name, "0");
         path = str_fmt("%s/%s_spots.npy", folder, ch);
-        add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, true, 0);
+        int cm = viewer_colormap(colour[i]);
+        add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, SYM_DISC, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
         path = str_fmt("%s/%s_decomposed_spots.npy", folder, ch);
         char *dname = str_fmt("%s decomposed spots", ch);
-        add_spots(L, path, dname, ch, NULL, false, viewer_colormap_color(viewer_colormap(colour[i])));
+        add_spots(L, path, dname, ch, cell_mask.p ? &probe : NULL, SYM_CROSS, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
     }
     Layer *cells = NULL;
     if (cell_mask.p) { cells = add_labels(L, cell_mask, CELLS, COLORS_RANDOM, true, 0.2, BLEND_ADDITIVE); cells->file_type = cell_type; }

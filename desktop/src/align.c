@@ -189,7 +189,14 @@ bool align_image(const AlignFiles *f, Table spots, const Alignment *previous, bo
 
     Alignment r;
     memset(&r, 0, sizeof r);
-    estimate_shift(spots, padded, s, r.mask_shift, r.spot_shift);
+    if (f->shift_masks && file_exists(f->shift_masks)) {
+        /* spots of cells that the clean-up removed (at the edge, without a nucleus) pull the shift off: with every cell in
+           the masks each spot has its cell */
+        Arr every = read_plane(f->shift_masks), every_padded = pad_image(every, MAX(h, every.h), MAX(w, every.w));
+        estimate_shift(spots, every_padded, s, r.mask_shift, r.spot_shift);
+        arr_free(&every); arr_free(&every_padded);
+        log_line("..shift found with the masks of all cells (%s)", path_name(f->shift_masks));
+    } else estimate_shift(spots, padded, s, r.mask_shift, r.spot_shift);
     int dy = r.mask_shift[0], dx = r.mask_shift[1];
     log_line("..spots->mask shift (%d, %d), applying (dy=%d, dx=%d) to DIC + cell masks (cell mask source: pp)", r.spot_shift[0], r.spot_shift[1], dy, dx);
     r.target_h = h; r.target_w = w; r.n_spots = spots.n; r.from_pp = true;

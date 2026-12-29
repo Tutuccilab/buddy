@@ -108,7 +108,7 @@ static const char PARAMETER_DEFAULTS[] =
     "{\"scale\": null, \"spot_radius\": null, \"sigma\": null, \"patch_size\": [200, 200], "
     "\"decomposition\": {\"alpha\": 0.5, \"beta\": 2, \"gamma\": 1}, \"organism\": \"S.cerevisiae\", \"min_size\": 10, "
     "\"nuclei_min_size\": 10, \"min_cell_area\": 20, \"expand_px\": 0, \"remove_edge_cells\": false, \"use_gpu\": true, "
-    "\"gpu_spot_detection\": true, \"dic_channel\": \"DIC\", \"tiff_axes\": null}";
+    "\"gpu_spot_detection\": true, \"dic_channel\": \"DIC\", \"tiff_axes\": null, \"alignment_masks\": \"cleaned\"}";
 static const char CHANNEL_DEFAULTS[] = "{\"filter\": null, \"mrna\": null, \"threshold\": null, \"colormap\": \"gray\", \"tiff_channel\": null}";
 static const char SEGMENTATION_FILE_DEFAULTS[] =
     "{\"organism\": \"S.cerevisiae\", \"cell_model\": \"cyto2_omni\", \"nucleus_model\": \"nuclei\", \"tile\": false, \"min_size\": 10, "
@@ -125,7 +125,7 @@ static const char CELL_CYCLE_DEFAULTS[] =
 static const char PRESET_YEAST[] = "{" OMNIPOSE_COMMON "\"channels\": [1, 2], \"mask_threshold\": -3, \"flow_threshold\": 1, \"min_size\": 10, \"diameter\": 50}";
 static const char PRESET_ECOLI[] = "{" OMNIPOSE_COMMON "\"channels\": [1, 2], \"mask_threshold\": 0, \"flow_threshold\": 0, \"min_size\": 20, \"diameter\": 0}";
 static const char PRESET_NUCLEUS[] = "{" OMNIPOSE_COMMON "\"channels\": [0, 0], \"mask_threshold\": 0.0, \"flow_threshold\": 0.0, \"min_size\": 10, \"diameter\": 0.0}";
-static const char *const SPOT_KEYS[] = { "scale", "spot_radius", "sigma", "patch_size", "decomposition" };
+static const char *const SPOT_KEYS[] = { "scale", "spot_radius", "sigma", "patch_size", "decomposition", "alignment_masks" };
 static const char *const HARDWARE_KEYS[] = { "use_gpu", "gpu_spot_detection" };
 static const char *const TIFF_INPUT_KEYS[] = { "dic_channel", "tiff_axes" };
 static const char *const SEG_PARAMETER_KEYS[] = { "organism", "min_size", "nuclei_min_size", "min_cell_area", "expand_px", "remove_edge_cells" };

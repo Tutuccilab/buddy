@@ -542,7 +542,12 @@ static void spots_image(const Config *c, Image *im) {
     double tic = now();
     log_line("aligning DIC / cell masks to detected spots");
     Table spots = { all.v, all.n / 3, 3 };
-    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS) };
+    /* "alignment_masks" in the config block "spots": "cleaned" (default, as Python buddy) finds the shift with the cleaned-up
+       cell masks, "all" with every cell Omnipose found */
+    const char *which = json_text(json_get(c->flat, "alignment_masks"), "cleaned");
+    if (!str_eq(which, "cleaned") && !str_eq(which, "all")) fail("config: \"alignment_masks\" is \"%s\", it has to be \"cleaned\" or \"all\"", which);
+    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS),
+                         str_eq(which, "all") ? in(folder, "DIC_masks.tif") : NULL };
     Alignment previous, record;
     bool had = alignment_from(json_get(im->results, "alignment"), &previous);
     AlignSettings as = align_defaults();
