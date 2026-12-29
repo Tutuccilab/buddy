@@ -373,7 +373,7 @@ static void general_tab(Rect *col) {
     check_row(col, "remove cells touching the image edge", NULL, &f->remove_edge);
     ui_heading(col, "GPU");
     check_row(col, "use GPU for Omnipose and the bud model", NULL, &f->use_gpu);
-    check_row(col, "use GPU for the spot filters", "Background filter and LoG filter on an NVIDIA card, with the same result. Local maxima and decomposition stay on the processor", &f->gpu_spots);
+    check_row(col, "use GPU for the spot filters", "Background filter, LoG filter and local maxima on an NVIDIA card, with the same result", &f->gpu_spots);
     ui_heading(col, "Bud classification");
     check_row(col, "automatic bud classification", "Off: annotate the buds by hand in Correct images", &f->bud_enabled);
     r = app_field(col, "bud model");

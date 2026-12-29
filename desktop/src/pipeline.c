@@ -496,7 +496,9 @@ static void spots_image(const Config *c, Image *im) {
         Json *r = json_dict();
         json_set(im->results, ch, r);
         json_set(r, "colormap", json_copy(json_get(cfg_ch, "colormap")));
+        double tic_read = now();
         Arr stack = tiff_read(in2(folder, ch, ".tif"));
+        double t_read = now() - tic_read;
         if (stack.type != U16) { Arr u = arr_to(stack, U16); arr_free(&stack); stack = u; }
         double tic = now();
         report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
@@ -535,8 +537,8 @@ static void spots_image(const Config *c, Image *im) {
         Buf thr_text = {0};
         json_python(&thr_text, json_get(r, "threshold"));
         log_line("..channel %s: found %d spots, threshold=%s", ch, d.spots.n, thr_text.v);
-        log_line("....seconds: focus %.1f, background filter %.1f, LoG filter %.1f, local maxima %.1f, threshold and spots %.1f, saving %.1f",
-                 t_focus, t_background, spot_seconds[0], spot_seconds[1], spot_seconds[2], now() - tic2);
+        log_line("....seconds: reading %.1f, focus %.1f, background filter %.1f, LoG filter %.1f, local maxima %.1f, threshold and spots %.1f, saving %.1f",
+                 t_read, t_focus, t_background, spot_seconds[0], spot_seconds[1], spot_seconds[2], now() - tic2);
         for (int i = 0; i < d.spots.n; i++) for (int q = 0; q < 3; q++) PUSH(all, d.spots.v[(size_t)i * (size_t)d.spots.cols + (size_t)q]);
         t_detect += now() - tic;
 
@@ -549,6 +551,7 @@ static void spots_image(const Config *c, Image *im) {
         tiff_write(in2(folder, ch, "_reference_spot.tif"), dc.reference, NULL);
         log_line("..channel %s: found %d dense regions, %d decomposed spots (from %d)", ch, dc.regions.n, dc.spots.n, d.spots.n);
         t_decompose += now() - tic;
+        log_line("....seconds: dense regions %.1f", now() - tic);
         decomposition_free(&dc);
         detection_free(&d);
         focus_free(&f);
@@ -799,7 +802,7 @@ static int run_step(const PipelineRun *run) {
         if (est.phase[1].prior <= 0) est.phase[1].prior = 20;
         bool card = json_true(json_get(c.flat, "gpu_spot_detection"), false) && cuda_start();
         spots_use_card(card);
-        if (card) log_line("spot filters (background and LoG) run on the graphics card: %s; local maxima and decomposition on the processor", cuda_name());
+        if (card) log_line("spot filters (background, LoG) and local maxima run on the graphics card: %s; the rest of the spot steps on the processor", cuda_name());
         else log_line("spot detection and decomposition run on the processor%s", json_true(json_get(c.flat, "gpu_spot_detection"), false) ? " (gpu_spot_detection is true, but no NVIDIA graphics card can be used)" : "");
         if (json_true(json_get(c.bud, "enabled"), false)) {
             gpu_setup(&c);
