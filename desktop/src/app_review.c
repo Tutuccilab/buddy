@@ -555,8 +555,11 @@ static void load_image(void *ctx) {
         const char *ch = channels.v[i];
         const Json *thr = json_get(json_get(results, ch), "threshold");
         Buf name = {0};
-        buf_fmt(&name, "%s spots detected thr=", ch);
-        if (thr) json_python(&name, thr); else buf_str(&name, "0");
+        if (json_get(json_get(results, ch), "glint")) buf_fmt(&name, "%s spots detected (Glint)", ch);
+        else {
+            buf_fmt(&name, "%s spots detected thr=", ch);
+            if (thr) json_python(&name, thr); else buf_str(&name, "0");
+        }
         path = str_fmt("%s/%s_spots.npy", folder, ch);
         int cm = viewer_colormap(colour[i]);
         add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, SYM_DISC, viewer_marker_color(cm, true), viewer_marker_color(cm, false));

@@ -8,7 +8,10 @@ bool cuda_on(void);
 const char *cuda_name(void);                /* e.g. "NVIDIA GeForce RTX 3060" */
 const char *cuda_problem(void);             /* why there is no card, for the log */
 bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out);    /* false: use the processor instead */
+bool cuda_run_to(Net *net, const float *input, int n, int h, int w, Map *out, float *space);      /* the first result goes to space, which is large enough (NULL: new memory) */
 void cuda_net_free(Net *net);
+void cuda_keep(bool on);                    /* keep the card's memory between runs; false gives it back */
+extern double *cuda_clock;                  /* when set, seconds are added: [0] copying to the card, [1] back, [2 + i] operation i */
 #include "cuda_filter.h"
 int cuda_conv_variants(void);                /* the convolution kernels, for buddy --gpu-timing */
 const char *cuda_conv_name(int variant);

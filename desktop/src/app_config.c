@@ -8,6 +8,7 @@
 enum { BAD_PATCH = 1, BAD_SIGMA = 2, BAD_SCALE = 4, BAD_RADIUS = 8, BAD_CHANNELS = 16, BAD_THRESHOLD = 32, BAD_MODEL = 64, BAD_SAVE = 128 };
 static const char *const ORGANISMS[] = { "S.cerevisiae", "E.coli" };
 static const char *const BUD_MODELS[] = { "DIC_DAPI_only", "with_ASH1CLB2" };
+static const char *const DETECTORS[] = { "threshold", "network" }, *const DETECTOR_NAMES[] = { "threshold per channel", "Glint (no threshold)" };
 static const char *const IF_PROCESSED[] = { "ask", "skip", "overwrite" };
 static const char *const OMNI_KEYS[] = { "diameter", "mask_threshold", "flow_threshold" };
 
@@ -73,6 +74,8 @@ static void form_from(ConfigForm *f, const Json *c) {
     numbers_text(f->sigma, sizeof f->sigma, json_get(spots, "sigma"));
     numbers_text(f->scale, sizeof f->scale, json_get(spots, "scale"));
     numbers_text(f->spot_radius, sizeof f->spot_radius, json_get(spots, "spot_radius"));
+    f->detector = index_of(DETECTORS, 2, json_text(json_get(spots, "detector"), "threshold"), 0);
+    snprintf(f->network, sizeof f->network, "%s", json_text(json_get(json_get(spots, "network"), "path"), ""));
     const Json *d = json_get(spots, "decomposition");
     f->alpha = json_num(json_get(d, "alpha"), 0.5); f->beta = json_num(json_get(d, "beta"), 2); f->gamma = json_num(json_get(d, "gamma"), 1);
     snprintf(f->cell_model, sizeof f->cell_model, "%s", json_text(json_get(seg, "cell_model"), "cyto2_omni"));
@@ -191,6 +194,9 @@ static Json *form_to_json(const ConfigForm *f) {
     if (parse_numbers(f->spot_radius, 3, v)) json_set(spots, "spot_radius", json_ints(v, 3));
     if (parse_numbers(f->sigma, 3, v)) json_set(spots, "sigma", json_ints(v, 3));
     if (parse_numbers(f->patch_size, 2, v)) { v[0] = (double)(i64)v[0]; v[1] = (double)(i64)v[1]; json_set(spots, "patch_size", json_ints(v, 2)); }
+    json_set(spots, "detector", json_str(DETECTORS[f->detector]));
+    char *net = str_trim(f->network);
+    json_set(block_of(spots, "network"), "path", *net ? json_str(net) : json_null());
     Json *d = json_dict();
     json_set(d, "alpha", number(f->alpha)); json_set(d, "beta", number(f->beta)); json_set(d, "gamma", number(f->gamma));
     json_set(spots, "decomposition", d);
@@ -387,6 +393,15 @@ static void general_tab(Rect *col) {
 static void spots_tab(Rect *col) {
     ConfigForm *f = &A.form;
     app_note(col, "Spot detection (step 3) - the \"spots\" block of the config file", false);
+    Rect r = app_field(col, "detector");
+    ui_combo(cut_left(&r, S(200)), "detector", DETECTOR_NAMES, 2, &f->detector, 0);
+    app_note(col, "Glint is slower than the threshold (about 50 s instead of 30 s per image on a graphics card), and its spot counts for SRL1 "
+             "are not confirmed yet. The threshold is the standard.", f->detector == 1);
+    if (f->detector == 1) {
+        app_path_row(col, "Glint network", f->network, sizeof f->network, PICK_OPEN, ".pt", "Choose the Glint network file");
+        app_note(col, "Glint finds the spots with a trained network and sets its own cut in every image: the thresholds of the channels are not used. "
+                 "Empty = glint_v5rd250_s0.pt in the models folder. Trained on voxels of 200 x 65 x 65 nm.", false);
+    }
     text_row(col, "patch_size (y, x)", "Patch with the most cells, used to find the planes that are in focus", f->patch_size, sizeof f->patch_size, f->bad & BAD_PATCH);
     text_row(col, "sigma (z, yx, yx)", "Width of the background filter in pixels", f->sigma, sizeof f->sigma, f->bad & BAD_SIGMA);
     text_row(col, "scale (z, yx, yx)", "Size of a voxel in nm", f->scale, sizeof f->scale, f->bad & BAD_SCALE);

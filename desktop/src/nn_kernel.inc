@@ -23,6 +23,23 @@ void NAME(gemm)(int M, int K, const float *A, int lda, const float *B, float *C,
     for (; i + 2 <= M; i += 2) NAME(rows)(2, K, A + i * lda, lda, B, C + i * ldc, ldc, add);
     for (; i < M; i++) NAME(rows)(1, K, A + i * lda, lda, B, C + i * ldc, ldc, add);
 }
+/* the same with one vector per panel (B[k][VL]): less is wasted on networks with few channels (glint.c) */
+static inline __attribute__((always_inline)) void NAME(rows1)(int m, int K, const float *A, int lda, const float *B, float *C, int ldc) {
+    V c[12];
+    for (int i = 0; i < m; i++) c[i] = (V){0};
+    for (int k = 0; k < K; k++, B += VL) {
+        V b = LD(B);
+#pragma GCC unroll 16
+        for (int i = 0; i < m; i++) c[i] += (A[i * lda + k] - (V){0}) * b;
+    }
+    for (int i = 0; i < m; i++) ST(C + i * ldc, c[i]);
+}
+void NAME(gemm1)(int M, int K, const float *A, int lda, const float *B, float *C, int ldc) {
+    int i = 0;
+    for (; i + 12 <= M; i += 12) NAME(rows1)(12, K, A + i * lda, lda, B, C + i * ldc, ldc);
+    for (; i + 4 <= M; i += 4) NAME(rows1)(4, K, A + i * lda, lda, B, C + i * ldc, ldc);
+    for (; i < M; i++) NAME(rows1)(1, K, A + i * lda, lda, B, C + i * ldc, ldc);
+}
 /* Winograd F(4x4, 3x3): in[6][6] pixels (row pointers, pixel stride = C) -> 36 values per channel */
 static inline void NAME(bt)(const V x[6], V y[6]) {
     V a = x[4] - 4 * x[2], b = x[3] - 4 * x[1], c = x[4] - x[2], d = 2 * (x[3] - x[1]);

@@ -137,13 +137,15 @@ Weights *weights_load(const char *path) {
     }
     if (st.n != 1 || st.v[0]->kind != P_DICT) goto bad;
     Val *d = st.v[0];
+    for (int i = 0; i + 1 < d->n; i += 2)                                /* a checkpoint: the tensors are one level down, under "state" */
+        if (str_eq(d->v[i]->s, "state") && d->v[i + 1]->kind == P_DICT) { d = d->v[i + 1]; break; }
     for (int i = 0; i + 1 < d->n; i += 2) {
         Val *t = d->v[i + 1];
         if (t->kind != P_TENSOR || !t->v[0]->i || !d->v[i]->s) continue;      /* counters are whole numbers, not needed */
         char *key = str_fmt("/data/%s", t->v[0]->s);
         Entry *e = zip_find(&z, key);
         Tensor x = { .name = str_dup(d->v[i]->s), .ndim = t->v[2]->n, .n = 1 };
-        if (!e || x.ndim > 4) goto bad;
+        if (!e || x.ndim > 5) goto bad;
         for (int k = 0; k < x.ndim; k++) { x.shape[k] = (int)t->v[2]->v[k]->i; if (x.shape[k] <= 0 || x.shape[k] > 1 << 20) goto bad; x.n *= (size_t)x.shape[k]; }
         i64 expect = 1;
         for (int k = x.ndim - 1; k >= 0; k--) { if (x.shape[k] > 1 && t->v[3]->v[k]->i != expect) goto bad; expect *= x.shape[k]; }

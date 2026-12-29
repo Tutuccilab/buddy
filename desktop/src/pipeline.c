@@ -13,6 +13,7 @@
 #include "cleanup.h"
 #include "buds.h"
 #include "spots.h"
+#include "glint.h"
 #include "align.h"
 #define EDGE_CELLS_FILE "DIC_masks_align.tif"      /* clean-up without removing the cells at the edge: only for the alignment */
 #include "cuda.h"
@@ -217,6 +218,7 @@ static struct {
     Net *cells, *nuclei;
     char *cells_name, *nuclei_name;
     BudModel bud; bool bud_loaded; char *bud_key;
+    Glint *glint; char *glint_file;
     bool gpu;
 } M;
 
@@ -291,6 +293,19 @@ static void load_bud_model(const Config *c) {
     M.bud.snap = json_true(json_get(c->bud, "snap"), true);
     const Json *turn = json_get(c->bud, "dic_rotation");
     M.bud.dic_rotation = json_is_null(turn) ? -1 : (int)json_num(turn, 0) % 4;
+}
+
+/* "detector": "network" in the block "spots": Glint instead of the threshold on the LoG-filtered image */
+static bool uses_glint(const Config *c) { return str_eq(json_text(json_get(c->flat, "detector"), "threshold"), "network"); }
+static void load_glint(const Config *c) {
+    const char *given = json_text(json_get(json_get(c->flat, "network"), "path"), NULL);
+    char *file = given && *given ? str_dup(given) : find_weights(GLINT_FILE, NULL, NULL);
+    if (!file_exists(file)) fail("The Glint network %s (\"network\" -> \"path\" in the config) was not found.", file);
+    if (M.glint && str_eq(M.glint_file, file)) return;
+    glint_free(M.glint);
+    M.glint = NULL;
+    M.glint = glint_load(file); M.glint_file = file;
+    log_line("Glint network %s loaded", path_name(file));
 }
 
 /* ====================================================================================================== step 2 */
@@ -495,6 +510,204 @@ static void saving_wait(Saving *s)
     if (text[0]) fail("%s", text);
 }
 
+/* ---- parts of the spot step that both detectors use ---- */
+static Arr read_u16(const char *file) {
+    Arr stack = tiff_read(file);
+    if (stack.type != U16) { Arr u = arr_to(stack, U16); arr_free(&stack); stack = u; }
+    return stack;
+}
+static void focus_record(Json *r, const char *ch, const Focus *f) {
+    if (f->at_edge) log_line("....focus detection: max focus is too close to highest or lowest slice");
+    json_set(r, "z_max_focus", json_int(f->z_max_focus));
+    json_set(r, "ifx_1", json_int(f->ifx_1));
+    json_set(r, "ifx_2", json_int(f->ifx_2));
+    log_line("..channel %s: [%d, %d], max focus slice %d", ch, f->ifx_1, f->ifx_2, f->z_max_focus);
+}
+/* the filtered stack with the planes outside first <= z < last emptied, and its projection */
+static void save_filtered(const char *folder, const char *ch, Arr filtered, int first, int last) {
+    size_t plane = (size_t)filtered.h * (size_t)filtered.w * sizeof(u16);
+    Arr selected = { U16, last - first, filtered.h, filtered.w, arr_plane(filtered, first) };
+    char *name = str_fmt("%s_filtered", ch);
+    if (selected.d > 0) save_max(folder, name, selected);
+    memset(filtered.p, 0, plane * (size_t)first);
+    memset(arr_plane(filtered, last), 0, plane * (size_t)(filtered.d - last));
+    tiff_write(in2(folder, ch, "_filtered.tif"), filtered, NULL);
+}
+static void decompose_channel(Image *im, const char *ch, Arr stack, Table spots, const SpotSettings *s, Json *r) {
+    const char *folder = im->folder;
+    report(im->stem, str_fmt("decomposing dense spots (%s)", ch));
+    Decomposition dc = decompose_spots(stack, spots, s, false);
+    json_set(r, "decomposition_backend", json_str("cpu (C)"));
+    npy_write(in2(folder, ch, "_decomposed_spots.npy"), dc.spots);
+    npy_write(in2(folder, ch, "_dense_regions.npy"), dc.regions);
+    tiff_write(in2(folder, ch, "_reference_spot.tif"), dc.reference, NULL);
+    log_line("..channel %s: found %d dense regions, %d decomposed spots (from %d)", ch, dc.regions.n, dc.spots.n, spots.n);
+    decomposition_free(&dc);
+}
+/* the shift between the DIC image and the spots of all channels (z, y, x); moves the cell masks and the DIC image.
+   moved (may be NULL) receives the moved cell masks */
+static void align_spots(const Config *c, Image *im, Table spots, Arr *moved) {
+    const char *folder = im->folder;
+    char *masks_file = in(folder, "DIC_masks_pp.tif");
+    report(im->stem, "aligning masks to the spots");
+    double tic = now();
+    log_line("aligning DIC / cell masks to detected spots");
+    /* "alignment_masks" in the config block "spots": which cells the shift is found with (the cleaned-up masks are what is moved)
+       "with_edge_cells" (default): the cleaned-up cells and those at the image edge that "remove_edge_cells" took out; the same
+                                    as Python buddy when "remove_edge_cells" is false
+       "cleaned": the cleaned-up cells only, as Python buddy 0.6.0;  "all": every cell Omnipose found */
+    const char *which = json_text(json_get(c->flat, "alignment_masks"), "with_edge_cells");
+    const char *shift_masks = NULL;
+    if (str_eq(which, "all")) shift_masks = in(folder, "DIC_masks.tif");
+    else if (str_eq(which, "with_edge_cells")) {
+        shift_masks = in(folder, EDGE_CELLS_FILE);
+        if (!file_exists(shift_masks)) {
+            shift_masks = NULL;
+            const Json *removed = json_get(json_get(json_get(im->meta, "segmentation"), "postprocess"), "remove_edge_cells");
+            if (json_true(removed, false)) log_line("..%s is missing (segmented by an older version): the shift is found without the edge cells; "
+                                                    "run step 2 again to include them", EDGE_CELLS_FILE);
+        }
+    } else if (!str_eq(which, "cleaned")) fail("config: \"alignment_masks\" is \"%s\", it has to be \"with_edge_cells\", \"cleaned\" or \"all\"", which);
+    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS), shift_masks };
+    Alignment previous, record;
+    bool had = alignment_from(json_get(im->results, "alignment"), &previous);
+    AlignSettings as = align_defaults();
+    Arr aligned_masks = {0}, aligned_dic = {0};
+    if (align_image(&files, spots, had ? &previous : NULL, true, &as, &record, &aligned_masks, &aligned_dic)) {
+        json_set(im->results, "alignment", alignment_json(&record));
+        json_set(json_get(im->results, "alignment"), "shift_masks", json_str(!shift_masks ? "pp" : str_eq(which, "all") ? "all" : "pp+edge"));
+    } else log_line("..no spots or no cell masks: nothing aligned");
+    if (moved) *moved = aligned_masks; else arr_free(&aligned_masks);
+    arr_free(&aligned_dic);
+    set_time(im, "align", now() - tic);
+}
+static void spots_finish(const Config *c, Image *im) {
+    const char *folder = im->folder;
+    char *corrected = in(folder, "corrected"), *nuclei_file = in(folder, "DAPI_masks.tif");
+    make_dirs(corrected);
+    char *corrected_nuclei = in(folder, CORRECTED_NUCLEI);
+    if (!file_exists(corrected_nuclei) && file_exists(nuclei_file)) file_copy(nuclei_file, corrected_nuclei);
+    json_set(im->time, "processing_mode", json_str("serial"));
+    image_record(im, c, STEP_SPOTS);
+    image_save(im, "spots");
+}
+
+/* spots_image with Glint. The network needs all spot channels at once, and its cut is set by the candidates inside the
+   cells: first inside the grown cell masks (they are not aligned yet), for the alignment; then, without running the
+   network again, inside the aligned masks. Candidates above the cut next to the cells are kept too, so that a cell
+   drawn by hand later finds its spots. */
+static void spots_image_glint(const Config *c, Image *im, const SpotSettings *settings, int py, int px, const double patch[2]) {
+    enum { GROW = 10, SEARCH = 64, MOST = 8 };                /* px: "mask_dilate_px" and "search_margin_px" of the Python package */
+    const char *folder = im->folder;
+    StrList channels = fluorescence_channels(c);
+    if (channels.n > MOST) fail("Glint: at most %d spot channels", MOST);
+    if (settings->scale[0] != 200 || settings->scale[1] != 65 || settings->scale[2] != 65)
+        log_line("..Glint was trained on voxels of 200 x 65 x 65 nm; these are %g x %g x %g nm and are not resampled", settings->scale[0], settings->scale[1], settings->scale[2]);
+    Arr stack[MOST], norm[MOST];
+    Json *result[MOST];
+    double tic = now(), t_focus = 0, t_prepare = 0;
+    for (int k = 0; k < channels.n; k++) {
+        const char *ch = channels.v[k];
+        Json *r = result[k] = json_dict();
+        json_set(im->results, ch, r);
+        json_set(r, "colormap", json_copy(json_get(json_get(c->channels, ch), "colormap")));
+        stack[k] = read_u16(in2(folder, ch, ".tif"));
+        report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
+        double t = now();
+        Focus f = find_focus(stack[k], py, px, (int)patch[0], (int)patch[1]);
+        focus_record(r, ch, &f);
+        focus_free(&f);
+        t_focus += now() - t; t = now();
+        report(im->stem, str_fmt("Glint: preparing %s", ch));
+        norm[k] = glint_normalise(stack[k]);
+        t_prepare += now() - t;
+    }
+    int d = stack[0].d, h = stack[0].h, w = stack[0].w;
+    char *edge_file = in(folder, EDGE_CELLS_FILE);
+    Arr cells = tiff_read(in(folder, "DIC_masks_pp.tif")), all_cells = file_exists(edge_file) ? tiff_read(edge_file) : cells;
+    u8 *grown = glint_grow(&cells, h, w, GROW), *near = glint_grow(&all_cells, h, w, GROW + SEARCH);
+    GlintPeaks found[MOST];
+    Arr space = {0};
+    struct { i64 *v; int n, cap; } all = {0};
+    for (int k = 0; k < channels.n; k++) {
+        report(im->stem, str_fmt("Glint: detecting spots (%s)", channels.v[k]));
+        found[k] = glint_candidates(M.glint, norm, channels.n, k, near, &space);
+        double cut = glint_valley(&found[k], grown, h, w, NULL);
+        for (int i = 0; i < found[k].n; i++) {
+            const GlintPeak *p = &found[k].v[i];
+            if (p->score < cut || !grown[(size_t)p->vy * (size_t)w + (size_t)p->vx]) continue;
+            PUSH(all, round_even(p->z)); PUSH(all, CLAMP(round_even(p->y), 0, h - 1)); PUSH(all, CLAMP(round_even(p->x), 0, w - 1));
+        }
+    }
+    arr_free(&space);
+    glint_rest();
+    double t_network = now() - tic - t_focus - t_prepare;
+    log_line("..Glint: %.1f s for the in-focus slices, %.1f s to prepare the channels, %.1f s for the network (%s)", t_focus, t_prepare, t_network,
+             found[0].tiles_card ? "graphics card" : "processor");
+    if (found[0].tiles_card) log_line("....seconds: %s", glint_card_times(M.glint, t_network));
+    for (int k = 0; k < channels.n; k++) arr_free(&norm[k]);
+    set_time(im, "03-detect-spots", now() - tic);
+
+    Arr moved = {0};
+    align_spots(c, im, (Table){ all.v, all.n / 3, 3 }, &moved);
+    mem_free(all.v);
+    u8 *inside = moved.p ? glint_grow(&moved, h, w, 0) : grown;
+
+    double t_filter = 0, t_decompose = 0;
+    for (int k = 0; k < channels.n; k++) {
+        const char *ch = channels.v[k];
+        Json *r = result[k];
+        int candidates;
+        double cut = glint_valley(&found[k], inside, h, w, &candidates);
+        bool no_valley = cut == GLINT_NO_VALLEY;
+        Table at = glint_spots(&found[k], cut, d, h, w);
+        tic = now();
+        report(im->stem, str_fmt("background filter (%s)", ch));                 /* only for the pictures and the table */
+        Arr filtered = remove_background(stack[k], settings->sigma);
+        Table spots = { NEW(i64, (size_t)at.n * 5 + 1), at.n, 5 };
+        for (int i = 0; i < at.n; i++) {
+            const i64 *p = at.v + (size_t)i * 3;
+            i64 *o = spots.v + (size_t)i * 5;
+            size_t q = ((size_t)p[0] * (size_t)h + (size_t)p[1]) * (size_t)w + (size_t)p[2];
+            o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = ((u16 *)stack[k].p)[q]; o[4] = ((u16 *)filtered.p)[q];
+        }
+        save_filtered(folder, ch, filtered, 0, filtered.d);
+        arr_free(&filtered);
+        json_set(r, "filter_backend", json_str(spots_on_card() ? "gpu (C, CUDA)" : "cpu (C)"));
+        json_set(r, "threshold", json_null());
+        json_set(r, "detection_backend", json_str(found[k].tiles_card ? "Glint, gpu (C, CUDA)" : "Glint, cpu (C)"));
+        Json *g = json_dict();
+        json_set(g, "network", json_str(path_name(M.glint_file)));
+        json_set(g, "cut", json_float(cut));
+        json_set(g, "no_valley", json_bool(no_valley));
+        json_set(g, "candidates_in_cells", json_int(candidates));
+        json_set(r, "glint", g);
+        npy_write(in2(folder, ch, "_spots.npy"), spots);
+        write_spots_csv(in2(folder, ch, "_spots.csv"), spots);
+        json_set(r, "nr_spots", json_int(spots.n));
+        log_line("..channel %s: Glint found %d spots, cut %.3f (set by the image), %d of %d tiles with cells", ch, spots.n, cut, found[k].tiles_run, found[k].tiles);
+        if (no_valley) log_line("..channel %s: WARNING - Glint found no clear gap between spots and background in this image, so it kept almost nothing; look at this channel by eye", ch);
+        t_filter += now() - tic;
+        tic = now();
+        decompose_channel(im, ch, stack[k], spots, settings, r);
+        t_decompose += now() - tic;
+        arr_free(&stack[k]); mem_free(found[k].v); mem_free(spots.v); mem_free(at.v);
+    }
+    set_time(im, "03-detect-spots", json_num(json_get(im->time, "03-detect-spots"), 0) + t_filter);
+    set_time(im, "04-decompose-spots", t_decompose);
+    spots_finish(c, im);
+}
+/* the same, with the stack written in the background: `filtered` belongs to the writer from here on (saving_wait) */
+static Saving *save_filtered_start(const char *folder, const char *ch, Arr filtered, int first, int last) {
+    size_t plane = (size_t)filtered.h * (size_t)filtered.w * sizeof(u16);
+    Arr selected = { U16, last - first, filtered.h, filtered.w, arr_plane(filtered, first) };
+    char *name = str_fmt("%s_filtered", ch);
+    if (selected.d > 0) save_max(folder, name, selected);
+    memset(filtered.p, 0, plane * (size_t)first);
+    memset(arr_plane(filtered, last), 0, plane * (size_t)(filtered.d - last));
+    return saving_start(in2(folder, ch, "_filtered.tif"), filtered);
+}
+
 /* spots_image: in-focus planes, background filter, detection, dense regions, alignment */
 static void spots_image(const Config *c, Image *im) {
     const char *folder = im->folder;
@@ -517,6 +730,7 @@ static void spots_image(const Config *c, Image *im) {
     log_line("finding focus");
     densest_patch(mask, (int)patch[0], (int)patch[1], &py, &px);
     arr_free(&mask);
+    if (uses_glint(c)) { spots_image_glint(c, im, &s, py, px, patch); return; }
 
     /* one channel after the other, so that only one stack is in memory; the times are added up per stage as Python reports them */
     double t_detect = 0, t_decompose = 0;
@@ -528,17 +742,12 @@ static void spots_image(const Config *c, Image *im) {
         json_set(im->results, ch, r);
         json_set(r, "colormap", json_copy(json_get(cfg_ch, "colormap")));
         double tic_read = now();
-        Arr stack = tiff_read(in2(folder, ch, ".tif"));
+        Arr stack = read_u16(in2(folder, ch, ".tif"));
         double t_read = now() - tic_read;
-        if (stack.type != U16) { Arr u = arr_to(stack, U16); arr_free(&stack); stack = u; }
         double tic = now();
         report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
         Focus f = find_focus(stack, py, px, (int)patch[0], (int)patch[1]);
-        if (f.at_edge) log_line("....focus detection: max focus is too close to highest or lowest slice");
-        json_set(r, "z_max_focus", json_int(f.z_max_focus));
-        json_set(r, "ifx_1", json_int(f.ifx_1));
-        json_set(r, "ifx_2", json_int(f.ifx_2));
-        log_line("..channel %s: [%d, %d], max focus slice %d", ch, f.ifx_1, f.ifx_2, f.z_max_focus);
+        focus_record(r, ch, &f);
 
         report(im->stem, str_fmt("background filter (%s)", ch));
         double t_focus = now() - tic, tic2 = now();
@@ -553,14 +762,7 @@ static void spots_image(const Config *c, Image *im) {
         tic2 = now();
         json_set(r, "threshold", json_is_null(thr) ? (isnan(d.threshold) ? json_null() : json_float(d.threshold)) : json_copy(thr));
         json_set(r, "detection_backend", json_str(spots_on_card() ? "gpu (C, CUDA) + cpu (C)" : "cpu (C)"));
-        /* the filtered stack with the planes outside the focus range emptied, and its projection */
-        size_t plane = (size_t)filtered.h * (size_t)filtered.w * sizeof(u16);
-        Arr selected = { U16, f.ifx_2 - f.ifx_1, filtered.h, filtered.w, arr_plane(filtered, f.ifx_1) };
-        char *filtered_name = str_fmt("%s_filtered", ch);
-        if (selected.d > 0) save_max(folder, filtered_name, selected);
-        memset(filtered.p, 0, plane * (size_t)f.ifx_1);
-        memset(arr_plane(filtered, f.ifx_2), 0, plane * (size_t)(filtered.d - f.ifx_2));
-        Saving *saving = saving_start(in2(folder, ch, "_filtered.tif"), filtered);
+        Saving *saving = save_filtered_start(folder, ch, filtered, f.ifx_1, f.ifx_2);
         npy_write(in2(folder, ch, "_spots.npy"), d.spots);
         write_spots_csv(in2(folder, ch, "_spots.csv"), d.spots);
         json_set(r, "nr_spots", json_int(d.spots.n));
@@ -573,17 +775,10 @@ static void spots_image(const Config *c, Image *im) {
         t_detect += now() - tic;
 
         tic = now();
-        report(im->stem, str_fmt("decomposing dense spots (%s)", ch));
-        Decomposition dc = decompose_spots(stack, d.spots, &s, false);
-        json_set(r, "decomposition_backend", json_str("cpu (C)"));
-        npy_write(in2(folder, ch, "_decomposed_spots.npy"), dc.spots);
-        npy_write(in2(folder, ch, "_dense_regions.npy"), dc.regions);
-        tiff_write(in2(folder, ch, "_reference_spot.tif"), dc.reference, NULL);
-        log_line("..channel %s: found %d dense regions, %d decomposed spots (from %d)", ch, dc.regions.n, dc.spots.n, d.spots.n);
+        decompose_channel(im, ch, stack, d.spots, &s, r);
         t_decompose += now() - tic;
         saving_wait(saving);                                  /* an error in writing the filtered stack ends the step here */
         log_line("....seconds: dense regions %.1f", now() - tic);
-        decomposition_free(&dc);
         detection_free(&d);
         focus_free(&f);
         arr_free(&stack);
@@ -591,47 +786,9 @@ static void spots_image(const Config *c, Image *im) {
     set_time(im, "03-detect-spots", t_detect);
     set_time(im, "04-decompose-spots", t_decompose);
 
-    /* alignment */
-    report(im->stem, "aligning masks to the spots");
-    double tic = now();
-    log_line("aligning DIC / cell masks to detected spots");
-    Table spots = { all.v, all.n / 3, 3 };
-    /* "alignment_masks" in the config block "spots": which cells the shift is found with (the cleaned-up masks are what is moved)
-       "with_edge_cells" (default): the cleaned-up cells and those at the image edge that "remove_edge_cells" took out; the same
-                                    as Python buddy when "remove_edge_cells" is false
-       "cleaned": the cleaned-up cells only, as Python buddy 0.6.0;  "all": every cell Omnipose found */
-    const char *which = json_text(json_get(c->flat, "alignment_masks"), "with_edge_cells");
-    const char *shift_masks = NULL;
-    if (str_eq(which, "all")) shift_masks = in(folder, "DIC_masks.tif");
-    else if (str_eq(which, "with_edge_cells")) {
-        shift_masks = in(folder, EDGE_CELLS_FILE);
-        if (!file_exists(shift_masks)) {
-            shift_masks = NULL;
-            const Json *removed = json_get(json_get(json_get(im->meta, "segmentation"), "postprocess"), "remove_edge_cells");
-            if (json_true(removed, false)) log_line("..%s is missing (segmented by an older version): the shift is found without the edge cells; "
-                                                    "run step 2 again to include them", EDGE_CELLS_FILE);
-        }
-    } else if (!str_eq(which, "cleaned")) fail("config: \"alignment_masks\" is \"%s\", it has to be \"with_edge_cells\", \"cleaned\" or \"all\"", which);
-    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS), shift_masks };
-    Alignment previous, record;
-    bool had = alignment_from(json_get(im->results, "alignment"), &previous);
-    AlignSettings as = align_defaults();
-    Arr aligned_masks = {0}, aligned_dic = {0};
-    char *corrected = in(folder, "corrected");
-    if (align_image(&files, spots, had ? &previous : NULL, true, &as, &record, &aligned_masks, &aligned_dic)) {
-        json_set(im->results, "alignment", alignment_json(&record));
-        json_set(json_get(im->results, "alignment"), "shift_masks", json_str(!shift_masks ? "pp" : str_eq(which, "all") ? "all" : "pp+edge"));
-    } else log_line("..no spots or no cell masks: nothing aligned");
-    arr_free(&aligned_masks); arr_free(&aligned_dic);
+    align_spots(c, im, (Table){ all.v, all.n / 3, 3 }, NULL);
     mem_free(all.v);
-    set_time(im, "align", now() - tic);
-
-    make_dirs(corrected);
-    char *corrected_nuclei = in(folder, CORRECTED_NUCLEI);
-    if (!file_exists(corrected_nuclei) && file_exists(nuclei_file)) file_copy(nuclei_file, corrected_nuclei);
-    json_set(im->time, "processing_mode", json_str("serial"));
-    image_record(im, c, STEP_SPOTS);
-    image_save(im, "spots");
+    spots_finish(c, im);
 }
 
 static char *file_md5(const char *path) {
@@ -825,6 +982,7 @@ static int run_step(const PipelineRun *run) {
         load_omnipose(&c);
     } else if (step == STEP_SPOTS) {
         static const char *const a[] = { "03-detect-spots", "04-decompose-spots", "align" }, *const b[] = { "bud-classification", "05-assign-spots" };
+        if (uses_glint(&c)) load_glint(&c);
         est.phases = 2; est.total = 2 * todo.n;
         est.phase[1].left = todo.n;
         est.phase[0].prior = prior_seconds(c.outputdir, a, 3);
@@ -833,6 +991,7 @@ static int run_step(const PipelineRun *run) {
         if (est.phase[1].prior <= 0) est.phase[1].prior = 20;
         bool card = json_true(json_get(c.flat, "gpu_spot_detection"), false) && cuda_start();
         spots_use_card(card);
+        glint_use_card(card);
         if (card) log_line("spot filters (background, LoG) and local maxima run on the graphics card: %s; the rest of the spot steps on the processor", cuda_name());
         else log_line("spot detection and decomposition run on the processor%s", json_true(json_get(c.flat, "gpu_spot_detection"), false) ? " (gpu_spot_detection is true, but no NVIDIA graphics card can be used)" : "");
         if (json_true(json_get(c.bud, "enabled"), false)) {

@@ -151,22 +151,18 @@ void net_free(Net *n) {
 /* ================================================================================================= the processor version */
 #define DECLARE(s) \
     void gemm_##s(int, int, const float *, int, const float *, float *, int, bool); \
+    void gemm1_##s(int, int, const float *, int, const float *, float *, int); \
     void wino_in_##s(const float *const[6], int, float *, size_t); \
     void wino_out_##s(const float *, size_t, int, const float *, bool, float *, size_t);
 DECLARE(sse) DECLARE(avx2) DECLARE(avx512)
-static struct {
-    const char *name; int vl;
-    void (*gemm)(int, int, const float *, int, const float *, float *, int, bool);
-    void (*win)(const float *const[6], int, float *, size_t);
-    void (*wout)(const float *, size_t, int, const float *, bool, float *, size_t);
-} K;
+static NnKernels K;
 static void pick(void) {
     if (K.vl) return;
     const char *e = getenv("BUDDY_CPU");
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f") && (!e || str_eq(e, "avx512"))) { K.gemm = gemm_avx512; K.win = wino_in_avx512; K.wout = wino_out_avx512; K.name = "processor (AVX-512)"; K.vl = 16; }
-    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && !str_eq(e, "sse")) { K.gemm = gemm_avx2; K.win = wino_in_avx2; K.wout = wino_out_avx2; K.name = "processor (AVX2)"; K.vl = 8; }
-    else { K.gemm = gemm_sse; K.win = wino_in_sse; K.wout = wino_out_sse; K.name = "processor (SSE2)"; K.vl = 4; }
+    if (__builtin_cpu_supports("avx512f") && (!e || str_eq(e, "avx512"))) { K.gemm = gemm_avx512; K.gemm1 = gemm1_avx512; K.win = wino_in_avx512; K.wout = wino_out_avx512; K.name = "processor (AVX-512)"; K.vl = 16; }
+    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && !str_eq(e, "sse")) { K.gemm = gemm_avx2; K.gemm1 = gemm1_avx2; K.win = wino_in_avx2; K.wout = wino_out_avx2; K.name = "processor (AVX2)"; K.vl = 8; }
+    else { K.gemm = gemm_sse; K.gemm1 = gemm1_sse; K.win = wino_in_sse; K.wout = wino_out_sse; K.name = "processor (SSE2)"; K.vl = 4; }
 }
 #define UP(x, m) (((x) + (m) - 1) / (m) * (m))
 static bool use_wino(const Op *o) { return o->k == 3 && o->stride == 1 && o->ci % 16 == 0 && o->co % 16 == 0; }
@@ -342,6 +338,40 @@ static void simple_rows(void *ctx, int y) {                        /* one output
     default: break;
     }
 }
+/* One output row, in all channels, of the operations on stacks, written plainly: only for checking the card (glint.c
+   has the fast version). */
+static void stack_rows(void *ctx, int job) {
+    const Run *r = ctx;
+    const Op *o = r->o;
+    int ci = o->ci, co = o->co, D = o->kind == OP_POOL3 ? o->planes / 2 : o->planes, R = r->H / D, z = job / R, y = job % R;
+    size_t in = (size_t)r->h * (size_t)r->w, w = (size_t)r->w;                      /* values per channel, per row */
+    for (int c = 0; c < co; c++) {
+        float *out = r->out + ((size_t)c * (size_t)r->H + (size_t)job) * (size_t)r->W;
+        for (int x = 0; x < r->W; x++) {
+            float v = 0;
+            if (o->kind == OP_CONV3) {
+                for (int t = 0; t < 27; t++) {
+                    int zz = z + t / 9 - 1, yy = y + t / 3 % 3 - 1, xx = x + t % 3 - 1;
+                    if (zz < 0 || zz >= D || yy < 0 || yy >= R || xx < 0 || xx >= r->w) continue;
+                    for (int i = 0; i < ci; i++) v += r->x[(size_t)i * in + (size_t)(zz * R + yy) * w + (size_t)xx] * o->w[((size_t)t * (size_t)ci + (size_t)i) * (size_t)co + (size_t)c];
+                }
+                v += o->b[c];
+                if (o->relu && !(v > 0)) v = 0;
+            } else if (o->kind == OP_POOL3) {
+                int rows = r->h / o->planes;
+                v = -INFINITY;
+                for (int t = 0; t < 8; t++) v = MAX(v, r->x[(size_t)c * in + (size_t)((2 * z + t / 4) * rows + 2 * y + t / 2 % 2) * w + (size_t)(2 * x + t % 2)]);
+            } else if (o->kind == OP_JOIN3) {
+                int rows = r->h / (D / 2), yy = y + o->cut[0], xx = x + o->cut[1];
+                v = c < ci ? r->x[(size_t)c * in + (size_t)(z / 2 * rows + yy / 2) * w + (size_t)(xx / 2)] : r->y[(size_t)(c - ci) * (size_t)(D * 2 * rows) * 2 * w + (size_t)(z * 2 * rows + yy) * 2 * w + (size_t)xx];
+            } else {
+                for (int i = 0; i < ci; i++) v += r->x[(size_t)i * in + (size_t)job * w + (size_t)x] * o->w[i];
+                v += o->b[0];
+            }
+            out[x] = v;
+        }
+    }
+}
 static void run_op(const Op *o, const float *x, const float *y, float *out, int h, int w, int H, int W) {      /* one image */
     Run r = { o, x, y, out, h, w, H, W, 0, 0 };
     int ci = o->ci;
@@ -360,6 +390,7 @@ static void run_op(const Op *o, const float *x, const float *y, float *out, int 
         break;
     }
     case OP_LINEAR: for (int a = 0; a < o->co; a++) { double v = o->b[a]; for (int c = 0; c < ci; c++) v += (double)o->w[a * ci + c] * x[c]; out[a] = (float)v; } break;
+    case OP_CONV3: case OP_POOL3: case OP_JOIN3: case OP_SUM3: parallel_for(H, stack_rows, &r); break;
     default: parallel_for(H, simple_rows, &r);
     }
 }
@@ -369,6 +400,8 @@ void nn_out_size(const Op *o, int h, int w, int *H, int *W) {
     case OP_MAXPOOL: *H = o->k == 3 ? (h - 1) / 2 + 1 : h / 2; *W = o->k == 3 ? (w - 1) / 2 + 1 : w / 2; break;
     case OP_UP2: case OP_BILINEAR2: *H = 2 * h; *W = 2 * w; break;
     case OP_MEAN: case OP_LINEAR: *H = *W = 1; break;
+    case OP_POOL3: *H = o->planes / 2 * (h / o->planes / 2); *W = w / 2; break;
+    case OP_JOIN3: *H = o->planes * o->cut[2]; *W = o->cut[3]; break;
     default: *H = h; *W = w;
     }
 }
@@ -421,4 +454,5 @@ void nn_run(Net *n, const float *input, int count, int h, int w, Map *out) {
     if (cuda_on() && cuda_run(n, input, count, h, w, out)) return;
     nn_run_cpu(n, input, count, h, w, out);
 }
+const NnKernels *nn_kernels(void) { pick(); return &K; }
 const char *nn_backend(void) { pick(); return cuda_on() ? cuda_name() : K.name; }

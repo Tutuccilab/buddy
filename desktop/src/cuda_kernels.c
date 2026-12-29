@@ -219,6 +219,135 @@ CONV_KERNEL(k_conv, 8, 0)
 CONV_KERNEL(k_conv_g, 8, 1)
 CONV_KERNEL(k_conv16, 16, 0)
 CONV_KERNEL(k_conv16_g, 16, 1)
+/* ================================================================================== stacks (Glint)
+   A stack is one image with its planes below each other: h = planes x rows, stride = the number of planes. It is
+   stored channel by channel, image x channel x row x column, so that neighbouring threads read neighbouring values.
+
+   The 3 x 3 x 3 convolution (zeros around the stack, bias, relu) is done as in glint.c: Winograd in rows and columns
+   (tiles of 4 x 4 pixels, 36 values each), the three planes as three times as many channels. Three kernels, one image
+   at a time, with two maps in between, both [36][plane][channel][tile]. This takes a quarter of the multiplications,
+   and nearly all reading is in order, which counts more: the card waits for memory, not for its arithmetic. */
+#define STACK \
+    int D = stride, R = h / D, nx = (w + 3) / 4, nt = nx * ((R + 3) / 4), np = (nt + CUDA_TILES - 1) / CUDA_TILES * CUDA_TILES; \
+    int cop = (co + CUDA_COPAD3 - 1) / CUDA_COPAD3 * CUDA_COPAD3; \
+    UNUSED(D); UNUSED(R); UNUSED(nx); UNUSED(nt); UNUSED(np); UNUSED(cop)
+
+static inline __attribute__((always_inline)) void wino_bt(const float x[6], float y[6]) {
+    float a = x[4] - 4 * x[2], b = x[3] - 4 * x[1], c = x[4] - x[2], d = 2 * (x[3] - x[1]);
+    y[0] = 4 * x[0] - 5 * x[2] + x[4]; y[1] = a + b; y[2] = a - b; y[3] = c + d; y[4] = c - d; y[5] = 4 * x[1] - 5 * x[3] + x[5];
+}
+static inline __attribute__((always_inline)) void wino_at(const float x[6], float y[4]) {
+    float a = x[1] + x[2], b = x[3] + x[4], c = x[1] - x[2], d = x[3] - x[4];
+    y[0] = x[0] + a + b; y[1] = c + 2 * d; y[2] = a + 4 * b; y[3] = c + 8 * d + x[5];
+}
+/* x: the stack, out: the 36 values. Thread number = (plane * ci + channel) * tiles + tile. */
+KERNEL void k_wino_in(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, H, W, k); UNUSED(flags);
+    STACK;
+    if (idx < 0 || (i64)idx >= (i64)D * ci * np) return;
+    int t = idx % np, c = idx / np % ci, z = idx / np / ci;
+    if (t >= nt) return;
+    int y0 = t / nx * 4 - 1, x0 = t % nx * 4 - 1;
+    const float *s = x + ((img * ci + c) * h + z * R) * w;
+    float m[6][6], v[6], q[6];
+    for (int i = 0; i < 6; i++) {
+        int yy = y0 + i, in = yy >= 0 && yy < R;
+        const float *row = s + (i64)(in ? yy : 0) * w;
+        for (int j = 0; j < 6; j++) { int xx = x0 + j; v[j] = in && xx >= 0 && xx < w ? row[xx] : 0; }
+        wino_bt(v, m[i]);
+    }
+    i64 step = (i64)D * ci * np;
+    for (int j = 0; j < 6; j++) {
+        for (int i = 0; i < 6; i++) v[i] = m[i][j];
+        wino_bt(v, q);
+        for (int i = 0; i < 6; i++) out[(i * 6 + j) * step + idx] = q[i];
+    }
+}
+/* x, out: the 36 values of the input and of the output (cop channels). wt: [36][group][ci][3 planes][CUDA_COPAD3].
+   One thread: one of the 36 values, one tile, four planes, CUDA_COPAD3 output channels.
+   Thread number = ((value * groups + group) * quarter planes + z / 4) * tiles + tile. */
+KERNEL void k_wino_mul(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, b, H, W, k, flags); UNUSED(img);
+    STACK;
+    enum { G = CUDA_COPAD3 };
+    int groups = cop / G, quarters = (D + 3) / 4;
+    if (idx < 0 || (i64)idx >= (i64)36 * groups * quarters * np) return;
+    int t = idx % np, z0 = idx / np % quarters * 4, fg = idx / np / quarters, f = fg / groups, g = fg % groups;
+    if (t >= nt) return;
+    const float *m = wt + (i64)fg * ci * 3 * G, *s = x + (i64)f * D * ci * np + t;
+    int in[6];
+    const float *p[6];
+    for (int j = 0; j < 6; j++) { int z = z0 - 1 + j; in[j] = z >= 0 && z < D; p[j] = s + (i64)(in[j] ? z : 0) * ci * np; }
+    float a[4][G];
+    for (int j = 0; j < 4; j++) for (int q = 0; q < G; q++) a[j][q] = 0;
+    for (int c = 0; c < ci; c++, m += 3 * G) {
+        float v[6];
+        for (int j = 0; j < 6; j++) v[j] = in[j] ? p[j][(i64)c * np] : 0;
+        for (int d = 0; d < 3; d++) for (int q = 0; q < G; q++) { float e = m[d * G + q]; for (int j = 0; j < 4; j++) a[j][q] += v[j + d] * e; }
+    }
+    float *o = out + (i64)f * D * cop * np + t;
+    for (int j = 0; j < 4; j++) if (z0 + j < D) for (int q = 0; q < G; q++) o[((i64)(z0 + j) * cop + g * G + q) * np] = a[j][q];
+}
+/* x: the 36 values of the output, out: the stack. Thread number = (plane * co + channel) * tiles + tile. */
+KERNEL void k_wino_out(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, H, W, ci, k);
+    STACK;
+    if (idx < 0 || (i64)idx >= (i64)D * co * np) return;
+    int t = idx % np, c = idx / np % co, z = idx / np / co;
+    if (t >= nt) return;
+    int y0 = t / nx * 4, x0 = t % nx * 4;
+    const float *s = x + ((i64)z * cop + c) * np + t;
+    i64 step = (i64)D * cop * np;
+    float m[6][4], v[6], q[4], bias = b[c];
+    for (int i = 0; i < 6; i++) { for (int j = 0; j < 6; j++) v[j] = s[(i * 6 + j) * step]; wino_at(v, m[i]); }
+    float *o = out + ((img * co + c) * h + z * R + y0) * w + x0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 6; i++) v[i] = m[i][j];
+        wino_at(v, q);
+        for (int i = 0; i < 4; i++) if (y0 + i < R && x0 + j < w) { float u = q[i] + bias; o[(i64)i * w + j] = (flags & CUDA_RELU) && !(u > 0) ? 0 : u; }
+    }
+}
+
+/* 2 x 2 x 2 maximum. One thread per value of the output. */
+KERNEL void k_pool3(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, co, k, flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    int R = h / stride, R2 = R / 2, px = idx % W, row = idx / W % H, c = idx / W / H, pz = row / R2, py = row % R2;
+    const float *s = x + (img * ci + c) * h * w;
+    float m = -__builtin_inff();
+    for (int t = 0; t < 8; t++) {
+        float v = s[(i64)((2 * pz + (t >> 2)) * R + 2 * py + (t >> 1 & 1)) * w + 2 * px + (t & 1)];
+        m = v > m ? v : m;
+    }
+    out[img * H * W * ci + idx] = m;
+}
+
+/* x (ci channels) doubled in the three directions, then the channels of y (co - ci), which is twice as large as x in
+   every direction; only the rows from k >> 16 and the columns from k & 65535 on. One thread per value of the output. */
+KERNEL void k_join3(CUDA_PARAMS) {
+    INDEX;
+    UNUSED(wt); UNUSED(b); UNUSED(flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * co) return;
+    int R = H / stride, r = h / (stride / 2), px = idx % W + (k & 65535), row = idx / W % H, c = idx / W / H, pz = row / R, py = row % R + (k >> 16);
+    out[img * H * W * co + idx] = c < ci ? x[((img * ci + c) * h + pz / 2 * r + py / 2) * w + px / 2]
+                                         : y[((img * (co - ci) + (c - ci)) * stride * 2 * r + pz * 2 * r + py) * 2 * w + px];
+}
+
+/* the channels, weighted, and b[0]. One thread per pixel. */
+KERNEL void k_sum3(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, H, W, co, k, stride); UNUSED(flags);
+    i64 n = (i64)h * w;
+    if (idx < 0 || (i64)idx >= n) return;
+    const float *s = x + img * ci * n + idx;
+    float v = b[0];
+    for (int c = 0; c < ci; c++) v += s[c * n] * wt[c];
+    out[img * n + idx] = v;
+}
 /* ================================================================================== filters of the spot detection
    These must give exactly the numbers of spots.c, bit for bit: doubles, the same sums in the same order, and a
    multiplication and an addition never merged into one operation (the pragma; the emulator of the tests is compiled

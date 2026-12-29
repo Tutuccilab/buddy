@@ -13,8 +13,8 @@ typedef struct {
     int channels;
     double min_cell_area, expand_px;
     bool remove_edge, use_gpu, gpu_spots, bud_enabled;
-    int bud_model, if_processed;
-    char ash_channel[64], patch_size[64], sigma[64], scale[64], spot_radius[64];
+    int bud_model, if_processed, detector;
+    char ash_channel[64], patch_size[64], sigma[64], scale[64], spot_radius[64], network[2048];
     double alpha, beta, gamma;
     char cell_model[64], nucleus_model[64];
     bool tile, use_preset;
