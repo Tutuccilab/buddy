@@ -1,0 +1,31 @@
+/* cuda_kernels.h - what cuda.c, the programs for the graphics card (cuda_kernels.c) and the emulator of the tests share.
+
+   Every kernel has the same parameters, so that there is one way to pass them:
+
+       (x, y, out, wt, b,  h, w, H, W, ci, co, k, stride, flags, image, first)
+
+   x, y: the inputs, out: the output, wt, b: weights and bias (0 when unused). h, w: size of the input, H, W: size of
+   the output, ci, co: channels of input and output. The 5 pointers are 64 bit, the 11 numbers 32 bit.
+
+   Threads: blocks of CUDA_BLOCK x 1 x 1 threads. Row y of the grid is one image of the batch (image + row); along x
+   the threads count up from `first`. What one thread computes depends on the kernel (see cuda_kernels.c). */
+#ifndef CUDA_KERNELS_H
+#define CUDA_KERNELS_H
+
+#define CUDA_BLOCK 256           /* threads per block */
+#define CUDA_COG 8               /* output channels one thread of the convolution computes (for 2 x 2 pixels) */
+#define CUDA_RELU 1              /* flags */
+#define CUDA_MIRROR 2
+#define CUDA_POINTERS 5
+#define CUDA_NUMBERS 11
+
+#define CUDA_KERNELS(K) \
+    K(k_affine) K(k_conv) K(k_add) K(k_add_vector) K(k_concat) K(k_maxpool) K(k_up2) K(k_bilinear2) K(k_mean) K(k_unit) K(k_linear)
+#define CUDA_ENUM(name) CUDA_##name,
+enum { CUDA_KERNELS(CUDA_ENUM) CUDA_KERNEL_COUNT };
+
+#define CUDA_PARAMS const float *x, const float *y, float *out, const float *wt, const float *b, \
+                    int h, int w, int H, int W, int ci, int co, int k, int stride, int flags, int image, int first
+
+extern const char cuda_ptx[];    /* cuda_ptx.c: cuda_kernels.c compiled for the card, as text, 0-terminated */
+#endif

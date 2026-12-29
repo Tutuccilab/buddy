@@ -1,0 +1,46 @@
+/* nn.h - runs the three networks. A network is a list of simple operations on numbered feature maps; the same list
+   is run on the processor (nn.c) or on an NVIDIA card (cuda.c). Feature maps are float, batch x height x width x channels. */
+#ifndef NN_H
+#define NN_H
+#include "weights.h"
+
+typedef enum {
+    OP_AFFINE,        /* out = in * a + b per channel, then max(0, .) when relu                   (batch norm)     */
+    OP_CONV,          /* k x k convolution, stride, padding (zero or mirrored), bias, then relu                    */
+    OP_ADD,           /* out = in + in2, then relu                                                                 */
+    OP_CONCAT,        /* channels of in, then of in2                                                               */
+    OP_MAXPOOL,       /* k x k, stride 2, padding k/2 rounded down (0 for k = 2)                                   */
+    OP_UP2,           /* every pixel becomes 2 x 2                                                                 */
+    OP_BILINEAR2,     /* enlarged 2x, bilinear, pixel centres aligned                                              */
+    OP_MEAN,          /* average over the image: 1 x 1 x channels; relu = scaled to length 1 (Omnipose's "style")  */
+    OP_LINEAR,        /* out = W in + b on a 1 x 1 map                                                             */
+    OP_ADD_VECTOR     /* out = in + in2, in2 a 1 x 1 map                                                           */
+} OpKind;
+typedef struct {
+    OpKind kind;
+    int in, in2, out;
+    int ci, co, k, stride;
+    bool mirror, relu;
+    float *w, *b;            /* AFFINE: a, b (ci). CONV: w[k][k][ci][co], b[co]. LINEAR: w[co][ci], b[co] */
+    void *packed;            /* prepared weights of the processor version */
+    u64 gpu[2];              /* w, b on the graphics card */
+} Op;
+typedef struct Net {
+    char *name;
+    Op *v; int n, cap;
+    int maps;                /* number of feature maps; map 0 is the input */
+    int channels[256];
+    int outputs[4], n_out;
+    void *gpu;               /* cuda.c */
+} Net;
+
+Net *net_omnipose(Weights *w, const char *name);          /* in: 2 channels. out: flow y, flow x, distance (, boundary) */
+Net *net_bud(Weights *w, const char *name);               /* in: 3 or 4 channels. out: 2 maps at 2x size; 3 classes */
+void net_free(Net *net);
+
+typedef struct { float *v; int n, h, w, c; } Map;
+/* input: n x h x w x channels. out: one map per output of the network. */
+void nn_run(Net *net, const float *input, int n, int h, int w, Map *out);          /* the graphics card when it is on, else the processor */
+void nn_run_cpu(Net *net, const float *input, int n, int h, int w, Map *out);
+const char *nn_backend(void);                              /* "processor (AVX2)", ... */
+#endif

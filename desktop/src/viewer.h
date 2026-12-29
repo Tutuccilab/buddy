@@ -1,0 +1,115 @@
+/* viewer.h - the image canvas: a stack of layers (images, label masks, points, shapes) shown over each other, with
+   zoom, pan, a z slider, and painting in label masks. It plays the part napari played for the plugin. */
+#ifndef VIEWER_H
+#define VIEWER_H
+#include "ui.h"
+#include "image.h"
+
+typedef enum { LAYER_IMAGE, LAYER_LABELS, LAYER_POINTS, LAYER_SHAPES } LayerKind;
+typedef enum { BLEND_ADDITIVE, BLEND_TRANSLUCENT } Blend;
+typedef enum { SYM_RING, SYM_DISC, SYM_CROSS, SYM_SQUARE, SYM_TEXT } Symbol;
+typedef enum { SHAPE_LINE, SHAPE_ELLIPSE, SHAPE_BOX } ShapeKind;
+typedef enum { COLORS_RANDOM, COLORS_BUDS } LabelColors;       /* a colour per label, or bud masks: 1 red, 3 faint white */
+typedef enum { TOOL_PAN, TOOL_PAINT, TOOL_ERASE, TOOL_FILL, TOOL_PICK, TOOL_LINE } Tool;
+
+typedef struct { float z, y, x, size; Color color; char *tip, *text; } VPoint;       /* position of the centre, in pixels of the image */
+typedef struct { ShapeKind kind; float y0, x0, y1, x1; Color edge, face; float width; } VShape;
+
+typedef struct Layer {
+    char *name;
+    LayerKind kind;
+    bool visible;
+    double opacity;
+    Blend blend;
+    char group[16], channel[48];   /* for the layer groups of the Correct images panel */
+    int wanted;                    /* visibility before a group check box hid it (-1: not hidden that way) */
+    /* images and labels: d planes of h x w. Images are U8, U16 or F32; labels U8 or I32 */
+    Arr data, proj;                /* proj: maximum projection, made when it is first shown */
+    int cmap;                      /* index in viewer_colormaps */
+    double lo, hi, range_lo, range_hi, auto_lo, auto_hi;
+    u8 *lut;
+    double lut_lo, lut_hi;
+    PType file_type;               /* labels: the type the file had, used again when saving */
+    LabelColors colors;
+    bool contour, editable;
+    i32 selected;                  /* the label that is painted */
+    int brush;                     /* diameter in pixels */
+    /* points */
+    struct { VPoint *v; int n, cap; } points;
+    Symbol symbol;
+    bool has_z;                    /* false: shown on every plane */
+    int z_range;                   /* shown on the planes within this distance */
+    /* shapes */
+    struct { VShape *v; int n, cap; } shapes;
+} Layer;
+
+typedef struct Change Change;
+typedef struct Viewer {
+    struct { Layer **v; int n, cap; } layers;      /* the first is drawn first (at the bottom) */
+    Layer *selected;
+    int w, h, nz;                  /* size of the largest layer */
+    int z;
+    bool max_proj;
+    double zoom, ox, oy;           /* pixel of the image at the top left corner of the canvas */
+    bool fit;                      /* fit the image in the canvas at the next frame */
+    int fit_w, fit_h;              /* the canvas and the view of the last fit: while the view is still that one, */
+    double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
+    Tool tool;
+    Layer *lines;                  /* the shapes layer the line tool draws in */
+    long edits;                    /* counts every change to a mask or a drawn line */
+    char status[400];              /* what is under the mouse */
+    /* inside */
+    u32 *comp, *mip[3];
+    int comp_w, comp_h;
+    bool comp_all, mips_old;
+    int dx0, dy0, dx1, dy1;        /* the part of comp that is out of date */
+    struct { Change *v; int n, cap; } undo, redo;
+    int group;
+    bool stroke, panning, lining;
+    double last_y, last_x, line_y, line_x, pan_x, pan_y;
+    u8 *touched;
+    struct { int *v; int n, cap; } stroke_idx;
+    struct { i32 *v; int n, cap; } stroke_old;
+    Rect canvas;
+} Viewer;
+
+extern const char *const viewer_colormaps[];
+extern const int viewer_colormap_count;
+int viewer_colormap(const char *name);                     /* gray when the name is unknown */
+Color viewer_colormap_color(int cmap);
+Color viewer_label_color(i32 label);
+
+Viewer *viewer_new(void);
+void viewer_clear(Viewer *v);                              /* removes all layers */
+Layer *viewer_add_image(Viewer *v, const char *name, Arr data, const char *colormap);    /* takes the array over */
+Layer *viewer_add_labels(Viewer *v, const char *name, Arr data, LabelColors colors);     /* takes the array over (converted to U8 / I32) */
+Layer *viewer_add_points(Viewer *v, const char *name, Symbol symbol);
+Layer *viewer_add_shapes(Viewer *v, const char *name);
+void viewer_point(Layer *l, double z, double y, double x, double size, Color c, const char *tip, const char *text);
+void viewer_shape(Layer *l, ShapeKind kind, double y0, double x0, double y1, double x1, Color edge, Color face, double width);
+void viewer_points_clear(Layer *l);
+void viewer_shapes_clear(Layer *l);
+Layer *viewer_find(Viewer *v, const char *name);
+void viewer_remove(Viewer *v, Layer *l);
+void viewer_move_after(Viewer *v, Layer *l, Layer *below);  /* l is drawn just above `below` */
+void viewer_take(Viewer *v, Viewer *from);                /* all layers of `from` replace those of v; `from` is freed */
+void viewer_changed(Viewer *v);                            /* a layer changed: draw the picture again */
+void viewer_select(Viewer *v, Layer *l);
+i32 viewer_label_at(const Layer *l, int z, int y, int x);
+/* replace the whole mask of a label layer (I32 or U8 values as the layer holds them); can be undone. Changes made
+   between viewer_group_begin and _end are undone together. */
+void viewer_group_begin(Viewer *v);
+void viewer_group_end(Viewer *v);
+void viewer_replace(Viewer *v, Layer *l, const void *values);
+void viewer_undo(Viewer *v);
+void viewer_redo(Viewer *v);
+void viewer_forget_undo(Viewer *v);
+void viewer_lines_clear(Viewer *v);                        /* removes the drawn lines (v->lines) */
+
+/* the parts of the window */
+void viewer_canvas(Viewer *v, Rect r);
+void viewer_dims(Viewer *v, Rect r);                       /* the z slider and "max projection" */
+void viewer_layer_list(Viewer *v, Rect r);
+void viewer_layer_controls(Viewer *v, Rect *col);          /* cut off the top of a column */
+void viewer_keys(Viewer *v);                               /* the shortcuts */
+#endif

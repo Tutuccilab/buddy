@@ -1,0 +1,962 @@
+/* app_review.c - the "Correct images" panel: Images | Buds | Layers.
+   Ports of the plugin's _reader.py (which files of an image folder become which layers, the display limits),
+   _review.py (open / save an image, previous / next), _bud_links.py (a line from each bud to its mother),
+   _bud_widget.py (apply the lines the user drew) and _layer_groups.py (show / hide groups of layers). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include "app.h"
+#include "imgproc.h"
+
+#define CELLS "DIC masks"
+#define BUDS "bud masks"
+#define LINKS "bud \xe2\x86\x92 mother links"
+#define DRAWN "draw bud \xe2\x86\x94 mother lines"
+static const char *const GROUPS[] = { "images", "raw", "filtered", "spots", "masks", "cellcycle" };
+static const char *const GROUP_TEXT[] = { "Images (DIC, DAPI)", "Raw channels", "Filtered channels", "Spots", "Masks + buds", "Cell-cycle phases" };
+
+static struct {
+    EngineImages images;
+    int current;                   /* index in images, -1: none open */
+    bool *saved;                   /* saved in this session */
+    char folder[2048], stem[300], title[400], status[1500], bud_status[1200];
+    bool status_bad, loading, max_project, started;
+    long saved_edits;
+    bool type_on[6];
+    struct { char name[48]; bool on; } channel[24];
+    int channels;
+} R;
+
+static void set_status(bool bad, const char *fmt, ...) PRINTF(2, 3);
+static void set_status(bool bad, const char *fmt, ...) {
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(R.status, sizeof R.status, fmt, a);
+    va_end(a);
+    R.status_bad = bad;
+    ui_refresh();
+}
+static void start_once(void) {
+    if (R.started) return;
+    R.started = true; R.current = -1; R.max_project = true;
+    for (int i = 0; i < 6; i++) R.type_on[i] = i != 1;          /* raw channels start hidden */
+    snprintf(R.status, sizeof R.status, "Choose a config file, or open one image folder.");
+}
+
+/* ================================================================================== layer groups */
+static int group_index(const Layer *l) {
+    for (int i = 0; i < 6; i++) if (str_eq(l->group, GROUPS[i])) return i;
+    /* a layer made in another way: guessed from its name */
+    char name[200];
+    snprintf(name, sizeof name, "%s", l->name);
+    for (char *p = name; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+    if (strstr(name, "cell cycle")) return 5;
+    if (strstr(name, "mask") || strstr(name, "bud") || strstr(name, "link") || strstr(name, "potential")) return 4;
+    if (strstr(name, "spots") || strstr(name, "dense regions") || strstr(name, "local maxima")) return 3;
+    if (strstr(name, "filtered")) return 2;
+    if (str_eq(name, "dic") || str_eq(name, "dapi")) return 0;
+    return l->kind == LAYER_IMAGE ? 1 : -1;
+}
+static int channel_index(const Layer *l) {
+    for (int i = 0; i < R.channels; i++) if (*l->channel && str_eq(R.channel[i].name, l->channel)) return i;
+    return -1;
+}
+static bool group_visible(const Layer *l) {
+    int g = group_index(l), c = channel_index(l);
+    return (g < 0 || R.type_on[g]) && (c < 0 || R.channel[c].on);
+}
+static void group_toggled(bool by_channel, int key, bool on) {
+    Viewer *v = A.viewer;
+    for (int i = 0; i < v->layers.n; i++) {
+        Layer *l = v->layers.v[i];
+        if ((by_channel ? channel_index(l) : group_index(l)) != key) continue;
+        if (!on) { if (l->wanted < 0) l->wanted = l->visible; l->visible = false; }
+        else if (group_visible(l)) { l->visible = l->wanted < 0 ? true : l->wanted; l->wanted = -1; }   /* as it was before hiding */
+    }
+    viewer_changed(v);
+}
+/* a layer arrives: in an unticked group it stays hidden for now */
+static void group_arrived(Layer *l) {
+    if (*l->channel && !str_eq(l->channel, "DAPI") && channel_index(l) < 0 && R.channels < COUNT(R.channel)) {
+        snprintf(R.channel[R.channels].name, sizeof R.channel[0].name, "%s", l->channel);
+        R.channel[R.channels++].on = true;
+    }
+    if (group_visible(l)) l->wanted = -1;
+    else { l->wanted = l->visible; l->visible = false; }
+}
+static void layers_tab(Rect r) {
+    Viewer *v = A.viewer;
+    Rect col = ui_scroll_begin("layers tab", r);
+    bool present[6] = {0}, any_channel = false;
+    for (int i = 0; i < v->layers.n; i++) { int g = group_index(v->layers.v[i]); if (g >= 0) present[g] = true; }
+    if (!v->layers.n) app_note(&col, "No layers yet - open an image first.", false);
+    else ui_heading(&col, "By type");
+    for (int g = 0; g < 6; g++) {
+        if (!present[g]) continue;
+        Rect row = cut_top(&col, ROW);
+        if (ui_check(row, GROUP_TEXT[g], &R.type_on[g], 0)) group_toggled(false, g, R.type_on[g]);
+    }
+    for (int c = 0; c < R.channels; c++) {
+        bool here = false;
+        for (int i = 0; i < v->layers.n; i++) if (channel_index(v->layers.v[i]) == c) here = true;
+        if (!here) continue;
+        if (!any_channel) { cut_top(&col, S(6)); ui_heading(&col, "By channel"); any_channel = true; }
+        Rect row = cut_top(&col, ROW);
+        ui_push_id("channel box", c);
+        if (ui_check(row, R.channel[c].name, &R.channel[c].on, 0)) group_toggled(true, c, R.channel[c].on);
+        ui_pop_id();
+    }
+    if (v->layers.n) {
+        cut_top(&col, S(10));
+        app_note(&col, "A group that is unticked stays hidden when the next image is opened. Single layers: the check boxes in the list on the left.", false);
+    }
+    ui_scroll_end(col);
+}
+
+/* ================================================================================== bud -> mother links */
+typedef struct { i32 label; int count; } Tally;
+typedef struct { Tally *v; int n, cap; } Tallies;
+static void tally(Tallies *t, i32 label) {
+    for (int i = 0; i < t->n; i++) if (t->v[i].label == label) { t->v[i].count++; return; }
+    Tally x = { label, 1 };
+    PUSH(*t, x);
+}
+static i32 most(const Tallies *t) {                           /* the most frequent label, the lowest of equals */
+    i32 best = 0;
+    int count = 0;
+    for (int i = 0; i < t->n; i++) if (t->v[i].count > count || (t->v[i].count == count && t->v[i].label < best)) { best = t->v[i].label; count = t->v[i].count; }
+    return best;
+}
+static const i32 *cells_of(Layer *l) { return l && l->kind == LAYER_LABELS && l->data.type == I32 && l->data.d == 1 ? l->data.p : NULL; }
+static const u8 *buds_of(Layer *l) { return l && l->kind == LAYER_LABELS && l->data.type == U8 && l->data.d == 1 ? l->data.p : NULL; }
+
+/* Redraw the links from the current cell and bud masks: a red line + dot from each mother to its bud, a white
+   circle around a bud without a mother. */
+static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
+    Layer *cl = viewer_find(v, CELLS), *bl = viewer_find(v, BUDS);
+    const i32 *cells = cells_of(cl);
+    const u8 *buds = buds_of(bl);
+    int pairs = 0, orphans = 0;
+    if (pairs_out) *pairs_out = 0;
+    if (orphans_out) *orphans_out = 0;
+    if (!cells || !buds || cl->data.h != bl->data.h || cl->data.w != bl->data.w) return;
+    int h = cl->data.h, w = cl->data.w;
+    size_t n = (size_t)h * (size_t)w;
+    Layer *links = viewer_find(v, LINKS);
+    if (!links) {
+        links = viewer_add_shapes(v, LINKS);
+        snprintf(links->group, sizeof links->group, "masks");
+        viewer_move_after(v, links, bl);
+        group_arrived(links);
+    }
+    viewer_shapes_clear(links);
+    i32 top = max_label(cells, n);
+    double *my = NEW(double, (size_t)top + 1), *mx = NEW(double, (size_t)top + 1);
+    int *mn = NEW(int, (size_t)top + 1);
+    i32 *key = NEW_RAW(i32, n), *cc = NEW(i32, n);
+    for (size_t i = 0; i < n; i++) {
+        bool bud = buds[i] == BUD;
+        key[i] = bud ? cells[i] + 1 : 0;
+        if (!bud && cells[i] > 0) { my[cells[i]] += (double)(i / (size_t)w); mx[cells[i]] += (double)(i % (size_t)w); mn[cells[i]]++; }
+    }
+    int count = label_parts(key, 1, h, w, false, cc);
+    typedef struct { double y, x; int n, y0, x0, y1, x1; Tallies under; } Bud;
+    Bud *b = NEW(Bud, (size_t)count + 1);
+    for (int k = 0; k <= count; k++) { b[k].y0 = h; b[k].x0 = w; }
+    for (size_t i = 0; i < n; i++) {
+        if (!cc[i]) continue;
+        Bud *q = &b[cc[i]];
+        int y = (int)(i / (size_t)w), x = (int)(i % (size_t)w);
+        q->y += y; q->x += x; q->n++;
+        q->y0 = MIN(q->y0, y); q->x0 = MIN(q->x0, x); q->y1 = MAX(q->y1, y + 1); q->x1 = MAX(q->x1, x + 1);
+        if (cells[i] > 0) tally(&q->under, cells[i]);
+    }
+    for (int k = 1; k <= count; k++) {
+        Bud *q = &b[k];
+        i32 mother = most(&q->under);
+        double by = q->y / q->n, bx = q->x / q->n;
+        if (mother && mn[mother]) {
+            viewer_shape(links, SHAPE_LINE, my[mother] / mn[mother], mx[mother] / mn[mother], by, bx, 0xffff0000, 0, 2);
+            viewer_shape(links, SHAPE_ELLIPSE, by - 3, bx - 3, by + 3, bx + 3, 0xffff0000, 0xffff0000, 2);
+            pairs++;
+        } else {
+            viewer_shape(links, SHAPE_ELLIPSE, q->y0 - 4, q->x0 - 4, q->y1 + 4, q->x1 + 4, 0xffffffff, 0, 2);
+            orphans++;
+        }
+        mem_free(q->under.v);
+    }
+    mem_free(my); mem_free(mx); mem_free(mn); mem_free(key); mem_free(cc); mem_free(b);
+    if (pairs_out) *pairs_out = pairs;
+    if (orphans_out) *orphans_out = orphans;
+}
+
+/* the yellow boxes around small cells are suggestions; redrawn only when that layer is there */
+static void update_potential_buds(Viewer *v, const i32 *cells, int h, int w) {
+    Layer *l = viewer_find(v, "potential buds");
+    if (!l) return;
+    viewer_shapes_clear(l);
+    Regions regions = region_props(cells, h, w, false);
+    double *areas = NEW(double, regions.n + 1);
+    for (int i = 0; i < regions.n; i++) areas[i] = regions.v[i].area;
+    double median = regions.n ? median_f64(areas, (size_t)regions.n) : 0;
+    for (int i = 0; i < regions.n; i++) {
+        Region *r = &regions.v[i];
+        if (r->area < 0.5 * median) viewer_shape(l, SHAPE_BOX, r->y0, r->x0, r->y1, r->x1, 0xffffff00, 0, 2);
+    }
+    mem_free(areas); mem_free(regions.v);
+}
+
+/* ================================================================================== apply the drawn lines */
+static i32 at_i32(const i32 *a, int h, int w, double y, double x) {
+    i64 yy = round_even(y), xx = round_even(x);
+    return yy >= 0 && yy < h && xx >= 0 && xx < w ? a[(size_t)yy * (size_t)w + (size_t)xx] : 0;
+}
+static int count_of(const i32 *a, size_t n, i32 label) { int c = 0; for (size_t i = 0; i < n; i++) c += a[i] == label; return c; }
+
+/* _bud_widget.apply_drawn_lines: see the text of the Buds tab for what a line does. Returns the summary. */
+static char *apply_drawn_lines(Viewer *v) {
+    Layer *cl = viewer_find(v, CELLS), *bl = viewer_find(v, BUDS), *lines = v->lines;
+    int pairs = 0, orphans = 0;
+    if (!cells_of(cl)) return str_dup("No labels layer named '" CELLS "'.");
+    if (!lines || !lines->shapes.n) {
+        update_links(v, &pairs, &orphans);
+        return str_fmt("No lines drawn. %d bud(s) linked to a mother, %d without mother.", pairs, orphans);
+    }
+    int h = cl->data.h, w = cl->data.w;
+    size_t n = (size_t)h * (size_t)w;
+    bool have_buds = buds_of(bl) && bl->data.h == h && bl->data.w == w;
+    i32 *dic = NEW_RAW(i32, n), *bud_cc = NEW(i32, n);
+    u8 *bud = NEW(u8, n), *is_bud = NEW(u8, n);
+    memcpy(dic, cl->data.p, sizeof(i32) * n);
+    if (have_buds) { memcpy(bud, bl->data.p, n); for (size_t i = 0; i < n; i++) is_bud[i] = bud[i] == BUD; label_mask(is_bud, 1, h, w, false, bud_cc); }
+    int merged = 0, created = 0, moved = 0, linked_before = 0;
+    Buf problems = {0};
+    for (int k = 0; k < lines->shapes.n; k++) {
+        VShape *s = &lines->shapes.v[k];
+        double ey[2] = { s->y0, s->y1 }, ex[2] = { s->x0, s->x1 };
+        i32 on_bud[2], on_cell[2];
+        for (int e = 0; e < 2; e++) { on_bud[e] = at_i32(bud_cc, h, w, ey[e], ex[e]); on_cell[e] = at_i32(dic, h, w, ey[e], ex[e]); }
+        if ((on_bud[0] > 0) != (on_bud[1] > 0)) {
+            /* one end on a painted bud (the bud), the other end on the mother */
+            int e = on_bud[0] > 0 ? 0 : 1;
+            i32 mother = on_cell[1 - e], region = on_bud[e];
+            if (!mother) { buf_fmt(&problems, "\nline %d: the mother end is not on a cell", k + 1); continue; }
+            bool changed = false, did_move = false;
+            /* the bud's own cells (any cell lying mostly, > 50 %, under the painted bud) are merged into the mother */
+            Tallies under = {0};
+            for (size_t i = 0; i < n; i++) if (bud_cc[i] == region) tally(&under, dic[i]);
+            struct { i32 *v; int n, cap; } own = {0};
+            for (int i = 0; i < under.n; i++) if (under.v[i].count > 0.5 * count_of(dic, n, under.v[i].label)) PUSH(own, under.v[i].label);
+            bool old_is_own = false;
+            i32 old = on_cell[e];
+            for (int i = 0; i < own.n; i++) {
+                if (own.v[i] == old) old_is_own = true;
+                if (own.v[i] == 0 || own.v[i] == mother) continue;
+                for (size_t q = 0; q < n; q++) if (dic[q] == own.v[i]) dic[q] = mother;
+                changed = true;
+            }
+            /* the bud belongs to another cell already (a mother with this bud): cut the painted bud out of that cell and
+               give it to the mother at the other end of the line */
+            if (old != 0 && old != mother && !old_is_own)
+                for (size_t q = 0; q < n; q++) if (bud_cc[q] == region && dic[q] == old) { dic[q] = mother; changed = did_move = true; }
+            /* painted pixels outside any cell become part of the mother */
+            for (size_t q = 0; q < n; q++) if (bud_cc[q] == region && dic[q] == 0) { dic[q] = mother; changed = true; }
+            /* paint that spilled onto other cells is not part of this bud: give it back to those cells */
+            if (have_buds) {
+                Tallies rest = {0};
+                for (size_t q = 0; q < n; q++) if (bud_cc[q] == region && dic[q] != 0 && dic[q] != mother) tally(&rest, dic[q]);
+                for (int i = 0; i < rest.n; i++) {
+                    i32 lab = rest.v[i].label;
+                    bool has_mother = false;
+                    for (size_t q = 0; q < n && !has_mother; q++) has_mother = dic[q] == lab && bud_cc[q] != region && bud[q] == BUD_MOTHER;
+                    for (size_t q = 0; q < n; q++) if (bud_cc[q] == region && dic[q] == lab) bud[q] = has_mother ? BUD_MOTHER : BUD_BACKGROUND;
+                }
+                mem_free(rest.v);
+            }
+            if (did_move) moved++; else if (changed) created++; else linked_before++;
+            mem_free(under.v); mem_free(own.v);
+        } else if (!on_bud[0] && !on_bud[1] && on_cell[0] > 0 && on_cell[1] > 0 && on_cell[0] != on_cell[1]) {
+            /* both ends on cells, no painted bud: the smaller cell is the bud, merged into the larger */
+            i32 a = on_cell[0], b = on_cell[1];
+            bool a_bud = count_of(dic, n, a) <= count_of(dic, n, b);
+            i32 small = a_bud ? a : b, mother = a_bud ? b : a;
+            for (size_t q = 0; q < n; q++) if (dic[q] == small) { dic[q] = mother; if (have_buds) bud[q] = BUD; }
+            merged++;
+        } else if (on_bud[0] > 0 && on_bud[1] > 0) buf_fmt(&problems, "\nline %d: both ends are on a painted bud - end one line on the mother", k + 1);
+        else buf_fmt(&problems, "\nline %d: needs one end on the bud (painted, or its own cell) and one on the mother", k + 1);
+    }
+    viewer_group_begin(v);
+    viewer_replace(v, cl, dic);
+    if (have_buds) viewer_replace(v, bl, bud);
+    viewer_group_end(v);
+    viewer_lines_clear(v);
+    v->edits++;
+    update_potential_buds(v, dic, h, w);
+    update_links(v, &pairs, &orphans);
+    Buf t = {0};
+    buf_fmt(&t, "Merged %d cell(s), added %d painted bud(s)", merged, created);
+    if (moved) buf_fmt(&t, ", moved %d bud(s) to another mother", moved);
+    if (linked_before) buf_fmt(&t, ", %d already linked", linked_before);
+    buf_fmt(&t, ". %d bud(s) linked, %d without mother.%s", pairs, orphans, problems.v ? problems.v : "");
+    mem_free(dic); mem_free(bud_cc); mem_free(bud); mem_free(is_bud); mem_free(problems.v);
+    return t.v;
+}
+
+/* ================================================================================== reading an image folder */
+static const double DISPLAY_LOW[2][2] = { { 99, 97 }, { 99, 90 } };      /* raw, filtered: z-stack, 2D */
+#define SPOT_PERCENTILE 75
+static const double NO_SPOTS_HIGH[2] = { 99.99, 99.9 };
+
+/* _reader.display_limits: the fluorescence channels open so the spots stand out and the background is dark.
+   low: a high percentile of the image; high: the brightness of the detected spots (or a very high percentile). */
+static bool display_limits(Arr a, const char *group, const char *spots_file, double shown[2], double full[2]) {
+    int which = str_eq(group, "raw") ? 0 : str_eq(group, "filtered") ? 1 : -1;
+    size_t count = arr_count(a);
+    if (which < 0 || !count) return false;
+    bool stack = a.d > 1;
+    int ndim = stack ? 3 : 2;
+    double mn = 1e300, mx = -1e300;
+    for (size_t i = 0; i < count; i++) { double v = arr_get(a, i); if (v < mn) mn = v; if (v > mx) mx = v; }
+    if (!(mx > mn)) return false;
+    int step = (int)MAX(1, round_even(pow((double)count / 2e6, 1.0 / ndim)));                  /* ~2 million pixels are enough */
+    struct { double *v; int n, cap; } sample = {0};
+    for (int z = 0; z < a.d; z += stack ? step : 1) for (int y = 0; y < a.h; y += step) for (int x = 0; x < a.w; x += step)
+        PUSH(sample, arr_get(a, ((size_t)z * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x));
+    double low = quantile_f64(sample.v, (size_t)sample.n, DISPLAY_LOW[which][stack ? 0 : 1] / 100), high = 0;
+    bool have_high = false;
+    if (spots_file && file_exists(spots_file)) {
+        Table spots = npy_read(spots_file);
+        if (spots.n && spots.cols >= 3) {
+            double *values = NEW(double, spots.n);
+            for (int i = 0; i < spots.n; i++) {
+                i64 z = CLAMP(spots.v[(size_t)i * (size_t)spots.cols], 0, a.d - 1), y = CLAMP(spots.v[(size_t)i * (size_t)spots.cols + 1], 0, a.h - 1),
+                    x = CLAMP(spots.v[(size_t)i * (size_t)spots.cols + 2], 0, a.w - 1);
+                values[i] = arr_get(a, ((size_t)(stack ? z : 0) * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x);
+            }
+            high = quantile_f64(values, (size_t)spots.n, SPOT_PERCENTILE / 100.0);
+            have_high = true;
+            mem_free(values);
+        }
+        mem_free(spots.v);
+    }
+    if (!have_high || !(high > low)) high = quantile_f64(sample.v, (size_t)sample.n, NO_SPOTS_HIGH[stack ? 0 : 1] / 100);
+    mem_free(sample.v);
+    low = MAX(low, mn);
+    high = MIN(MAX(high, low + 1), mx);
+    shown[0] = low; shown[1] = high; full[0] = mn; full[1] = mx;
+    return true;
+}
+static void apply_limits(Layer *l, const char *group, const char *spots_file) {
+    double shown[2], full[2];
+    if (display_limits(l->data, group, spots_file, shown, full)) {
+        l->range_lo = full[0]; l->range_hi = full[1];
+        l->lo = l->auto_lo = shown[0]; l->hi = l->auto_hi = shown[1];
+    }
+}
+
+/* A z-stack as its maximum projection, from projections/<name>_max.tif (written by buddy, or made here the first time
+   and saved for the next). Remade when the stack is newer than the saved projection. */
+static Arr read_projection(const char *file) {
+    TiffInfo info = tiff_info(file);
+    if (info.planes <= 1) return tiff_read(file);
+    char *dir = path_dir(file), *stem = path_stem(file), *folder = path_join(dir, "projections"), *name = str_fmt("%s_max.tif", stem);
+    char *cache = path_join(folder, name);
+    Arr out;
+    if (file_exists(cache) && plat_file_time(cache) >= plat_file_time(file)) out = tiff_read(cache);
+    else {
+        out = tiff_read_max(file);
+        Guard g;
+        if (TRY(&g)) { make_dirs(folder); tiff_write(cache, out, NULL); guard_ok(&g); }      /* a folder that cannot be written: just not saved */
+    }
+    mem_free(dir); mem_free(stem); mem_free(folder); mem_free(name); mem_free(cache);
+    return out;
+}
+
+typedef struct {
+    char folder[2048], stem[300];
+    int index;
+    bool max_project;
+    Viewer *nv;                    /* the layers, made in the background */
+    char summary[1200];
+} Load;
+
+static char *in_folder(const char *folder, const char *name) { return path_join(folder, name); }
+static const char *prefer(const char *folder, const char *const *names, int n, char **path) {
+    for (int i = 0; i < n; i++) {
+        char *p = in_folder(folder, names[i]);
+        if (file_exists(p) || i == n - 1) { *path = p; return names[i]; }
+        mem_free(p);
+    }
+    return NULL;
+}
+static Layer *add_image(Load *L, const char *file, const char *name, const char *colormap, const char *group, const char *channel, bool visible) {
+    if (!file_exists(file)) return NULL;
+    check_cancel();
+    Arr data = L->max_project ? read_projection(file) : tiff_read(file);
+    Layer *l = viewer_add_image(L->nv, name, data, colormap);
+    snprintf(l->group, sizeof l->group, "%s", group);
+    if (channel) snprintf(l->channel, sizeof l->channel, "%s", channel);
+    l->visible = visible;
+    char *spots = channel ? str_fmt("%s/%s_spots.npy", L->folder, channel) : NULL;
+    apply_limits(l, group, spots);
+    mem_free(spots);
+    return l;
+}
+static Layer *add_labels(Load *L, Arr data, const char *name, LabelColors colors, bool visible, double opacity, Blend blend) {
+    PType type = data.type;
+    if (data.d != 1) { Arr one = max_project(data); arr_free(&data); data = one; }
+    if (colors == COLORS_BUDS && data.type != U8) { Arr c = arr_to(data, U8); arr_free(&data); data = c; }
+    if (colors != COLORS_BUDS && data.type != I32) { Arr c = arr_to(data, I32); arr_free(&data); data = c; }
+    Layer *l = viewer_add_labels(L->nv, name, data, colors);
+    l->file_type = type;
+    snprintf(l->group, sizeof l->group, "masks");
+    l->visible = visible; l->opacity = opacity; l->blend = blend; l->editable = true;
+    return l;
+}
+static void add_spots(Load *L, const char *file, const char *name, const char *channel, const Layer *cells, bool by_label, Color fixed) {
+    if (!file_exists(file)) return;
+    Table t = npy_read(file);
+    if (t.cols != 3 && t.cols != 5 && t.cols != 6) fail("%s: unexpected number of columns (%d)", path_name(file), t.cols);
+    Layer *l = viewer_add_points(L->nv, name, SYM_DISC);
+    snprintf(l->group, sizeof l->group, "spots");
+    snprintf(l->channel, sizeof l->channel, "%s", channel);
+    l->opacity = 0.5 + 0.3;                                     /* thin rings on a dark image: a little more than napari's 0.5 */
+    l->has_z = !L->max_project;
+    for (int i = 0; i < t.n; i++) {
+        const i64 *row = t.v + (size_t)i * (size_t)t.cols;
+        Color c = fixed;
+        if (by_label) {
+            i32 label = t.cols == 6 ? (i32)row[5] : cells ? viewer_label_at(cells, 0, (int)row[1], (int)row[2]) : -1;
+            c = label > 0 ? viewer_label_color(label) : 0xffff3030;      /* red: not in a cell (or no cell masks) */
+        }
+        viewer_point(l, (double)row[0], (double)row[1], (double)row[2], 10, c, NULL, NULL);
+    }
+    mem_free(t.v);
+}
+static Color flag_colour(const char *flag) {
+    static const struct { const char *flag; Color c; } known[] = {
+        { "close call", 0xffff0000 }, { "bud without mother", 0xffffa500 }, { "weak pair", 0xffffff00 }, { "possible missed bud", 0xffffff00 },
+        { "late-M pair?", 0xffff00ff }, { "high ASH1/CLB2, no bud", 0xff00ff00 } };
+    for (int i = 0; i < COUNT(known); i++) if (str_eq(flag, known[i].flag)) return known[i].c;
+    return 0xffffffff;
+}
+/* "3 close call, 1 weak pair": how often each flag occurs, the most frequent first */
+static void flag_counts(Buf *b, const Csv *c) {
+    int col = csv_col(c, "flag");
+    struct { const char *flag; int n; } seen[32];
+    int kinds = 0;
+    for (int r = 0; col >= 0 && r < c->rows; r++) {
+        int k = 0;
+        while (k < kinds && !str_eq(seen[k].flag, c->cell[r][col])) k++;
+        if (k == kinds) { if (kinds == COUNT(seen)) continue; seen[kinds].flag = c->cell[r][col]; seen[kinds++].n = 0; }
+        seen[k].n++;
+    }
+    for (int done = 0; done < kinds; done++) {
+        int best = -1;
+        for (int k = 0; k < kinds; k++) if (seen[k].n > 0 && (best < 0 || seen[k].n > seen[best].n)) best = k;
+        if (best < 0) break;
+        buf_fmt(b, "%s%d %s", done ? ", " : "", seen[best].n, seen[best].flag);
+        seen[best].n = -1;
+    }
+    if (!kinds) buf_str(b, "none");
+}
+
+/* All layers of one image, grouped and ordered from the bottom up (read_smfish_json + _open of the plugin). */
+static void load_image(void *ctx) {
+    Load *L = ctx;
+    Viewer *nv = L->nv = viewer_new();
+    const char *folder = L->folder;
+    char *json = in_folder(folder, "img.json");
+    if (!file_exists(json)) fail("%s has no img.json: it is not an image folder of buddy, or step 1 (read) has not run for it yet.", folder);
+    Json *img = json_load(json);
+    const Json *results = json_get(img, "results");
+    /* the cell masks: the hand-corrected copy, else the aligned copy, else the segmentation */
+    static const char *const cell_files[] = { "corrected/DIC_corrected_masks.tif", "aligned_DIC_masks.tif", "DIC_masks_pp.tif" };
+    static const char *const dic_files[] = { "aligned_DIC.tif", "DIC.tif" };
+    static const char *const dapi_files[] = { "corrected/DAPI_corrected_masks.tif", "DAPI_masks.tif" };
+    char *path;
+    /* images */
+    prefer(folder, dic_files, 2, &path);
+    add_image(L, path, "DIC", "gray", "images", NULL, true);
+    path = in_folder(folder, "DAPI.tif");
+    add_image(L, path, "DAPI", "blue", "images", NULL, true);
+    /* a fluorescence channel has a "colormap" in its results entry (other keys, such as "alignment", are skipped) */
+    StrList channels = {0};
+    for (int i = 0; results && results->type == J_DICT && i < results->n; i++)
+        if (results->v[i]->type == J_DICT && json_get(results->v[i], "colormap")) PUSH(channels, results->keys[i]);
+    for (int i = 0; i < channels.n; i++) {
+        const char *ch = channels.v[i];
+        path = str_fmt("%s/%s.tif", folder, ch);
+        add_image(L, path, ch, json_text(json_get(json_get(results, ch), "colormap"), "gray"), "raw", ch, false);
+    }
+    for (int i = 0; i < channels.n; i++) {
+        const char *ch = channels.v[i];
+        path = str_fmt("%s/%s_filtered.tif", folder, ch);
+        char *name = str_fmt("%s background filtered", ch);
+        add_image(L, path, name, json_text(json_get(json_get(results, ch), "colormap"), "gray"), "filtered", ch, true);
+    }
+    /* the masks are read before the spots (spots are coloured by the cell they are in), but added after them */
+    prefer(folder, cell_files, 3, &path);
+    Arr cell_mask = {0};
+    if (file_exists(path)) cell_mask = tiff_read(path);
+    PType cell_type = cell_mask.type;
+    if (cell_mask.p && cell_mask.d != 1) { Arr one = max_project(cell_mask); cell_mask = one; }
+    if (cell_mask.p && cell_mask.type != I32) cell_mask = arr_to(cell_mask, I32);
+    Layer probe = { .kind = LAYER_LABELS, .data = cell_mask };
+    for (int i = 0; i < channels.n; i++) {
+        const char *ch = channels.v[i];
+        const Json *thr = json_get(json_get(results, ch), "threshold");
+        Buf name = {0};
+        buf_fmt(&name, "%s spots detected thr=", ch);
+        if (thr) json_python(&name, thr); else buf_str(&name, "0");
+        path = str_fmt("%s/%s_spots.npy", folder, ch);
+        add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, true, 0);
+        path = str_fmt("%s/%s_decomposed_spots.npy", folder, ch);
+        char *dname = str_fmt("%s decomposed spots", ch);
+        add_spots(L, path, dname, ch, NULL, false, viewer_colormap_color(viewer_colormap(json_text(json_get(json_get(results, ch), "colormap"), "gray"))));
+    }
+    Layer *cells = NULL;
+    if (cell_mask.p) { cells = add_labels(L, cell_mask, CELLS, COLORS_RANDOM, true, 0.2, BLEND_ADDITIVE); cells->file_type = cell_type; }
+    prefer(folder, dapi_files, 2, &path);
+    if (file_exists(path)) add_labels(L, tiff_read(path), "DAPI masks", COLORS_RANDOM, false, 0.2, BLEND_ADDITIVE);
+    /* buds: the masks, and boxes around the cells the bud model was unsure about / the unbudded cells with high ASH1/CLB2 */
+    char *bud_file = in_folder(folder, "corrected/bud_corrected_masks.tif");
+    Layer *buds = NULL;
+    if (file_exists(bud_file)) buds = add_labels(L, tiff_read(bud_file), BUDS, COLORS_BUDS, true, 0.7, BLEND_TRANSLUCENT);
+    static const char *const flag_files[] = { "bud_flags.csv", "cell_flags.csv" };
+    Layer *boxes = NULL;
+    Buf summary = {0}, high = {0};
+    bool bud_flags = false;
+    for (int f = 0; f < 2; f++) {
+        path = in_folder(folder, flag_files[f]);
+        if (!file_exists(path)) continue;
+        Csv c = csv_read(path);
+        if (f == 0) bud_flags = true;
+        int cf = csv_col(&c, "flag"), cr = csv_col(&c, "reason"), cl = csv_col(&c, "label");
+        int y0 = csv_col(&c, "y0"), x0 = csv_col(&c, "x0"), y1 = csv_col(&c, "y1"), x1 = csv_col(&c, "x1");
+        if (f == 0 && buds) { buf_str(&summary, "bud model result loaded; cells to check: "); flag_counts(&summary, &c); }
+        if (f == 1 && c.rows) { buf_str(&high, "; high ASH1/CLB2: "); flag_counts(&high, &c); }
+        if (cf < 0 || y0 < 0 || x0 < 0 || y1 < 0 || x1 < 0) continue;
+        for (int r = 0; r < c.rows; r++) {
+            if (!boxes) { boxes = viewer_add_points(nv, "check these buds", SYM_SQUARE); snprintf(boxes->group, sizeof boxes->group, "masks"); }
+            double ya = csv_num(&c, r, y0, 0), xa = csv_num(&c, r, x0, 0), yb = csv_num(&c, r, y1, 0), xb = csv_num(&c, r, x1, 0);
+            char *tip = str_fmt("%s\n%s%s%s", c.cell[r][cf], cr >= 0 ? c.cell[r][cr] : "", cl >= 0 ? "\ncell " : "", cl >= 0 ? c.cell[r][cl] : "");
+            viewer_point(boxes, 0, (ya + yb) / 2, (xa + xb) / 2, MAX(yb - ya, xb - xa) + 10, flag_colour(c.cell[r][cf]), tip, NULL);
+        }
+    }
+    if (!(buds && bud_flags)) {
+        /* no bud model output: pre-mark small cells as buds and circle the cells that are not round */
+        summary.n = 0;
+        if (summary.v) summary.v[0] = 0;
+        if (cells) {
+            int h = cells->data.h, w = cells->data.w;
+            Arr seed = arr_new(U8, 1, h, w);
+            const u8 *earlier = buds && buds->data.h == h && buds->data.w == w ? buds->data.p : NULL;      /* keep buds annotated earlier */
+            EngineBoxes small = {0}, odd = {0};
+            engine_seed_buds(cells->data.p, h, w, earlier, seed.p, &small, &odd);
+            PType was = buds ? buds->file_type : U8;
+            if (buds) viewer_remove(nv, buds);
+            buds = add_labels(L, seed, BUDS, COLORS_BUDS, true, 0.7, BLEND_TRANSLUCENT);
+            buds->file_type = was;
+            if (boxes) viewer_move_after(nv, boxes, buds);
+            if (small.n) {
+                Layer *l = viewer_add_shapes(nv, "potential buds");
+                snprintf(l->group, sizeof l->group, "masks");
+                for (int i = 0; i < small.n; i++) viewer_shape(l, SHAPE_BOX, small.v[i].y0, small.v[i].x0, small.v[i].y1, small.v[i].x1, 0xffffff00, 0, 2);
+            }
+            if (odd.n) {
+                Layer *l = viewer_add_shapes(nv, "potentially budded");
+                snprintf(l->group, sizeof l->group, "masks");
+                for (int i = 0; i < odd.n; i++) viewer_shape(l, SHAPE_ELLIPSE, odd.v[i].y0, odd.v[i].x0, odd.v[i].y1, odd.v[i].x1, 0xff00ffff, 0, 2);
+            }
+            buf_fmt(&summary, "NO BUD MODEL OUTPUT (step 3 has not run for this image): %d small cell(s) pre-marked as bud by the old size rule (yellow, not a prediction), "
+                    "%d non-round cell(s) circled (cyan)", small.n, odd.n);
+        } else buf_str(&summary, "No cell masks yet (step 2 has not run for this image): nothing to correct.");
+    }
+    if (high.v) buf_str(&summary, high.v);
+    /* cell-cycle phases: S, G2 or M written on the cell */
+    path = in_folder(folder, "cell_cycle.csv");
+    if (cells && file_exists(path)) {
+        Csv c = csv_read(path);
+        int cid = csv_col(&c, "image_cell_id"), cp = csv_col(&c, "cell_cycle_phase"), cw = csv_col(&c, "why");
+        Layer *l = NULL;
+        if (cid >= 0 && cp >= 0) {
+            int h = cells->data.h, w = cells->data.w;
+            size_t n = (size_t)h * (size_t)w;
+            const i32 *m = cells->data.p;
+            i32 top = max_label(m, n);
+            double *sy = NEW(double, (size_t)top + 1), *sx = NEW(double, (size_t)top + 1);
+            int *sn = NEW(int, (size_t)top + 1);
+            for (size_t i = 0; i < n; i++) if (m[i] > 0) { sy[m[i]] += (double)(i / (size_t)w); sx[m[i]] += (double)(i % (size_t)w); sn[m[i]]++; }
+            for (int r = 0; r < c.rows; r++) {
+                const char *phase = c.cell[r][cp];
+                if (!str_eq(phase, "S") && !str_eq(phase, "G2") && !str_eq(phase, "M")) continue;
+                int id = (int)csv_num(&c, r, cid, 0);
+                if (id <= 0 || id > top || !sn[id]) continue;                     /* a cell that is not in the mask */
+                if (!l) { l = viewer_add_points(nv, "cell cycle", SYM_TEXT); snprintf(l->group, sizeof l->group, "cellcycle"); }
+                char *tip = str_fmt("%s: %s\ncell %d", phase, cw >= 0 ? c.cell[r][cw] : "", id);
+                viewer_point(l, 0, sy[id] / sn[id], sx[id] / sn[id], 1, 0xffffffff, tip, phase);
+            }
+        }
+    }
+    snprintf(L->summary, sizeof L->summary, "%s", summary.v ? summary.v : "");
+}
+
+static void review_pick_folder(void);
+static void loaded(void *ctx, const char *error) {
+    Load *L = ctx;
+    Viewer *v = A.viewer, *nv = L->nv;
+    R.loading = false;
+    if (error) {
+        set_status(true, "%s could not be opened: %.900s", L->stem, error);
+        app_error("The image could not be opened", error);
+        free(L);
+        return;
+    }
+    /* layers that were there already keep the visibility the user chose; new ones follow the group check boxes */
+    for (int i = 0; i < nv->layers.n; i++) {
+        Layer *l = nv->layers.v[i], *old = viewer_find(v, l->name);
+        if (old && old->kind == l->kind && str_eq(old->group, l->group)) { l->visible = old->visible; l->wanted = old->wanted; }
+        else group_arrived(l);
+        if (old && old->kind == LAYER_LABELS && l->kind == LAYER_LABELS) { l->contour = old->contour; l->brush = old->brush; l->opacity = old->opacity; }
+    }
+    viewer_take(v, nv);
+    int pairs, orphans;
+    update_links(v, &pairs, &orphans);
+    Layer *buds = viewer_find(v, BUDS);
+    if (buds) { buds->selected = BUD; viewer_select(v, buds); v->tool = TOOL_PAINT; }
+    v->edits = 0;
+    R.saved_edits = 0;
+    R.current = L->index;
+    snprintf(R.folder, sizeof R.folder, "%s", L->folder);
+    snprintf(R.stem, sizeof R.stem, "%s", L->stem);
+    if (R.images.n > 1 || L->index >= 0) snprintf(R.title, sizeof R.title, "image %d/%d: %s", L->index + 1, R.images.n, L->stem);
+    else snprintf(R.title, sizeof R.title, "%s", L->stem);
+    set_status(false, "%s", L->summary);
+    snprintf(R.bud_status, sizeof R.bud_status, "%d bud(s) linked to a mother, %d without mother.", pairs, orphans);
+    char *title = str_fmt("%s - buddy", L->stem);
+    plat_title(title);
+    mem_free(title);
+    free(L);
+}
+static void start_load(const char *folder, const char *stem, int index) {
+    if (R.loading || A.jobs) { set_status(true, "The program is busy (%s) - try again when it is done.", A.status); return; }
+    Load *L = calloc(1, sizeof *L);
+    snprintf(L->folder, sizeof L->folder, "%s", folder);
+    snprintf(L->stem, sizeof L->stem, "%s", stem);
+    L->index = index; L->max_project = R.max_project;
+    R.loading = true;
+    char *what = str_fmt("Opening %s\xe2\x80\xa6", stem);
+    app_job(what, load_image, loaded, L);
+    mem_free(what);
+}
+static void open_now(void *ctx) {
+    int i = (int)(intptr_t)ctx;
+    if (i < 0 || i >= R.images.n) return;
+    EngineImage *im = &R.images.v[i];
+    if (im->stage == STAGE_NONE) { set_status(true, "%s has not been processed yet: run steps 1-3 of the buddy pipeline first.", im->stem); return; }
+    start_load(im->folder, im->stem, i);
+}
+static void open_index(int i) { app_leave_image(open_now, (void *)(intptr_t)i); }
+/* Read the open image again, for example after the projection option changed */
+static void reopen_now(void *ctx) {
+    (void)ctx;
+    if (R.folder[0]) start_load(R.folder, R.stem, R.current);
+}
+
+static void list_images(const char *select_folder) {
+    Guard g;
+    EngineImages list = {0};
+    if (TRY(&g)) {
+        list = engine_list_images(file_exists(A.cfg_file) && !dir_exists(A.cfg_file) ? A.cfg_file : NULL, A.inputdir, A.outputdir);
+        guard_ok(&g);
+    } else { set_status(true, "%.900s", g.message); return; }
+    engine_images_free(&R.images);
+    mem_free(R.saved);
+    R.images = list;
+    R.saved = NEW(bool, list.n + 1);
+    R.current = -1;
+    for (int i = 0; select_folder && i < list.n; i++) {
+        char *a = path_full(list.v[i].folder), *b = path_full(select_folder);
+        if (str_eq(a, b)) R.current = i;
+        mem_free(a); mem_free(b);
+    }
+}
+static void open_experiment_now(void *ctx) {
+    (void)ctx;
+    if (!A.outputdir[0] && !A.inputdir[0]) { set_status(true, "Choose a config file first (or the output folder)."); return; }
+    list_images(NULL);
+    if (!R.images.n) { set_status(true, "No images found in %s", A.inputdir[0] ? A.inputdir : A.outputdir); return; }
+    int processed = 0, first = -1;
+    for (int i = 0; i < R.images.n; i++) if (R.images.v[i].stage != STAGE_NONE) { processed++; if (first < 0) first = i; }
+    set_status(false, "%d image(s), %d processed", R.images.n, processed);
+    if (first >= 0) open_now((void *)(intptr_t)first);
+    else set_status(true, "%d image(s) found, none processed yet: run steps 1-3 of the buddy pipeline first.", R.images.n);
+}
+void review_open_experiment(void) { start_once(); app_leave_image(open_experiment_now, NULL); }
+
+static char pending_folder[2048];
+static void open_folder_now(void *ctx) {
+    (void)ctx;
+    char *full = path_full(pending_folder), *parent = path_dir(full);
+    char *json = path_join(full, "img.json");
+    if (!file_exists(json) && dir_exists(full)) {
+        /* not an image folder: perhaps an output folder with image folders in it */
+        snprintf(A.outputdir, sizeof A.outputdir, "%s", full);
+        A.inputdir[0] = 0;
+        open_experiment_now(NULL);
+    } else {
+        snprintf(A.outputdir, sizeof A.outputdir, "%s", parent);
+        list_images(full);
+        int index = R.current;
+        R.current = -1;
+        start_load(full, path_name(full), index);
+    }
+    mem_free(full); mem_free(parent); mem_free(json);
+}
+void review_open_folder(const char *folder) {
+    start_once();
+    A.panel = 2;
+    snprintf(pending_folder, sizeof pending_folder, "%s", folder);
+    app_leave_image(open_folder_now, NULL);
+}
+
+/* ================================================================================== saving */
+bool review_unsaved(void) { return R.folder[0] && A.viewer->layers.n && A.viewer->edits != R.saved_edits; }
+
+static void write_mask(const char *folder, const char *name, const Layer *l) {
+    char *path = path_join(folder, name);
+    Arr a = l->data;
+    if (a.type != l->file_type) {
+        Arr c = arr_to(a, l->file_type);
+        tiff_write(path, c, NULL);
+        arr_free(&c);
+    } else tiff_write(path, a, NULL);
+    mem_free(path);
+}
+/* _review._save: links newly painted buds to their mothers, redraws the links and saves the corrected masks */
+static bool save_now(void) {
+    Viewer *v = A.viewer;
+    Layer *cl = viewer_find(v, CELLS), *bl = viewer_find(v, BUDS), *dl = viewer_find(v, "DAPI masks");
+    if (!R.folder[0] || !cells_of(cl) || !buds_of(bl)) { set_status(true, "Nothing to save: open an image with cell masks first."); return false; }
+    double tic = now();
+    char *applied = NULL;
+    if (v->lines && v->lines->shapes.n) {                       /* lines drawn but not applied */
+        char *text = apply_drawn_lines(v);
+        char *dot = strstr(text, ". ");
+        if (dot) *dot = 0;
+        applied = str_fmt(" - drawn lines applied: %s", text);
+        mem_free(text);
+    }
+    int h = cl->data.h, w = cl->data.w, pairs = 0, orphans = 0;
+    volatile int newly = 0;
+    size_t n = (size_t)h * (size_t)w;
+    Guard g;
+    i32 *volatile merged = NULL;
+    volatile bool ok = false;
+    if (TRY(&g)) {
+        merged = NEW_RAW(i32, n);
+        memcpy(merged, cl->data.p, sizeof(i32) * n);
+        newly = engine_link_buds(merged, bl->data.p, h, w);
+        guard_ok(&g);
+        ok = true;
+    } else app_error("The corrections could not be saved", g.message);
+    if (!ok) { mem_free(applied); return false; }
+    viewer_replace(v, cl, merged);
+    mem_free(merged);
+    update_links(v, &pairs, &orphans);
+    ok = false;
+    if (TRY(&g)) {
+        char *corrected = path_join(R.folder, "corrected");
+        make_dirs(corrected);
+        write_mask(corrected, "DIC_corrected_masks.tif", cl);
+        write_mask(corrected, "bud_corrected_masks.tif", bl);
+        if (dl) write_mask(corrected, "DAPI_corrected_masks.tif", dl);
+        mem_free(corrected);
+        guard_ok(&g);
+        ok = true;
+    } else { set_status(true, "Not saved: %.900s", g.message); app_error("The corrected masks could not be saved", g.message); }
+    if (!ok) { mem_free(applied); return false; }
+    R.saved_edits = v->edits;
+    if (R.current >= 0 && R.current < R.images.n) { R.saved[R.current] = true; R.images.v[R.current].corrected = true; }
+    set_status(false, "saved corrected masks for %s - %d bud(s) linked to a mother (%d newly linked), %d without mother%s%s - saved in %.1f s",
+               R.stem, pairs, (int)newly, orphans, orphans ? " - see the white circles" : "", applied ? applied : "", now() - tic);
+    snprintf(R.bud_status, sizeof R.bud_status, "%d bud(s) linked to a mother, %d without mother.", pairs, orphans);
+    log_line("%s", R.status);
+    mem_free(applied);
+    return true;
+}
+void review_save(void (*then)(void *ctx), void *ctx) { if (save_now() && then) then(ctx); }
+
+/* ================================================================================== the panel */
+static void new_line_layer(void) {
+    Viewer *v = A.viewer;
+    if (!v->layers.n) return;
+    if (!v->lines) {
+        Layer *l = viewer_add_shapes(v, DRAWN);
+        snprintf(l->group, sizeof l->group, "masks");
+        v->lines = l;
+    }
+    v->lines->visible = true;
+    v->tool = TOOL_LINE;
+    snprintf(R.bud_status, sizeof R.bud_status, "Draw a line from each bud to its mother, then Apply.");
+}
+static void apply_links(void) {
+    if (!A.viewer->layers.n) return;
+    char *text = apply_drawn_lines(A.viewer);
+    snprintf(R.bud_status, sizeof R.bud_status, "%s", text);
+    mem_free(text);
+    if (A.viewer->tool == TOOL_LINE) A.viewer->tool = TOOL_PAN;
+}
+void review_keys(void) {
+    start_once();
+    if (ui_key('S', MOD_CTRL) && !R.loading) save_now();
+    if (ui_key('L', 0)) new_line_layer();
+}
+
+static void images_tab(Rect r) {
+    Viewer *v = A.viewer;
+    bool busy = R.loading || pipeline_running();
+    Rect col = r;
+    if (app_path_row(&col, "config file", A.cfg_file, sizeof A.cfg_file, PICK_OPEN, ".json", "Choose a config file")) {
+        app_set_config(A.cfg_file);
+        if (file_exists(A.cfg_file) && !dir_exists(A.cfg_file)) set_status(false, "%s loaded - check the folders, then Open images", path_name(A.cfg_file));
+    }
+    app_path_row(&col, "input folder", A.inputdir, sizeof A.inputdir, PICK_FOLDER, NULL, "Choose the folder with the microscope images");
+    app_path_row(&col, "output folder", A.outputdir, sizeof A.outputdir, PICK_FOLDER, NULL, "Choose the folder with the results");
+    Rect row = cut_top(&col, ROW);
+    if (ui_button(cut_left(&row, S(120)), "Open images", (busy ? UI_DISABLED : 0) | UI_PRIMARY)) review_open_experiment();
+    cut_left(&row, GAP);
+    Rect one = cut_left(&row, S(160));
+    if (ui_button(one, "Open one folder\xe2\x80\xa6", busy ? UI_DISABLED : 0)) review_pick_folder();
+    ui_tooltip(one, "Open one image folder (the folder with img.json) without a config file (Ctrl+O)");
+    cut_top(&col, S(4));
+    row = cut_top(&col, ROW);
+    if (ui_check(row, "show stacks as maximum projections (fast)", &R.max_project, busy ? UI_DISABLED : 0) && R.folder[0] && v->layers.n)
+        app_leave_image(reopen_now, NULL);
+    ui_tooltip(row, "Off: the whole z-stacks are read (slower, more memory); the z slider under the image then works.\nThe open image is read again when you change this.");
+    cut_top(&col, S(4));
+    /* the buttons and the status stay at the bottom, the list takes the rest */
+    int status_h = R.status[0] ? draw_text_wrap(rect(0, 0, col.w, 0), R.status, FONT_NORMAL, 0, false) : 0;
+    status_h = MIN(status_h, S(130));
+    Rect status = cut_bottom(&col, status_h);
+    cut_bottom(&col, GAP);
+    Rect buttons = cut_bottom(&col, ROW);
+    cut_bottom(&col, GAP);
+    Rect title = cut_bottom(&col, S(22));
+    cut_bottom(&col, S(6));
+    draw_round(col, S(4), T.field);
+    Rect list = ui_scroll_begin("image list", rect_inset(col, S(3)));
+    Rect clip = clip_now();
+    if (!R.images.n) draw_text_in(cut_top(&list, S(30)), "  The images of the experiment are listed here.", FONT_NORMAL, T.text_off, ALIGN_LEFT);
+    for (int i = 0; i < R.images.n; i++) {
+        EngineImage *im = &R.images.v[i];
+        Rect item = cut_top(&list, S(24));
+        if (item.y + item.h < clip.y || item.y > clip.y + clip.h) continue;
+        ui_push_id("image", i);
+        if (ui_selectable(item, "row", i == R.current) && !busy && i != R.current) open_index(i);
+        ui_pop_id();
+        static const char *const stage[] = { "not processed", "read", "segmented", "spots done" };
+        const char *state = R.saved[i] ? "saved \xe2\x9c\x93" : im->stage == STAGE_SPOTS && im->bud_model ? "bud model" : stage[im->stage];
+        Rect num = cut_left(&item, S(30));
+        char t[16];
+        snprintf(t, sizeof t, "%d", i + 1);
+        draw_text_in(rect(num.x, num.y, num.w - S(6), num.h), t, FONT_SMALL, T.text_off, ALIGN_RIGHT);
+        Rect st = cut_right(&item, S(92));
+        draw_text_in(rect(st.x, st.y, st.w - S(6), st.h), state, FONT_SMALL, R.saved[i] ? T.ok : im->stage == STAGE_NONE ? T.text_off : T.text_dim, ALIGN_RIGHT);
+        draw_text_in(item, im->stem, FONT_NORMAL, im->stage == STAGE_NONE ? T.text_off : T.text, ALIGN_LEFT);
+        if (text_width(im->stem, FONT_NORMAL) > item.w) ui_tooltip(item, im->stem);
+    }
+    ui_scroll_end(list);
+    Rect dot = cut_right(&title, review_unsaved() ? text_width("not saved", FONT_SMALL) + S(4) : 0);
+    if (dot.w) draw_text_in(dot, "not saved", FONT_SMALL, T.warn, ALIGN_RIGHT);
+    draw_text_in(title, R.title[0] ? R.title : "no image open", FONT_NORMAL | FONT_BOLD, R.title[0] ? T.text : T.text_off, ALIGN_LEFT);
+    bool open = v->layers.n > 0 && R.folder[0];
+    int n = R.images.n, i = R.current, g = S(4);
+    int bw = (buttons.w - 3 * g) / 4;
+    Rect b = cut_left(&buttons, bw);
+    if (ui_button(b, "\xe2\x97\x80 previous", busy || i <= 0 ? UI_DISABLED : 0)) open_index(i - 1);
+    ui_tooltip(b, "Open the previous image (asks first when this one has unsaved corrections)");
+    cut_left(&buttons, g);
+    b = cut_left(&buttons, bw - S(22));
+    if (ui_button(b, "save", busy || !open ? UI_DISABLED : 0)) save_now();
+    ui_tooltip(b, "Link newly painted buds to their mothers and save the corrected masks (Ctrl+S)");
+    cut_left(&buttons, g);
+    b = cut_left(&buttons, bw + S(30));
+    if (ui_button(b, "save + next \xe2\x96\xb6", busy || !open ? UI_DISABLED : UI_PRIMARY)) {
+        if (save_now()) {
+            if (i >= 0 && i < n - 1) open_now((void *)(intptr_t)(i + 1));
+            else { size_t len = strlen(R.status); snprintf(R.status + len, sizeof R.status - len, " - that was the last image"); }
+        }
+    }
+    cut_left(&buttons, g);
+    if (ui_button(buttons, "skip \xe2\x96\xb6", busy || i < 0 || i >= n - 1 ? UI_DISABLED : 0)) open_index(i + 1);
+    ui_tooltip(buttons, "Open the next image without saving");
+    clip_push(status);
+    draw_text_wrap(status, R.status, FONT_NORMAL, R.status_bad ? T.error : T.text_dim, true);
+    clip_pop();
+    if (status_h >= S(130)) ui_tooltip(status, R.status);
+}
+
+static void buds_tab(Rect r) {
+    Viewer *v = A.viewer;
+    bool open = v->layers.n > 0;
+    Rect col = ui_scroll_begin("buds tab", r);
+    Layer *buds = viewer_find(v, BUDS);
+    ui_heading(&col, "Paint");
+    Rect row = cut_top(&col, ROW);
+    int bw = (row.w - 2 * S(4)) / 3;
+    bool can = buds && buds->editable;
+    bool painting = can && v->selected == buds && v->tool == TOOL_PAINT;
+    if (ui_button(cut_left(&row, bw), "bud (1)", (can ? 0 : UI_DISABLED) | (painting && buds->selected == BUD ? UI_ON : 0))) { viewer_select(v, buds); buds->visible = true; buds->selected = BUD; v->tool = TOOL_PAINT; viewer_changed(v); }
+    cut_left(&row, S(4));
+    if (ui_button(cut_left(&row, bw), "mother (3)", (can ? 0 : UI_DISABLED) | (painting && buds->selected == BUD_MOTHER ? UI_ON : 0))) { viewer_select(v, buds); buds->visible = true; buds->selected = BUD_MOTHER; v->tool = TOOL_PAINT; viewer_changed(v); }
+    cut_left(&row, S(4));
+    if (ui_button(row, "eraser", (can ? 0 : UI_DISABLED) | (can && v->selected == buds && v->tool == TOOL_ERASE ? UI_ON : 0))) { viewer_select(v, buds); buds->visible = true; v->tool = TOOL_ERASE; viewer_changed(v); }
+    cut_top(&col, GAP);
+    if (can) {
+        row = cut_top(&col, ROW);
+        ui_label(cut_left(&row, S(74)), "brush", T.text_dim);
+        double b = buds->brush;
+        if (ui_number(cut_right(&row, S(86)), "bud brush", &b, 1, 200, 1, 0, 0)) buds->brush = (int)b;
+        cut_right(&row, S(4));
+        b = buds->brush;
+        if (ui_slider(row, "bud brush slider", &b, 1, 60, 0)) buds->brush = MAX((int)(b + 0.5), 1);
+        cut_top(&col, GAP);
+    }
+    app_note(&col, "Paint in the 'bud masks' layer: 1 = bud (red), 3 = mother. Keys: 2 paint, 1 erase, [ ] brush size, Ctrl+Z undo. "
+             "The right mouse button moves the image while a brush is chosen.", false);
+    ui_heading(&col, "Link buds to mothers");
+    row = cut_top(&col, ROW);
+    if (ui_button(row, "New line layer (draw bud \xe2\x86\x94 mother)", (open ? 0 : UI_DISABLED) | (v->tool == TOOL_LINE ? UI_ON : 0))) new_line_layer();
+    ui_tooltip(row, "Draw lines in the image by dragging (key L). Ctrl+Z removes the last line.");
+    cut_top(&col, GAP);
+    row = cut_top(&col, ROW);
+    char label[64];
+    snprintf(label, sizeof label, v->lines && v->lines->shapes.n ? "Apply links (%d line(s))" : "Apply links", v->lines ? v->lines->shapes.n : 0);
+    if (ui_button(row, label, open ? UI_PRIMARY : UI_DISABLED)) apply_links();
+    ui_tooltip(row, "Without drawn lines this only redraws the bud \xe2\x86\x92 mother links (e.g. after painting)");
+    cut_top(&col, GAP);
+    app_note(&col, R.bud_status[0] ? R.bud_status : "Draw a line linking each bud to its mother, then Apply.", false);
+    ui_separator(&col);
+    app_note(&col, "Draw a short line between a bud and its mother (either direction):", false);
+    app_note(&col, "\xe2\x80\xa2 Bud missing from the segmentation: first paint it (label 1), then draw the line from the painted bud to its mother. "
+             "A cell lying mostly under the paint is merged into the mother; painted pixels outside any cell are added to her.", false);
+    app_note(&col, "\xe2\x80\xa2 Bud segmented as its own cell: that cell is merged into the mother (painted or not; the smaller of the two is the bud).", false);
+    app_note(&col, "\xe2\x80\xa2 Bud linked to the wrong mother: draw the line from the bud (its red pixels) to the right mother. Nothing needs repainting.", false);
+    app_note(&col, "Red line + dot: mother \xe2\x86\x92 bud. White circle: a bud without a mother. Saving also applies lines that were not applied yet.", false);
+    ui_scroll_end(col);
+}
+
+static void folder_picked(const char *path, void *ctx) { (void)ctx; review_open_folder(path); }
+static void review_pick_folder(void) { dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", R.folder[0] ? R.folder : A.outputdir, NULL, folder_picked, NULL); }
+
+void review_panel(Rect r) {
+    start_once();
+    static const char *const tabs[] = { "Images", "Buds", "Layers" };
+    ui_tabs(cut_top(&r, S(28)), tabs, 3, &A.sub[2]);
+    cut_top(&r, S(8));
+    if (A.sub[2] == 0) images_tab(r);
+    else if (A.sub[2] == 1) buds_tab(r);
+    else layers_tab(r);
+}
