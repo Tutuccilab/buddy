@@ -15,6 +15,9 @@ from scipy.ndimage import shift as ndi_shift
 
 log = logging.getLogger("buddy")
 
+# a shift must keep at least this part of the spots inside the image (score_shift)
+MIN_SPOTS_INSIDE = 0.75
+
 
 # ----------------------------
 # Function: score_shift
@@ -37,14 +40,17 @@ def score_shift(spots, dist, dy, dx):
     -------
     float
         Negative mean of the values in `dist` at the shifted spot coordinates
-        (so higher is better). Returns -inf if no spot lands inside the field.
+        (so higher is better). Returns -inf if fewer than MIN_SPOTS_INSIDE of the
+        spots land inside the field: only the spots inside count for the mean, so
+        in a small image with few cells a large shift that throws out nearly every
+        spot and leaves a few in a cell would otherwise score a perfect 0.
     """
     ys = spots[:, 1] + dy
     xs = spots[:, 2] + dx
     valid = (ys >= 0) & (ys < dist.shape[0]) & (xs >= 0) & (xs < dist.shape[1])
 
-    # If the shift pushes every spot out of bounds, this shift is worthless.
-    if not valid.any():
+    # A shift that pushes many spots out of bounds says nothing about the alignment.
+    if not valid.any() or valid.sum() < MIN_SPOTS_INSIDE * len(spots):
         return -np.inf
 
     ys = ys[valid].astype(int)

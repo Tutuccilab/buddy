@@ -50,6 +50,22 @@ def test_score_prefers_the_true_shift():
     assert score_shift(spots, dist, 100000, 100000) == -np.inf                 # every spot outside the field
 
 
+def test_a_shift_may_not_throw_out_the_spots():
+    """small field, few cells: a large shift that leaves only a few spots, all in a cell, is not a good alignment"""
+    size, rng = 256, np.random.default_rng(3)
+    yy, xx = np.ogrid[:size, :size]
+    masks, spots = np.zeros((size, size), np.uint16), []
+    for i, (cy, cx) in enumerate([(70, 60), (150, 190), (200, 90)], start=1):
+        masks[(yy - cy) ** 2 + (xx - cx) ** 2 < 20 ** 2] = i
+        a, r = rng.uniform(0, 2 * np.pi, 30), rng.uniform(0, 19, 30)
+        spots += [(5, y + 4, x - 6) for y, x in zip(cy + r * np.sin(a), cx + r * np.cos(a))]
+    spots = np.array(spots)
+    dist = build_distance_map(masks)
+    assert score_shift(spots, dist, 190, 0) == -np.inf
+    mask_shift, _ = estimate_alignment_shift(spots, masks, rng=np.random.default_rng(0))
+    assert abs(mask_shift[0] - 4) <= 3 and abs(mask_shift[1] + 6) <= 3, f"found {mask_shift}"
+
+
 def test_same_result_every_run():
     masks, spots = make_cells()
     spots[:, 1] += 7; spots[:, 2] -= 3
