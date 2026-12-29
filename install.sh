@@ -1,88 +1,100 @@
 #!/usr/bin/env bash
-# buddy installer for macOS and Linux (run in a Terminal, from the buddy repo root)
+# buddy installer for Linux and macOS (Apple Silicon):  bash install.sh
+# Nothing else is needed (no Anaconda, no Git, no administrator rights). Windows: install.bat (same steps).
 #
-#   bash install.sh [path-to-napari-buddy] [env-name] [auto|cpu]
+#   --cpu                    do not install the NVIDIA build of PyTorch
+#   --folder DIR             where to install (default: ~/buddy-app)
+#   --napari-buddy DIR       the napari-buddy folder (default: next to this one; downloaded when it is not there)
 #
-# Defaults: napari-buddy path = ../napari-buddy, env name = buddy, GPU = auto (CUDA PyTorch when an NVIDIA GPU is found).
-# An existing environment of that name is removed first, so the script can be run again after a failed install.
-# Every package version comes from constraints/<platform>.txt, so every install gets the same packages.
-# Windows: install.ps1 (same steps). What the script does, and what to do when it fails: INSTALL.md.
-
+# In a git clone buddy is installed in the clone itself, so changes to the code work at once. Unpacked from a zip it
+# is first copied to the buddy-app folder, so the download can be deleted. Running it again updates or repairs.
+# 1. pixi (one program, a fixed version) makes the environment with Python and Java (pixi.toml, pixi.lock)
+# 2. packaging/finish_install.py installs the Python packages (constraints/<platform>.txt) and the models
 set -euo pipefail
 
-NAPARI_PATH="${1:-../napari-buddy}"
-ENV_NAME="${2:-buddy}"
-USE_GPU="${3:-auto}"     # auto | cpu
-
-[ -f pyproject.toml ] || { echo "Run this from the buddy repo root (the folder with pyproject.toml)." >&2; exit 1; }
-command -v conda >/dev/null 2>&1 || { echo "conda not found: install Miniconda or Anaconda first (INSTALL.md)." >&2; exit 1; }
-
-case "$(uname -s)" in
-    Linux)  PLATFORM=linux ;;
-    Darwin) PLATFORM=macos ;;
-    *)      echo "Unknown platform $(uname -s): on Windows run install.ps1." >&2; exit 1 ;;
+PIXI_VERSION=0.87.0
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) PIXI_FILE=pixi-x86_64-unknown-linux-musl; PIXI_SHA256=8b101f60fcd7a3792e5788f92477f9e5d77ab7aa57f30ab25e244fbf7bac6aa7 ;;
+    Darwin-arm64) PIXI_FILE=pixi-aarch64-apple-darwin;      PIXI_SHA256=7883851c1e442d13745b3a1c83c18a760869e55519e6e85177c359faf48d29f1 ;;
+    *) echo "buddy runs on Linux (x86_64), Macs with Apple Silicon and Windows, not on $(uname -s) $(uname -m)." >&2; exit 1 ;;
 esac
-CONSTRAINTS="constraints/${PLATFORM}.txt"
-OMNIPOSE=$(grep -E '^omnipose==' "${CONSTRAINTS}")
 
-# pip unpacks PyTorch (up to 2.5 GB) in TMPDIR; on some Linux machines /tmp is too small or not executable
-export TMPDIR="${HOME}/.cache/buddy-install-tmp"
+SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FOLDER="${HOME}/buddy-app"
+PLUGIN="$(dirname "${SOURCE}")/napari-buddy"
+OPTIONS=(--shortcut)
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cpu)          OPTIONS+=(--cpu); shift ;;
+        --folder)       FOLDER="$2"; shift 2 ;;
+        --napari-buddy) PLUGIN="$2"; shift 2 ;;
+        *)              echo "unknown option $1 (see the first lines of install.sh)" >&2; exit 1 ;;
+    esac
+done
+trap 'echo; echo "buddy was not installed. You can simply run the installer again. Help: INSTALL.md -> Troubleshooting." >&2' ERR
+
+copy_version() {   # from, to, previous
+    # the new version goes next to the old one first; the environment and the downloaded models move over, and the
+    # rest of the old version (perhaps with your own notebooks and config files) is kept in "previous"
+    local new="$2.new" old keep
+    rm -rf "${new}"
+    cp -R "$1" "${new}"
+    if [ -e "$2" ]; then
+        mkdir -p "$3"
+        old="$3/$(basename "$2")"
+        mv "$2" "${old}"
+        for keep in .pixi .tools; do
+            if [ -e "${old}/${keep}" ]; then mv "${old}/${keep}" "${new}/${keep}"; fi
+        done
+        if [ -d "${old}/buddy/models" ]; then find "${old}/buddy/models" -name '*.pt' -exec mv {} "${new}/buddy/models/" \; ; fi
+    fi
+    mv "${new}" "$2"
+}
+
+APP="${SOURCE}"
+if [ ! -e "${SOURCE}/.git" ]; then
+    mkdir -p "${FOLDER}"
+    FOLDER="$(cd "${FOLDER}" && pwd)"
+    APP="${FOLDER}/buddy"
+    MARKER="${FOLDER}/installed-by-buddy.txt"
+    if [ -n "$(ls -A "${FOLDER}")" ] && [ ! -e "${MARKER}" ]; then
+        echo "${FOLDER} already exists and was not made by this installer. Choose another folder with --folder." >&2
+        exit 1
+    fi
+    if [ "${SOURCE}" != "${APP}" ]; then
+        echo "==> Copying buddy to ${FOLDER}"
+        echo "Made by buddy's installer. To uninstall buddy: delete this folder and the buddy shortcut." > "${MARKER}"
+        PREVIOUS="${FOLDER}/previous-$(date +%Y%m%d-%H%M%S)"
+        copy_version "${SOURCE}" "${APP}" "${PREVIOUS}"
+        if [ -e "${PLUGIN}/pyproject.toml" ]; then copy_version "${PLUGIN}" "${FOLDER}/napari-buddy" "${PREVIOUS}"; fi
+        PLUGIN="${FOLDER}/napari-buddy"
+    fi
+    # everything in one folder, so deleting it removes everything
+    export PIXI_CACHE_DIR="${FOLDER}/cache/pixi" UV_CACHE_DIR="${FOLDER}/cache/uv"
+fi
+
+# packages are unpacked in TMPDIR; on some Linux machines /tmp is too small or not executable
+export TMPDIR="${APP}/.tools/tmp"
 mkdir -p "${TMPDIR}"
 
-if conda env list | awk '{print $1}' | grep -qx "${ENV_NAME}"; then
-    echo "==> Removing the existing conda environment '${ENV_NAME}'"
-    conda env remove --name "${ENV_NAME}" -y
+PIXI="${APP}/.tools/pixi-${PIXI_VERSION}/pixi"
+if [ ! -x "${PIXI}" ]; then
+    echo "==> Downloading pixi ${PIXI_VERSION}"
+    mkdir -p "$(dirname "${PIXI}")"
+    URL="https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VERSION}/${PIXI_FILE}.tar.gz"
+    if command -v curl >/dev/null 2>&1; then curl -fsSL -o "${PIXI}.tar.gz" "${URL}"; else wget -q -O "${PIXI}.tar.gz" "${URL}"; fi
+    if command -v sha256sum >/dev/null 2>&1; then SUM=$(sha256sum "${PIXI}.tar.gz"); else SUM=$(shasum -a 256 "${PIXI}.tar.gz"); fi
+    if [ "${SUM%% *}" != "${PIXI_SHA256}" ]; then
+        rm "${PIXI}.tar.gz"; echo "The download of pixi is damaged; please try again." >&2; exit 1
+    fi
+    tar -xzf "${PIXI}.tar.gz" -C "$(dirname "${PIXI}")"
+    rm "${PIXI}.tar.gz"
 fi
 
-echo "==> Creating conda environment '${ENV_NAME}' (Python 3.12, Java 11 for reading .vsi files)"
-# Java comes from conda-forge (activating the env sets JAVA_HOME); Bio-Formats itself is a pip package (bioformats_jar).
-conda create --name "${ENV_NAME}" python=3.12 conda-forge::openjdk=11 -y
-
-run() { conda run --no-capture-output -n "${ENV_NAME}" "$@"; }
-
-# PyTorch. Linux: the PyPI wheel is the CUDA 12.4 build (2.5 GB, with its CUDA libraries as dependencies) and works
-# with any NVIDIA driver >= 525; without a GPU (or with "cpu") the CPU wheel is installed first, so pip keeps it
-# (--extra-index-url, not --index-url: torch's own dependencies such as setuptools come from PyPI; the +cpu wheel wins).
-# macOS: no CUDA, the default wheel is the right one.
-if [ "${PLATFORM}" = "linux" ] && { [ "${USE_GPU}" = "cpu" ] || ! command -v nvidia-smi >/dev/null 2>&1; }; then
-    echo "==> No NVIDIA GPU found (or 'cpu' given): installing the CPU version of PyTorch"
-    run pip install -c "${CONSTRAINTS}" torch torchvision --extra-index-url https://download.pytorch.org/whl/cpu
-fi
-
-echo "==> Installing buddy (editable, with test + napari + notebooks extras; versions from ${CONSTRAINTS})"
-# The 'napari' extra pulls the napari viewer + Qt backend INTO this env (pyqt6; pyqt5 on Linux), so
-# 'python -m napari' launches from here and never falls back to a base-conda napari.
-run pip install -c "${CONSTRAINTS}" -e ".[test,napari,notebooks]"
-
-echo "==> Installing Omnipose (${OMNIPOSE}, without its own dependency list: what it needs is in pyproject.toml)"
-run pip install --no-deps "${OMNIPOSE}"
-
-# --- Apple Silicon note -------------------------------------------------
-# If a step fails on an M1/M2/M3 Mac, see INSTALL.md -> Troubleshooting.
-# -----------------------------------------------------------------------
-
-if [ -d "${NAPARI_PATH}" ]; then
-    echo "==> Installing napari-buddy plugin from ${NAPARI_PATH}"
-    run pip install -c "${CONSTRAINTS}" -e "${NAPARI_PATH}"
-else
-    echo "==> napari-buddy not found at '${NAPARI_PATH}' - skipping."
-    echo "    Install it later with: conda activate ${ENV_NAME} && pip install -e <path-to-napari-buddy>"
-fi
-
+echo "==> Python and Java"
+"${PIXI}" install --locked --manifest-path "${APP}/pixi.toml"
+"${PIXI}" run --locked --manifest-path "${APP}/pixi.toml" python "${APP}/packaging/finish_install.py" --napari-buddy "${PLUGIN}" "${OPTIONS[@]}"
 rm -rf "${TMPDIR}"
 
-echo "==> Smoke test (imports only)"
-run python -c "import buddy, bigfish, bioformats_jar, torch, torchvision; from buddy.segmentation import masks; masks.check_omnipose(); print('buddy imports OK | GPU available:', torch.cuda.is_available())"
-# load the bud model once now: the first load after an install takes minutes (file scan, CUDA start-up), later ~15 s
-echo "==> Loading the bud model once (the first load is slow; it is fast from now on)"
-run python -c "from buddy.buds.bud_model import BudModel; BudModel.load('DIC_DAPI_only', use_gpu=True); print('bud model OK')"
-run java -version
-
-echo ""
-echo "Done. Next steps:"
-echo "  conda activate ${ENV_NAME}"
-echo "  pytest -m 'not slow'                   # fast tests (about a minute)"
-echo "  python -m napari                       # the viewer; Plugins -> Napari Buddy"
-echo "  python -m notebook notebooks           # the analysis notebooks"
-echo ""
-echo "Tip: always launch with 'python -m napari' (not bare 'napari') so it runs THIS env's napari."
+echo
+echo "Done. Start 'buddy' from your applications menu, or with: ${APP}/.pixi/envs/default/bin/python -P -m buddy"

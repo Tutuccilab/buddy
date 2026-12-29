@@ -43,8 +43,12 @@ Note: newer versions of the code can be downloaded by cloning this repo.
 
 # Installation
 
-One command per operating system, from the `buddy` repo root; everything about installing (GPU, Linux and macOS
-notes, manual install, troubleshooting) is in **[INSTALL.md](INSTALL.md)** and nowhere else.
+[Download the zip](https://github.com/Tutuccilab/buddy/archive/refs/heads/main.zip), unpack it and double-click
+`install.bat` (Windows) or run `bash install.sh` (Linux, Mac). Python, napari and everything else come along; you do
+not need Anaconda or Git. Then start **buddy** from the desktop or the applications menu.
+
+To work on the code: clone this repository, then `pixi run buddy` or the same installer. Updating, graphics cards and
+troubleshooting are in **[INSTALL.md](INSTALL.md)**.
 
 # Where things are
 

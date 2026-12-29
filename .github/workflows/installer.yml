@@ -1,0 +1,85 @@
+# The installers on clean machines (Windows, Linux, Mac), as a user runs them: from an unpacked zip without .git, in a
+# folder with a space in its name, without conda. Then buddy is started from the environment, and the installer runs a
+# second time, as for an update. Runs when something of the installation changes, and once a month: packages and
+# download addresses can disappear.
+name: installer
+
+on:
+  pull_request:
+    paths: ["install.*", "pixi.*", "packaging/**", "constraints/**", "pyproject.toml", "buddy/__main__.py", ".github/workflows/installer.yml"]
+  schedule:
+    - cron: "0 6 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: checkout
+      - name: Unpack the code as a downloaded zip would be
+        run: |
+          mkdir -p "my downloads"
+          git -C checkout archive HEAD --prefix=buddy-main/ | tar xf - -C "my downloads"
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          BUDDY_NO_PAUSE: "1"
+        run: call "my downloads\buddy-main\install.bat"
+      - name: Install (Linux, Mac)
+        if: runner.os != 'Windows'
+        run: bash "my downloads/buddy-main/install.sh"
+      - name: Libraries of a Linux desktop, and a screen
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-randr0 libxcb-shape0 libxcb-cursor0
+      - name: Start buddy (the window must open and stay open)
+        run: |
+          case "$RUNNER_OS" in
+            Windows) PY="$USERPROFILE/buddy-app/buddy/.pixi/envs/default/python.exe" ;;
+            *)       PY="$HOME/buddy-app/buddy/.pixi/envs/default/bin/python" ;;
+          esac
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1400x900x24" "$PY" -P "my downloads/buddy-main/packaging/check_start.py"
+          else
+            "$PY" -P "my downloads/buddy-main/packaging/check_start.py"
+          fi
+      - name: Shortcuts (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($place in 'Programs', 'Desktop') {
+            $link = $shell.CreateShortcut((Join-Path $shell.SpecialFolders.Item($place) 'buddy.lnk'))
+            Write-Host $place $link.TargetPath $link.Arguments
+            if (-not (Test-Path $link.TargetPath)) { throw "the $place shortcut points to nothing" }
+          }
+      - name: Install once more, as an update
+        env:
+          BUDDY_NO_PAUSE: "1"
+        run: |
+          cd "my downloads/buddy-main"
+          if [ "$RUNNER_OS" = Windows ]; then cmd //c install.bat; else bash install.sh; fi
+          cd ~/buddy-app && ls && ls buddy/buddy/models previous-*
+          test "$(ls buddy/buddy/models/*.pt | wc -l)" = 2
+      - name: The log of buddy
+        if: always()
+        run: cat ~/.buddy/buddy.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen-${{ matrix.os }}
+          path: "*.png"
+          if-no-files-found: ignore

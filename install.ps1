@@ -1,79 +1,94 @@
-# buddy installer for Windows (run from the Anaconda Prompt, in the buddy repo root)
+# buddy installer for Windows: double-click install.bat, or  powershell -ExecutionPolicy Bypass -File install.ps1
+# Nothing else is needed (no Anaconda, no Git, no administrator rights). macOS / Linux: install.sh (same steps).
 #
-#   powershell -ExecutionPolicy Bypass -File install.ps1
+#   -CPU                      do not install the NVIDIA build of PyTorch
+#   -Folder "D:\buddy-app"    where to install (default: buddy-app in your user folder)
+#   -NapariBuddyPath "..."    the napari-buddy folder (default: next to this one; downloaded when it is not there)
 #
-# Optional args:
-#   -NapariBuddyPath "..\napari-buddy"      path to the napari-buddy repo
-#   -EnvName "buddy"                        conda env name
-#   -CPU                                    do not install the GPU (CUDA) version of PyTorch
-#
-# An existing environment of that name is removed first, so the script can be run again after a failed install.
-# Every package version comes from constraints\windows.txt, so every install gets the same packages.
-# macOS / Linux: install.sh (same steps). What the script does, and what to do when it fails: INSTALL.md.
+# In a git clone buddy is installed in the clone itself, so changes to the code work at once. Unpacked from a zip it
+# is first copied to the buddy-app folder, so the download can be deleted. Running it again updates or repairs.
+# 1. pixi (one program, a fixed version) makes the environment with Python and Java (pixi.toml, pixi.lock)
+# 2. packaging\finish_install.py installs the Python packages (constraints\windows.txt) and the models
 
 param(
-    [string]$NapariBuddyPath = "..\napari-buddy",
-    [string]$EnvName = "buddy",
-    [switch]$CPU          # add -CPU to skip the GPU version of PyTorch
+    [switch]$CPU,
+    [string]$Folder = (Join-Path $env:USERPROFILE "buddy-app"),
+    [string]$NapariBuddyPath = ""
 )
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"      # Windows PowerShell downloads very slowly with its progress bar on
+$PixiVersion = "0.87.0"
+$PixiSha256 = "1228849939ff63824c5747942f3b18afa6d8daca3803eab22e34f7e9a0587420"
 
-if (-not (Test-Path "pyproject.toml")) { throw "Run this from the buddy repo root (the folder with pyproject.toml)." }
-if (-not (Get-Command conda -ErrorAction SilentlyContinue)) { throw "conda not found: run this in the Anaconda Prompt (INSTALL.md)." }
-
-$Constraints = "constraints\windows.txt"
-$Omnipose = (Get-Content $Constraints | Where-Object { $_ -match '^omnipose==' } | Select-Object -First 1).Trim()
-
-function Run { conda run --no-capture-output -n $EnvName @args; if ($LASTEXITCODE -ne 0) { throw "step failed: $args" } }
-
-if ((conda env list) -match "^$EnvName\s") {
-    Write-Host "==> Removing the existing conda environment '$EnvName'"
-    conda env remove --name $EnvName -y
+function Copy-Version($From, $To, $Previous) {
+    # the new version goes next to the old one first; the environment and the downloaded models move over, and the
+    # rest of the old version (perhaps with your own notebooks and config files) is kept in $Previous
+    $New = "$To.new"
+    if (Test-Path $New) { Remove-Item $New -Recurse -Force }
+    Copy-Item $From $New -Recurse
+    if (Test-Path $To) {
+        New-Item -ItemType Directory -Force $Previous | Out-Null
+        $Old = Join-Path $Previous (Split-Path $To -Leaf)
+        try { Move-Item $To $Old } catch { throw "Cannot replace $To - close buddy (and any window that uses that folder) and try again." }
+        foreach ($keep in ".pixi", ".tools") {
+            if (Test-Path "$Old\$keep") { Move-Item "$Old\$keep" "$New\$keep" }
+        }
+        if (Test-Path "$Old\buddy\models") { Get-ChildItem "$Old\buddy\models\*.pt" | Move-Item -Destination "$New\buddy\models" -Force }
+    }
+    Move-Item $New $To
 }
 
-Write-Host "==> Creating conda environment '$EnvName' (Python 3.12, Java 11 for reading .vsi files)"
-# Java comes from conda-forge (activating the env sets JAVA_HOME); Bio-Formats itself is a pip package (bioformats_jar).
-conda create --name $EnvName python=3.12 conda-forge::openjdk=11 -y
+try {
+    $Source = $PSScriptRoot
+    $App = $Source
+    if (-not $NapariBuddyPath) { $NapariBuddyPath = Join-Path (Split-Path $Source) "napari-buddy" }
+    if (-not (Test-Path "$Source\.git")) {
+        $App = Join-Path $Folder "buddy"
+        $Marker = Join-Path $Folder "installed-by-buddy.txt"
+        if ((Test-Path $Folder) -and (Get-ChildItem $Folder -Force) -and -not (Test-Path $Marker)) {
+            throw "$Folder already exists and was not made by this installer. Choose another folder with -Folder."
+        }
+        if ($Source -ne $App) {
+            Write-Host "==> Copying buddy to $Folder"
+            New-Item -ItemType Directory -Force $Folder | Out-Null
+            "Made by buddy's installer. To uninstall buddy: delete this folder and the buddy shortcuts." | Set-Content $Marker
+            $Previous = Join-Path $Folder ("previous-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+            Copy-Version $Source $App $Previous
+            if (Test-Path "$NapariBuddyPath\pyproject.toml") { Copy-Version $NapariBuddyPath "$Folder\napari-buddy" $Previous }
+            $NapariBuddyPath = "$Folder\napari-buddy"
+        }
+        # everything in one folder, so deleting it removes everything
+        $env:PIXI_CACHE_DIR = "$Folder\cache\pixi"
+        $env:UV_CACHE_DIR = "$Folder\cache\uv"
+    }
 
-Write-Host "==> Installing buddy (editable, with test + napari + notebooks extras; versions from $Constraints)"
-# The 'napari' extra pulls the napari viewer + Qt backend INTO this env, so 'python -m napari' launches
-# from here and never falls back to a base-conda napari.
-Run pip install -c $Constraints -e ".[test,napari,notebooks]"
+    $Pixi = "$App\.tools\pixi-$PixiVersion\pixi.exe"
+    if (-not (Test-Path $Pixi)) {
+        Write-Host "==> Downloading pixi $PixiVersion"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $Tools = Split-Path $Pixi
+        New-Item -ItemType Directory -Force $Tools | Out-Null
+        $Zip = "$Tools\pixi.zip"
+        Invoke-WebRequest -UseBasicParsing "https://github.com/prefix-dev/pixi/releases/download/v$PixiVersion/pixi-x86_64-pc-windows-msvc.zip" -OutFile $Zip
+        if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne $PixiSha256) { Remove-Item $Zip; throw "The download of pixi is damaged; please try again." }
+        Expand-Archive $Zip $Tools -Force
+        Remove-Item $Zip
+    }
 
-Write-Host "==> Installing Omnipose ($Omnipose, without its own dependency list: what it needs is in pyproject.toml)"
-Run pip install --no-deps $Omnipose
+    Write-Host "==> Python and Java"
+    & $Pixi install --locked --manifest-path "$App\pixi.toml"
+    if ($LASTEXITCODE -ne 0) { throw "Making the environment failed (see the lines above)." }
+    $Options = @("--shortcut", "--napari-buddy", $NapariBuddyPath)
+    if ($CPU) { $Options += "--cpu" }
+    & $Pixi run --locked --manifest-path "$App\pixi.toml" python "$App\packaging\finish_install.py" @Options
+    if ($LASTEXITCODE -ne 0) { throw "The installation did not finish (see the lines above)." }
 
-if (Test-Path $NapariBuddyPath) {
-    Write-Host "==> Installing napari-buddy plugin from $NapariBuddyPath"
-    Run pip install -c $Constraints -e $NapariBuddyPath
-} else {
-    Write-Host "==> napari-buddy not found at '$NapariBuddyPath' - skipping."
-    Write-Host "    Install it later with: conda activate $EnvName; pip install -e <path-to-napari-buddy>"
+    Write-Host ""
+    Write-Host "Done. Double-click 'buddy' on your desktop to start." -ForegroundColor Green
+    Write-Host "buddy is in $App"
+} catch {
+    Write-Host ""
+    Write-Host "buddy was not installed: $_" -ForegroundColor Red
+    Write-Host "You can simply run the installer again. Help: INSTALL.md -> Troubleshooting."
+    exit 1
 }
-
-# GPU: on Windows the PyPI PyTorch is CPU-only. With an NVIDIA GPU, swap in the CUDA 12.1 build (same version,
-# self-contained wheel) so that Omnipose, the bud model and spot detection run on the GPU.
-$hasGpu = $null -ne (Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-if ($hasGpu -and -not $CPU) {
-    Write-Host "==> NVIDIA GPU found: installing PyTorch with CUDA support"
-    # --no-deps: only swap torch (+ torchvision), keep everything else; retries: the file is ~2.5 GB
-    Run pip install --force-reinstall --no-deps --no-cache-dir --timeout 120 --retries 10 -c $Constraints torch torchvision --index-url https://download.pytorch.org/whl/cu121
-} else {
-    Write-Host "==> No NVIDIA GPU found (or -CPU given): keeping the CPU version of PyTorch"
-}
-
-Write-Host "==> Smoke test (imports only)"
-Run python -c "import buddy, bigfish, bioformats_jar, torch, torchvision; from buddy.segmentation import masks; masks.check_omnipose(); print('buddy imports OK | GPU available:', torch.cuda.is_available())"
-# load the bud model once now: the first load after an install takes minutes (file scan, CUDA start-up), later ~15 s
-Write-Host "==> Loading the bud model once (the first load is slow; it is fast from now on)"
-Run python -c "from buddy.buds.bud_model import BudModel; BudModel.load('DIC_DAPI_only', use_gpu=True); print('bud model OK')"
-Run java -version
-
-Write-Host ""
-Write-Host "Done. Next steps:"
-Write-Host "  conda activate $EnvName"
-Write-Host "  pytest -m 'not slow'                   # fast tests (about a minute)"
-Write-Host "  python -m napari                       # the viewer; Plugins -> Napari Buddy"
-Write-Host "  python -m notebook notebooks           # the analysis notebooks"
-Write-Host ""
-Write-Host "Tip: always launch with 'python -m napari' (not bare 'napari') so it runs THIS env's napari."

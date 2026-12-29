@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- **Installing without Anaconda, Git or a terminal.** Unpack the zip and double-click `install.bat` (Linux, Mac:
+  `bash install.sh`). The installer brings Python, Java, napari, napari-buddy and the trained models, picks the
+  PyTorch build for the graphics card, and puts buddy on the desktop and in the start menu. Running it again updates
+  or repairs. The package versions are the same as before (`constraints/`). The installer options changed: INSTALL.md.
+- For work on the code: `pixi run buddy`, `pixi run test`, `pixi run notebook` (`pixi.toml`).
+- `python -m buddy` opens napari with the buddy pipeline panel.
+
 ## 0.6.0 (2026-10-29)
 **The config file has one block per pipeline step.** `"parameters"` held spot detection, segmentation, clean-up,
 GPU and TIFF settings together, and the Omnipose settings were split between it and `"segmentation"`. Now:
