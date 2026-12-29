@@ -154,7 +154,7 @@ static void read_start(void *ctx) {
 }
 static void vsi_chosen(void) {
     /* the DIC file next to it: <name>_DIC.tif, or _DIC before the number at the end */
-    if (!str_endsi(N.vsi, ".vsi") || N.dic[0]) return;
+    if (!(str_endsi(N.vsi, ".vsi") || str_endsi(N.vsi, ".tif") || str_endsi(N.vsi, ".tiff")) || N.dic[0]) return;
     char *dir = path_dir(N.vsi);
     Guard g;
     if (TRY(&g)) {
@@ -163,7 +163,7 @@ static void vsi_chosen(void) {
         size_t common = 0;
         const char *best = NULL;
         for (int i = 0; i < names.n; i++) {
-            if (!strstr(names.v[i], "DIC") || !(str_endsi(names.v[i], ".tif") || str_endsi(names.v[i], ".tiff"))) continue;
+            if (str_eq(names.v[i], path_name(N.vsi)) || !strstr(names.v[i], "DIC") || !(str_endsi(names.v[i], ".tif") || str_endsi(names.v[i], ".tiff"))) continue;
             size_t k = 0;
             while (stem[k] && stem[k] == names.v[i][k]) k++;
             if (k > common) { common = k; best = names.v[i]; }
@@ -174,7 +174,7 @@ static void vsi_chosen(void) {
 }
 static void read_tab(Rect *col) {
     if (app_path_row(col, "Config file", A.cfg_file, sizeof A.cfg_file, PICK_OPEN, ".json", "Choose a config file")) app_set_config(A.cfg_file);
-    if (app_path_row(col, "VSI file", N.vsi, sizeof N.vsi, PICK_OPEN, ".vsi", "Choose a microscope image (.vsi)")) vsi_chosen();
+    if (app_path_row(col, "Image file", N.vsi, sizeof N.vsi, PICK_OPEN, NULL, "Choose a microscope image (.vsi or a TIFF stack)")) vsi_chosen();
     app_path_row(col, "DIC file", N.dic, sizeof N.dic, PICK_OPEN, ".tif", "Choose the DIC image of that field");
     Rect row = cut_top(col, ROW);
     if (ui_button(cut_left(&row, S(130)), "Read image", busy() ? UI_DISABLED : UI_PRIMARY)) app_leave_image(read_start, NULL);

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "engine_internal.h"
+#include "reading.h"
 #include "imgproc.h"
 #include "vsi.h"
 #include "spots.h"
@@ -668,28 +669,44 @@ EnginePlan engine_plan_todo(const char *cfg_file, const char *inputdir, const ch
 EngineRead engine_read_image(const char *cfg_file, const char *image_file, const char *dic_file) {
     EngineRead r = {0};
     if (!cfg_file || !file_exists(cfg_file)) fail("Choose a config file first (it says which channels the image has).");
-    if (!image_file || !file_exists(image_file)) fail("Choose the microscope image (.vsi) first.");
+    if (!image_file || !file_exists(image_file)) fail("Choose the microscope image (.vsi or a TIFF stack) first.");
     Json *cfg = load_config(cfg_file, NULL, NULL);
     Config c = validate(cfg);
-    if (!str_endsi(image_file, ".vsi"))
-        fail("%s: only Olympus .vsi images can be read here at the moment (TIFF stacks: not available yet in this build)", path_name(image_file));
-    Vsi *v = vsi_open(image_file);
-    StrList filters = vsi_channels(v);
-    log_line("reading %s (channels: %s)", image_file, vsi_series(v));
-    for (int i = 0; i < filters.n; i++) {
-        const Json *found = NULL;
-        for (int k = 0; k < c.channels->n; k++) if (str_eq(json_text(json_get(c.channels->v[k], "filter"), ""), filters.v[i])) found = c.channels->v[k];
-        if (!found) { log_line("..ignoring channel '%s' (not a \"filter\" in the config)", filters.v[i]); continue; }
-        check_cancel();
-        EngineChannel ch = { str_dup(json_text(json_get(found, "mrna"), filters.v[i])), str_dup(json_text(json_get(found, "colormap"), "gray")), vsi_read(v, i) };
-        r.channel = mem_grow(r.channel, sizeof ch * (size_t)r.n, sizeof ch * (size_t)(r.n + 1));
-        r.channel[r.n++] = ch;
+    if (str_endsi(image_file, ".tif") || str_endsi(image_file, ".tiff")) {
+        StackRead st = read_stack_memory(image_file, c.channels, c.flat);
+        for (int i = 0; i < st.names.n; i++) {
+            const char *colormap = "gray";
+            for (int k = 0; k < c.channels->n; k++)
+                if (str_eq(c.channels->keys[k], st.names.v[i]) || str_eq(json_text(json_get(c.channels->v[k], "mrna"), ""), st.names.v[i]))
+                    colormap = json_text(json_get(c.channels->v[k], "colormap"), "gray");
+            EngineChannel ch = { st.names.v[i], str_dup(colormap), st.stacks[i] };
+            r.channel = mem_grow(r.channel, sizeof ch * (size_t)r.n, sizeof ch * (size_t)(r.n + 1));
+            r.channel[r.n++] = ch;
+        }
+        if (!r.n) fail("%s: none of its channels is in the config", path_name(image_file));
+        r.dic = st.dic;
+    } else if (!str_endsi(image_file, ".vsi")) {
+        fail("%s: buddy desktop reads Olympus .vsi images and TIFF stacks (.tif, .tiff)", path_name(image_file));
+    } else {
+        Vsi *v = vsi_open(image_file);
+        StrList filters = vsi_channels(v);
+        log_line("reading %s (channels: %s)", image_file, vsi_series(v));
+        for (int i = 0; i < filters.n; i++) {
+            const Json *found = NULL;
+            for (int k = 0; k < c.channels->n; k++) if (str_eq(json_text(json_get(c.channels->v[k], "filter"), ""), filters.v[i])) found = c.channels->v[k];
+            if (!found) { log_line("..ignoring channel '%s' (not a \"filter\" in the config)", filters.v[i]); continue; }
+            check_cancel();
+            EngineChannel ch = { str_dup(json_text(json_get(found, "mrna"), filters.v[i])), str_dup(json_text(json_get(found, "colormap"), "gray")), vsi_read(v, i) };
+            r.channel = mem_grow(r.channel, sizeof ch * (size_t)r.n, sizeof ch * (size_t)(r.n + 1));
+            r.channel[r.n++] = ch;
+        }
+        vsi_close(v);
+        if (!r.n) fail("%s: none of its channels (%s) is a \"filter\" of the config", path_name(image_file), vsi_series(v));
     }
-    vsi_close(v);
-    if (!r.n) fail("%s: none of its channels (%s) is a \"filter\" of the config", path_name(image_file), vsi_series(v));
     /* the DIC image: the aligned copy of an earlier run when there is one */
     char *stem = stem_of(path_name(image_file)), *folder = path_join(c.outputdir, stem), *aligned = path_join(folder, "aligned_DIC.tif");
-    if (*c.outputdir && file_exists(aligned)) r.dic = tiff_read(aligned);
+    if (r.dic.p) ;                                              /* the DIC channel of the stack */
+    else if (*c.outputdir && file_exists(aligned)) r.dic = tiff_read(aligned);
     else if (dic_file && *dic_file && file_exists(dic_file) && !dir_exists(dic_file)) r.dic = tiff_read(dic_file);
     else {
         char *dir = path_dir(image_file), *name = find_dic_file(dir, stem);
