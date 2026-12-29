@@ -1,0 +1,72 @@
+/* app.h - the program: one window with the image in the middle, the layers on the left and the three panels of the
+   napari plugin on the right (buddy pipeline, Spot tuning, Correct images). Shared by the app_*.c files. */
+#ifndef APP_H
+#define APP_H
+#include "ui.h"
+#include "viewer.h"
+#include "engine.h"
+
+typedef struct { char mrna[64], filter[64], threshold[16]; int cmap; } ChannelRow;
+typedef struct {
+    int organism;
+    ChannelRow channel[24];
+    int channels;
+    double min_cell_area, expand_px;
+    bool remove_edge, use_gpu, gpu_spots, bud_enabled;
+    int bud_model, if_processed;
+    char ash_channel[64], patch_size[64], sigma[64], scale[64], spot_radius[64];
+    double alpha, beta, gamma;
+    char cell_model[64], nucleus_model[64];
+    bool tile, use_preset;
+    double min_size, nuclei_min_size, cells[3], nuclei[3];
+    char inputdir[2048], outputdir[2048], save_path[2048], status[512];
+    bool status_bad;
+    Json *loaded;                  /* the file the form was filled from (keeps the blocks that have no fields) */
+    u32 bad;                       /* fields that cannot be saved as they are (bits, see app_config.c) */
+} ConfigForm;
+
+typedef struct {
+    Viewer *viewer;
+    int panel, sub[3], config_tab;         /* which panel and which tab of it is shown */
+    int left_w, right_w;
+    bool quit;
+    /* the experiment: shared by the Pipeline and the Correct images panels */
+    char cfg_file[2048], inputdir[2048], outputdir[2048];
+    char status[600];                      /* right side of the status bar: what the program is doing */
+    int jobs;                              /* background jobs that are running */
+    ConfigForm form;
+} App;
+extern App A;
+
+/* ---- app.c ---- */
+typedef void (*JobFn)(void *ctx);                          /* in a worker thread, inside a TRY block */
+typedef void (*JobDone)(void *ctx, const char *error);     /* in the window's thread; error NULL: all went well */
+void app_job(const char *what, JobFn fn, JobDone done, void *ctx);
+void app_error(const char *what, const char *message);     /* a dialog */
+void app_status(const char *fmt, ...) PRINTF(1, 2);
+Rect app_field(Rect *col, const char *label);              /* a row: the label on the left, the returned rectangle for the field */
+bool app_path_row(Rect *col, const char *label, char *buf, int cap, PickMode mode, const char *ext, const char *title);   /* true when it changed */
+void app_note(Rect *col, const char *text, bool bad);
+void app_set_config(const char *path);                     /* a config file was chosen: fill in the folders, load it in the Config tab */
+/* leave the open image: asks to save unsaved corrections first, then calls go(ctx) (not at all after Cancel) */
+void app_leave_image(void (*go)(void *ctx), void *ctx);
+EngineNotify app_engine_notify(void);                      /* hands the events of the engine to pipeline_event() in the window thread */
+
+/* ---- the panels ---- */
+void pipeline_panel(Rect r);                               /* app_pipeline.c */
+void pipeline_tick(void);
+void pipeline_event(const EngineEvent *e);
+void pipeline_log(const char *line);
+bool pipeline_running(void);
+void config_panel(Rect r);                                 /* app_config.c */
+void config_load(const char *path, bool quiet);
+void config_defaults(void);
+void config_set_value(const char *cfg_file, const char *block, const char *key, Json *value);   /* change one setting in a config file */
+void tuning_panel(Rect r);                                 /* app_tuning.c */
+void review_panel(Rect r);                                 /* app_review.c */
+void review_open_folder(const char *folder);               /* one image folder (with img.json), without a config */
+void review_open_experiment(void);                         /* "Open images" */
+bool review_unsaved(void);
+void review_save(void (*then)(void *ctx), void *ctx);
+void review_keys(void);
+#endif

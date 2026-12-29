@@ -1,0 +1,358 @@
+/* app.c - the window as a whole: the layout, the work done in the background, the dialogs every panel uses. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include "app.h"
+
+App A;
+static u32 *pixels;
+static int win_w, win_h;
+static const char *shot_path;
+static int shots;
+
+/* ---- messages from other threads: handled by the window's thread when it wakes up ---- */
+typedef enum { MSG_JOB, MSG_ENGINE, MSG_LOG } MsgKind;
+typedef struct Job { JobFn fn; JobDone done; void *ctx; bool failed; char error[2048]; } Job;
+typedef struct { MsgKind kind; Job *job; EngineEvent event; char *text; } Msg;
+static struct { Msg *v; int n, cap; } inbox;               /* malloc, not mem: filled by other threads */
+static Mutex *inbox_lock;
+
+static void post(Msg m) {
+    mutex_lock(inbox_lock);
+    if (inbox.n == inbox.cap) { inbox.cap = inbox.cap ? inbox.cap * 2 : 64; inbox.v = realloc(inbox.v, sizeof(Msg) * (size_t)inbox.cap); }
+    if (inbox.v) inbox.v[inbox.n++] = m;
+    mutex_unlock(inbox_lock);
+    plat_wake();
+}
+static char *copy_text(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    char *c = malloc(n + 1);
+    if (c) { memcpy(c, s ? s : "", n); c[n] = 0; }
+    return c;
+}
+static void job_thread(void *arg) {
+    Job *j = arg;
+    Guard g;
+    if (TRY(&g)) { j->fn(j->ctx); guard_ok(&g); }
+    else { j->failed = true; memcpy(j->error, g.message, sizeof j->error); }
+    Msg m = { MSG_JOB, j, {0}, NULL };
+    post(m);
+}
+void app_job(const char *what, JobFn fn, JobDone done, void *ctx) {
+    Job *j = calloc(1, sizeof *j);
+    j->fn = fn; j->done = done; j->ctx = ctx;
+    A.jobs++;
+    app_status("%s", what);
+    thread_start(job_thread, j);
+}
+static void engine_notify(const EngineEvent *e, void *user) {
+    (void)user;
+    Msg m = { MSG_ENGINE, NULL, *e, copy_text(e->text) };
+    m.event.text = NULL;
+    post(m);
+}
+EngineNotify app_engine_notify(void) { return engine_notify; }
+static void log_to_window(const char *line) {
+    Msg m = { MSG_LOG, NULL, {0}, copy_text(line) };
+    post(m);
+}
+static void read_inbox(void) {
+    for (;;) {
+        mutex_lock(inbox_lock);
+        if (!inbox.n) { mutex_unlock(inbox_lock); return; }
+        Msg m = inbox.v[0];
+        memmove(inbox.v, inbox.v + 1, sizeof(Msg) * (size_t)--inbox.n);
+        mutex_unlock(inbox_lock);
+        if (m.kind == MSG_JOB) {
+            A.jobs--;
+            if (!A.jobs) A.status[0] = 0;
+            m.job->done(m.job->ctx, m.job->failed ? m.job->error : NULL);
+            free(m.job);
+        } else if (m.kind == MSG_ENGINE) {
+            m.event.text = m.text ? m.text : "";
+            pipeline_event(&m.event);
+        } else pipeline_log(m.text ? m.text : "");
+        free(m.text);
+    }
+}
+
+void app_error(const char *what, const char *message) {
+    /* a long message: the first line as the text, the rest as details */
+    const char *nl = strchr(message, '\n');
+    if (nl && strlen(message) > 300) {
+        char *first = str_dupn(message, (size_t)(nl - message));
+        dialog_message(what, first, nl + 1, "OK", NULL, NULL);
+        mem_free(first);
+    } else dialog_message(what, message, NULL, "OK", NULL, NULL);
+}
+void app_status(const char *fmt, ...) {
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(A.status, sizeof A.status, fmt, a);
+    va_end(a);
+    ui_refresh();
+}
+
+/* ---- rows of a form ---- */
+Rect app_field(Rect *col, const char *label) {
+    Rect row = cut_top(col, ROW);
+    cut_top(col, GAP);
+    Rect l = cut_left(&row, S(128));
+    const char *hash = strstr(label, "##");                     /* "text##id" as for buttons */
+    char shown[128];
+    snprintf(shown, sizeof shown, "%.*s", hash ? (int)(hash - label) : 127, label);
+    draw_text_in(rect(l.x, l.y, l.w - S(6), l.h), shown, FONT_NORMAL, T.text_dim, ALIGN_LEFT);
+    if (text_width(shown, FONT_NORMAL) > l.w - S(6)) ui_tooltip(l, shown);
+    return row;
+}
+static struct { char *buf; int cap; bool changed; } picked;
+static void pick_done(const char *path, void *ctx) {
+    (void)ctx;
+    if (!picked.buf) return;
+    snprintf(picked.buf, (size_t)picked.cap, "%s", path);
+    picked.changed = true;
+}
+bool app_path_row(Rect *col, const char *label, char *buf, int cap, PickMode mode, const char *ext, const char *title) {
+    Rect row = app_field(col, label);
+    bool changed = false;
+    ui_push_id(label, 0);
+    Rect browse = cut_right(&row, S(34));
+    cut_right(&row, S(4));
+    if (ui_text(row, "path", buf, cap, 0)) changed = true;
+    if (!ui_typing() && *buf) ui_tooltip(row, buf);
+    if (ui_button(browse, "\xe2\x80\xa6##browse", 0)) {
+        picked.buf = buf; picked.cap = cap; picked.changed = false;
+        dialog_pick(mode, title, *buf ? buf : (*A.cfg_file ? A.cfg_file : NULL), ext, pick_done, NULL);
+    }
+    ui_tooltip(browse, mode == PICK_FOLDER ? "Choose a folder" : "Choose a file");
+    ui_pop_id();
+    if (picked.changed && picked.buf == buf) { picked.changed = false; picked.buf = NULL; changed = true; }
+    return changed;
+}
+void app_note(Rect *col, const char *text, bool bad) {
+    if (!text || !*text) return;
+    ui_wrap(col, text, bad ? T.error : T.text_dim);
+    cut_top(col, GAP);
+}
+
+/* a config file was chosen in one of the panels */
+void app_set_config(const char *path) {
+    if (path != A.cfg_file) snprintf(A.cfg_file, sizeof A.cfg_file, "%s", path);
+    if (!file_exists(A.cfg_file) || dir_exists(A.cfg_file)) return;
+    Guard g;
+    if (TRY(&g)) {
+        Json *cfg = json_load(A.cfg_file);
+        char *full = path_full(A.cfg_file), *dir = path_dir(full);
+        static const char *const keys[2] = { "inputdir", "outputdir" };
+        char *out[2] = { A.inputdir, A.outputdir };
+        for (int i = 0; i < 2; i++) {
+            const char *v = json_text(json_get(cfg, keys[i]), "");
+            if (!*v) continue;
+            char *joined = path_is_abs(v) ? str_dup(v) : path_join(dir, v), *abs = path_full(joined);
+            snprintf(out[i], sizeof A.inputdir, "%s", abs);
+        }
+        guard_ok(&g);
+        config_load(A.cfg_file, true);
+    } else {
+        app_status("Cannot read %s", path_name(A.cfg_file));
+        app_error("The config file could not be read", g.message);
+    }
+}
+
+/* ---- leaving an image with unsaved corrections ---- */
+static struct { void (*go)(void *); void *ctx; } leaving;
+static void leave_answer(int button, void *ctx) {
+    (void)ctx;
+    if (button == 0) review_save(leaving.go, leaving.ctx);
+    else if (button == 1) leaving.go(leaving.ctx);
+}
+void app_leave_image(void (*go)(void *ctx), void *ctx) {
+    if (!review_unsaved()) { go(ctx); return; }
+    leaving.go = go; leaving.ctx = ctx;
+    dialog_message("Unsaved corrections", "The masks of this image were changed and not saved yet.\n\nSave them first?", NULL,
+                   "Save|Discard|Cancel", leave_answer, NULL);
+}
+static void quit_now(void *ctx) { (void)ctx; A.quit = true; }
+static void quit_answer(int button, void *ctx) { (void)ctx; if (button == 0) app_leave_image(quit_now, NULL); }
+static void want_quit(void) {
+    if (dialog_open()) return;
+    if (pipeline_running())
+        dialog_message("A step is running", "The pipeline is still working. Closing the program stops it in the middle of an image.\n\nClose anyway?", NULL,
+                       "Close|Keep running", quit_answer, NULL);
+    else app_leave_image(quit_now, NULL);
+}
+
+/* ---- the frame ---- */
+static void save_ppm(void) {
+    if (!shot_path) return;
+    char *path = NULL;
+    if (shots++) {
+        const char *dot = strrchr(shot_path, '.');
+        path = dot ? str_fmt("%.*s_%d%s", (int)(dot - shot_path), shot_path, shots, dot) : str_fmt("%s_%d", shot_path, shots);
+    } else path = str_dup(shot_path);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fprintf(f, "P6\n%d %d\n255\n", win_w, win_h);
+        u8 *row = malloc(3 * (size_t)win_w);
+        for (int y = 0; y < win_h && row; y++) {
+            for (int x = 0; x < win_w; x++) { u32 p = pixels[(size_t)y * (size_t)win_w + (size_t)x]; row[3 * x] = (u8)(p >> 16); row[3 * x + 1] = (u8)(p >> 8); row[3 * x + 2] = (u8)p; }
+            fwrite(row, 1, 3 * (size_t)win_w, f);
+        }
+        free(row);
+        fclose(f);
+    }
+    mem_free(path);
+}
+
+static void left_dock(Rect r) {
+    draw_rect(r, T.panel);
+    Rect in = rect_inset(r, S(10));
+    draw_text_in(cut_top(&in, S(22)), "Layer", FONT_SMALL, T.text_off, ALIGN_LEFT);
+    Rect controls = in;
+    int list_h = MAX(in.h - S(240), MIN(S(120), in.h / 2));      /* the controls need about 210, the list gets the rest */
+    Rect list = cut_bottom(&in, list_h);
+    draw_text_in(cut_bottom(&in, S(24)), "Layers", FONT_SMALL, T.text_off, ALIGN_LEFT);
+    cut_bottom(&in, S(6));
+    controls.h = in.h;
+    Rect col = ui_scroll_begin("layer controls", controls);
+    viewer_layer_controls(A.viewer, &col);
+    ui_scroll_end(col);
+    viewer_layer_list(A.viewer, list);
+}
+static void right_dock(Rect r) {
+    draw_rect(r, T.panel);
+    Rect in = rect_inset(r, S(10));
+    static const char *const panels[] = { "buddy pipeline", "Spot tuning", "Correct images" };
+    ui_tabs(cut_top(&in, S(30)), panels, 3, &A.panel);
+    cut_top(&in, S(8));
+    if (A.panel == 0) pipeline_panel(in);
+    else if (A.panel == 1) tuning_panel(in);
+    else review_panel(in);
+}
+static void open_folder_picked(const char *path, void *ctx) { (void)ctx; review_open_folder(path); }
+
+static void frame(void) {
+    ui_begin(pixels, win_w, win_h);
+    Rect win = rect(0, 0, win_w, win_h);
+    draw_rect(win, T.window);
+    ui_block(dialog_open());
+    Rect body = win;
+    Rect status = cut_bottom(&body, S(24));
+    int max_side = MAX((int)(win_w / ui_scale) - 300, 500);
+    A.left_w = CLAMP(A.left_w, 220, MAX(max_side - A.right_w, 220));
+    A.right_w = CLAMP(A.right_w, 340, MAX(max_side - A.left_w, 340));
+    Rect left = cut_left(&body, S(A.left_w)), right = cut_right(&body, S(A.right_w));
+    left_dock(left);
+    right_dock(right);
+    ui_splitter("left splitter", rect(left.x + left.w - S(3), left.y, S(6), left.h), &A.left_w, 220, 520, 1);
+    ui_splitter("right splitter", rect(right.x - S(3), right.y, S(6), right.h), &A.right_w, 340, 760, -1);
+    Rect dims = cut_bottom(&body, S(34));
+    draw_rect(dims, T.window);
+    viewer_canvas(A.viewer, body);
+    viewer_dims(A.viewer, rect(dims.x + S(12), dims.y + S(4), dims.w - S(24), ROW));
+    /* the status bar: what is under the mouse on the left, what the program is doing on the right */
+    draw_rect(status, 0xff17181c);
+    Rect st = rect(status.x + S(10), status.y, status.w - S(20), status.h);
+    if (A.status[0]) {
+        int w = MIN(text_width(A.status, FONT_SMALL), st.w / 2);
+        draw_text_in(cut_right(&st, w), A.status, FONT_SMALL, A.jobs ? T.warn : T.text_dim, ALIGN_LEFT);
+        cut_right(&st, S(16));
+    }
+    draw_text_in(st, A.viewer->status[0] ? A.viewer->status : A.viewer->w ? "wheel: zoom   drag: move   Ctrl+wheel: z" : "", FONT_SMALL,
+                 A.viewer->status[0] ? T.text : T.text_off, ALIGN_LEFT);
+    /* keys */
+    viewer_keys(A.viewer);
+    review_keys();
+    if (ui_key('O', MOD_CTRL)) dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", A.outputdir, NULL, open_folder_picked, NULL);
+    ui_block(false);
+    dialog_frame(win);
+    ui_end();
+}
+static void resize(void) {
+    int w, h;
+    plat_size(&w, &h);
+    if (w == win_w && h == win_h && pixels) return;
+    win_w = MAX(w, 1); win_h = MAX(h, 1);
+    free(pixels);
+    pixels = calloc((size_t)win_w * (size_t)win_h, 4);
+    if (!pixels) { fprintf(stderr, "not enough memory for the window\n"); exit(1); }
+}
+static void live_redraw(void) { resize(); frame(); plat_present(pixels, win_w, win_h); }
+
+static void make_icon(void) {                               /* a mother cell with a bud */
+    enum { N = 64 };
+    static u32 icon[N * N];
+    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+        double m = hypot(x + 0.5 - 25, y + 0.5 - 37) - 21, b = hypot(x + 0.5 - 46, y + 0.5 - 17) - 11, d = MIN(m, b);
+        double cov = CLAMP(0.5 - d, 0, 1), rim = CLAMP(0.5 - fabs(d + 2) + 1.5, 0, 1);
+        Color fill = b < m ? 0xffe5645f : 0xff3d7edb;
+        Color c = color_mix(fill, 0xffffffff, rim * 0.85);
+        icon[y * N + x] = (c & 0xffffff) | (u32)(cov * 255 + 0.5) << 24;
+    }
+    plat_icon(icon, N);
+}
+
+int app_main(int argc, char **argv) {
+    const char *volatile open = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (str_eq(argv[i], "--screenshot") && i + 1 < argc) shot_path = argv[++i];
+        else if (str_eq(argv[i], "--scale") && i + 1 < argc) {
+#ifdef _WIN32
+            _putenv_s("BUDDY_SCALE", argv[++i]);
+#else
+            setenv("BUDDY_SCALE", argv[++i], 1);
+#endif
+        } else if (str_eq(argv[i], "--help") || str_eq(argv[i], "-h")) {
+            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm]\n");
+            return 0;
+        } else if (argv[i][0] != '-' || !argv[i][1]) open = argv[i];
+    }
+    Guard g;
+    /* This guard stays for the whole run. An error that nothing else catches (it should not happen: every action has
+       its own guard and shows a dialog) ends up here, so the user at least sees why the program stops. */
+    if (!TRY(&g)) { plat_fatal(g.message); return 1; }
+    plat_open("buddy", 1440, 860, 1000, 620);
+    inbox_lock = mutex_new();
+    ui_init(plat_scale());
+    make_icon();
+    A.viewer = viewer_new();
+    A.left_w = 272; A.right_w = 404; A.panel = 2;
+    config_defaults();
+    log_hook = log_to_window;
+    plat_live_redraw(live_redraw);
+    resize();
+    if (open) {
+        if (str_endsi(open, ".json") && !str_eq(path_name(open), "img.json")) { A.panel = 0; app_set_config(open); }
+        else if (str_eq(path_name(open), "img.json")) { char *dir = path_dir(open); review_open_folder(dir); mem_free(dir); }
+        else review_open_folder(open);
+    }
+    bool first = true;
+    while (!A.quit) {
+        PlatEvent e = {0};
+        double wake = ui_next_wake();
+        if (pipeline_running()) wake = wake < 0 ? 0.5 : MIN(wake, 0.5);
+        bool got = first ? false : plat_event(&e, wake < 0 ? -1 : (int)(wake * 1000) + 1);
+        first = false;
+        if (got) {
+            if (e.type == PE_CLOSE) want_quit();
+            else if (e.type == PE_RESIZE) resize();
+            else if (e.type == PE_WAKE) read_inbox();
+            else if (e.type == PE_DROP && plat_dropped()) {
+                const char *p = plat_dropped();
+                if (str_endsi(p, ".json") && !str_eq(path_name(p), "img.json")) { A.panel = 0; app_set_config(p); }
+                else if (str_eq(path_name(p), "img.json")) { char *dir = path_dir(p); review_open_folder(dir); mem_free(dir); }
+                else review_open_folder(p);
+            }
+            ui_event(&e);
+        }
+        if (pipeline_running()) pipeline_tick();
+        resize();
+        int frames = got && e.type == PE_MOVE ? 1 : 2;           /* the second one shows what the first one changed */
+        for (int i = 0; i < 4; i++) { frame(); if (i + 1 >= frames && !ui_again()) break; }
+        plat_present(pixels, win_w, win_h);
+        if (got && e.type == PE_KEY && e.key == KEY_F12) save_ppm();
+    }
+    cancel_requested = 1;
+    plat_close();
+    return 0;
+}

@@ -1,0 +1,215 @@
+/* cuda_kernels.c - the operations of nn.h as programs for an NVIDIA card. This file is not part of the program itself:
+   tools/make_ptx.sh compiles it with clang to PTX text (src/cuda_ptx.c), which the graphics driver turns into code for
+   the card. The tests compile the same file for the processor (tests/cuda_emu.c, CUDA_EMU) to check it without a card.
+
+   Nothing from the C library may be used here. Feature maps are float, image x row x column x channel, as in nn.c.
+   Every result must be the same as that of nn.c: the comments there say what the operations mean. */
+#include "cuda_kernels.h"
+
+/* compiled as part of the program (all .c files of src) this file is empty */
+#if defined(__NVPTX__) || defined(CUDA_EMU)
+#ifdef CUDA_EMU
+extern __thread unsigned emu_tid_x, emu_ntid_x, emu_ctaid_x, emu_ctaid_y;
+#define KERNEL
+#define THREAD_X ((int)(emu_ctaid_x * emu_ntid_x + emu_tid_x))
+#define BLOCK_Y ((int)emu_ctaid_y)
+#else
+#define KERNEL __attribute__((nvptx_kernel))
+#define THREAD_X ((int)(__nvvm_read_ptx_sreg_ctaid_x() * __nvvm_read_ptx_sreg_ntid_x() + __nvvm_read_ptx_sreg_tid_x()))
+#define BLOCK_Y ((int)__nvvm_read_ptx_sreg_ctaid_y())
+#endif
+
+typedef long long i64;
+#define UNUSED(v) (void)(v)
+#define UNUSED6(a, b, c, d, e, f) (void)(a), (void)(b), (void)(c), (void)(d), (void)(e), (void)(f)
+/* the number of this thread in its image, and the image */
+#define INDEX int idx = first + THREAD_X; i64 img = (i64)image + BLOCK_Y
+
+static inline __attribute__((always_inline)) int mirror(int i, int n) {
+    if (n == 1) return 0;
+    while (i < 0 || i >= n) i = i < 0 ? -i : 2 * n - 2 - i;
+    return i;
+}
+
+/* out = x * wt + b per channel. One thread per value. out may be x. */
+KERNEL void k_affine(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, h, w, co, k, stride);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    i64 at = img * H * W * ci + idx;
+    int c = idx % ci;
+    float v = x[at] * wt[c] + b[c];
+    out[at] = (flags & CUDA_RELU) && !(v > 0) ? 0 : v;
+}
+
+/* out = x + y. One thread per value. out may be x or y. */
+KERNEL void k_add(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(wt, b, h, w, co, k); UNUSED(stride);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    i64 at = img * H * W * ci + idx;
+    float v = x[at] + y[at];
+    out[at] = (flags & CUDA_RELU) && !(v > 0) ? 0 : v;
+}
+
+/* out = x + y, y one value per channel and image. One thread per value. out may be x. */
+KERNEL void k_add_vector(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(wt, b, h, w, co, k); UNUSED(stride); UNUSED(flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    i64 at = img * H * W * ci + idx;
+    out[at] = x[at] + y[img * ci + idx % ci];
+}
+
+/* channels of x (ci), then those of y (co - ci). One thread per value of the output. */
+KERNEL void k_concat(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(wt, b, h, w, k, stride); UNUSED(flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * co) return;
+    int c = idx % co, c2 = co - ci;
+    i64 p = idx / co;
+    out[img * H * W * co + idx] = c < ci ? x[(img * H * W + p) * ci + c] : y[(img * H * W + p) * c2 + (c - ci)];
+}
+
+/* k x k maximum, stride 2, padding 1 for k = 3 and none otherwise. One thread per value of the output. */
+KERNEL void k_maxpool(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, co, stride, flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    int c = idx % ci, px = idx / ci % W, py = idx / ci / W, p = k == 3 ? 1 : 0;
+    const float *s = x + img * h * w * ci;
+    float m = -__builtin_inff();
+    for (int dy = 0; dy < k; dy++) for (int dx = 0; dx < k; dx++) {
+        int yy = py * 2 - p + dy, xx = px * 2 - p + dx;
+        if (yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
+        float v = s[((i64)yy * w + xx) * ci + c];
+        m = v > m ? v : m;
+    }
+    out[img * H * W * ci + idx] = m;
+}
+
+/* every pixel becomes 2 x 2. One thread per value of the output. */
+KERNEL void k_up2(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, co, k, stride); UNUSED(flags); UNUSED(h);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    int c = idx % ci, px = idx / ci % W, py = idx / ci / W;
+    out[img * H * W * ci + idx] = x[img * h * w * ci + ((i64)(py / 2) * w + px / 2) * ci + c];
+}
+
+/* enlarged 2x, bilinear, pixel centres aligned. One thread per value of the output. */
+KERNEL void k_bilinear2(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, co, k, stride); UNUSED(flags);
+    if (idx < 0 || (i64)idx >= (i64)H * W * ci) return;
+    int c = idx % ci, px = idx / ci % W, py = idx / ci / W;
+    float fy = (float)py * .5f - .25f, fx = (float)px * .5f - .25f;
+    if (fy < 0) fy = 0;
+    if (fx < 0) fx = 0;
+    int y0 = (int)fy, x0 = (int)fx, y1 = y0 + 1 < h ? y0 + 1 : h - 1, x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    float wy = fy - (float)y0, wx = fx - (float)x0;
+    const float *s = x + img * h * w * ci + c, *r0 = s + (i64)y0 * w * ci, *r1 = s + (i64)y1 * w * ci;
+    out[img * H * W * ci + idx] = (1 - wy) * ((1 - wx) * r0[(i64)x0 * ci] + wx * r0[(i64)x1 * ci]) + wy * ((1 - wx) * r1[(i64)x0 * ci] + wx * r1[(i64)x1 * ci]);
+}
+
+/* the average over the image. One thread per channel. */
+KERNEL void k_mean(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, H, W, co); UNUSED(k); UNUSED(stride); UNUSED(flags);
+    if (idx < 0 || idx >= ci) return;
+    const float *s = x + img * h * w * ci + idx;
+    double sum = 0;
+    for (int i = 0; i < h; i++) {
+        float line = 0;
+        for (int j = 0; j < w; j++) line += s[((i64)i * w + j) * ci];
+        sum += line;
+    }
+    out[img * ci + idx] = (float)(sum / ((double)h * w));
+}
+
+/* a vector (one value per channel) scaled to length 1. One thread per channel. out must not be x. */
+KERNEL void k_unit(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, wt, b, h, w, H); UNUSED(W); UNUSED(co); UNUSED(k); UNUSED(stride); UNUSED(flags);
+    if (idx < 0 || idx >= ci) return;
+    const float *s = x + img * ci;
+    double q = 0;
+    for (int c = 0; c < ci; c++) q += (double)s[c] * s[c];
+    out[img * ci + idx] = (float)(s[idx] / __builtin_sqrt(q));
+}
+
+/* out = wt x + b on a 1 x 1 map, wt[co][ci]. One thread per output channel. */
+KERNEL void k_linear(CUDA_PARAMS) {
+    INDEX;
+    UNUSED6(y, h, w, H, W, k); UNUSED(stride); UNUSED(flags);
+    if (idx < 0 || idx >= co) return;
+    const float *s = x + img * ci, *m = wt + (i64)idx * ci;
+    double v = b[idx];
+    for (int c = 0; c < ci; c++) v += (double)m[c] * s[c];
+    out[img * co + idx] = (float)v;
+}
+
+/* k x k convolution with stride, padding k / 2 (zero or mirrored), bias and relu.
+
+   One thread computes 2 x 2 neighbouring pixels of the output for CUDA_COG neighbouring output channels: 32 sums that
+   stay in registers, so that every value it loads is used several times. Thread number = (tile of 2 x 2 pixels) *
+   groups + group of channels: the threads next to each other read the same input and neighbouring weights.
+
+   wt is [k][k][ci][cop], cop = co rounded up to a multiple of CUDA_COG, the added weights 0 (cuda.c lays it out so).
+   At the right and lower edge of an odd-sized output the tile hangs over: those pixels are computed like their
+   neighbour and not stored. */
+KERNEL void k_conv(CUDA_PARAMS) {
+    INDEX;
+    UNUSED(y);
+    enum { G = CUDA_COG };
+    int cop = (co + G - 1) / G * G, groups = cop / G, TW = (W + 1) / 2, TH = (H + 1) / 2;
+    if (idx < 0 || (i64)idx >= (i64)TH * TW * groups) return;
+    int g = idx % groups, tile = idx / groups, tx = tile % TW, ty = tile / TW, p = k / 2;
+    int oy[2] = { ty * 2, ty * 2 + 1 < H ? ty * 2 + 1 : H - 1 }, ox[2] = { tx * 2, tx * 2 + 1 < W ? tx * 2 + 1 : W - 1 };
+    const float *xin = x + img * h * w * ci;
+    float a[4][G];
+    for (int j = 0; j < 4; j++) for (int q = 0; q < G; q++) a[j][q] = 0;
+    for (int ky = 0; ky < k; ky++) {
+        int iy[2], vy[2];
+        for (int r = 0; r < 2; r++) {
+            int v = oy[r] * stride - p + ky;
+            if (flags & CUDA_MIRROR) v = mirror(v, h);
+            vy[r] = v >= 0 && v < h;
+            iy[r] = vy[r] ? v : 0;
+        }
+        for (int kx = 0; kx < k; kx++) {
+            const float *s[4];
+            int ok[4];
+            for (int r = 0; r < 2; r++) for (int e = 0; e < 2; e++) {
+                int v = ox[e] * stride - p + kx;
+                if (flags & CUDA_MIRROR) v = mirror(v, w);
+                int vx = v >= 0 && v < w;
+                ok[r * 2 + e] = vy[r] && vx;
+                s[r * 2 + e] = xin + ((i64)iy[r] * w + (vx ? v : 0)) * ci;
+            }
+            const float *m = wt + (i64)(ky * k + kx) * ci * cop + g * G;
+            if (ok[0] && ok[1] && ok[2] && ok[3]) {
+                for (int c = 0; c < ci; c++, m += cop) {
+                    float v0 = s[0][c], v1 = s[1][c], v2 = s[2][c], v3 = s[3][c];
+                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; }
+                }
+            } else {                                               /* at the border: pixels outside count as 0 */
+                for (int c = 0; c < ci; c++, m += cop) {
+                    float v0 = ok[0] ? s[0][c] : 0, v1 = ok[1] ? s[1][c] : 0, v2 = ok[2] ? s[2][c] : 0, v3 = ok[3] ? s[3][c] : 0;
+                    for (int q = 0; q < G; q++) { float f = m[q]; a[0][q] += v0 * f; a[1][q] += v1 * f; a[2][q] += v2 * f; a[3][q] += v3 * f; }
+                }
+            }
+        }
+    }
+    float *o = out + img * H * W * co;
+#define STORE(j, r, e) \
+    if (ty * 2 + r < H && tx * 2 + e < W) { \
+        float *d = o + ((i64)(ty * 2 + r) * W + (tx * 2 + e)) * co + g * G; \
+        for (int q = 0; q < G && g * G + q < co; q++) { float v = a[j][q] + b[g * G + q]; d[q] = (flags & CUDA_RELU) && !(v > 0) ? 0 : v; } \
+    }
+    STORE(0, 0, 0) STORE(1, 0, 1) STORE(2, 1, 0) STORE(3, 1, 1)
+#undef STORE
+}
+#else
+typedef int cuda_kernels_not_used_here;
+#endif

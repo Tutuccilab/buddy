@@ -1,0 +1,918 @@
+/* viewer.c - see viewer.h.
+   The picture is made in two steps. First all image and label layers are combined into one picture of the size of the
+   image ("comp"); that is only done again for the part that changed (a brush stroke changes a few pixels, moving a
+   contrast slider everything). Then, every frame, the part of comp that is in view is copied to the window at the
+   current zoom, and the points, lines and texts are drawn over it. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include "viewer.h"
+
+const char *const viewer_colormaps[] = { "gray", "red", "green", "blue", "magenta", "cyan", "yellow", "gold", "lime", "orange" };
+const int viewer_colormap_count = COUNT(viewer_colormaps);
+static const Color cmap_colors[] = { 0xffffffff, 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffff00ff, 0xff00ffff, 0xffffff00, 0xffffd700, 0xff00ff00, 0xffffa500 };
+
+struct Change { int kind; Layer *layer; int group, n; int *idx; i32 *old, *neu; VShape shape; };
+enum { CHANGE_PIXELS, CHANGE_LINE };
+
+int viewer_colormap(const char *name) {
+    if (name && str_eqi(name, "grey")) return 0;
+    for (int i = 0; i < viewer_colormap_count; i++) if (name && str_eqi(name, viewer_colormaps[i])) return i;
+    return 0;
+}
+Color viewer_colormap_color(int cmap) { return cmap_colors[CLAMP(cmap, 0, viewer_colormap_count - 1)]; }
+
+static Color hsv(double h, double s, double v) {
+    h = (h - floor(h)) * 6;
+    int i = (int)h;
+    double f = h - i, p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
+    double r = i == 0 ? v : i == 1 ? q : i == 2 ? p : i == 3 ? p : i == 4 ? t : v;
+    double g = i == 0 ? t : i == 1 ? v : i == 2 ? v : i == 3 ? q : i == 4 ? p : p;
+    double b = i == 0 ? p : i == 1 ? p : i == 2 ? t : i == 3 ? v : i == 4 ? v : q;
+    return 0xff000000 | (u32)(r * 255 + 0.5) << 16 | (u32)(g * 255 + 0.5) << 8 | (u32)(b * 255 + 0.5);
+}
+static Color label_table[4096];
+Color viewer_label_color(i32 label) {
+    if (!label_table[1]) for (int i = 0; i < 4096; i++) {
+        double h = i * 0.6180339887498949, s = 0.55 + 0.45 * fmod(i * 0.3819660112501051 * 3, 1.0);
+        label_table[i] = hsv(h, s, 1.0);
+    }
+    return label ? label_table[(u32)label & 4095] : 0;
+}
+
+Viewer *viewer_new(void) {
+    Viewer *v = NEW(Viewer, 1);
+    v->zoom = 1; v->fit = true; v->max_proj = false; v->comp_all = true;
+    return v;
+}
+static void changes_free(Change *c, int n) { for (int i = 0; i < n; i++) { mem_free(c[i].idx); mem_free(c[i].old); mem_free(c[i].neu); } }
+void viewer_forget_undo(Viewer *v) {
+    changes_free(v->undo.v, v->undo.n); changes_free(v->redo.v, v->redo.n);
+    v->undo.n = v->redo.n = 0;
+}
+static void layer_free(Layer *l) {
+    mem_free(l->name);
+    arr_free(&l->data); arr_free(&l->proj);
+    mem_free(l->lut);
+    viewer_points_clear(l);
+    mem_free(l->points.v); mem_free(l->shapes.v);
+    mem_free(l);
+}
+static void extent(Viewer *v) {
+    v->w = v->h = 0; v->nz = 1;
+    for (int i = 0; i < v->layers.n; i++) {
+        Layer *l = v->layers.v[i];
+        if (!l->data.p) continue;
+        v->w = MAX(v->w, l->data.w); v->h = MAX(v->h, l->data.h); v->nz = MAX(v->nz, l->data.d);
+    }
+    v->z = CLAMP(v->z, 0, v->nz - 1);
+}
+void viewer_clear(Viewer *v) {
+    viewer_forget_undo(v);
+    for (int i = 0; i < v->layers.n; i++) layer_free(v->layers.v[i]);
+    v->layers.n = 0; v->selected = NULL; v->lines = NULL;
+    v->stroke = v->lining = v->panning = false;
+    v->edits = 0; v->fit = true; v->tool = TOOL_PAN;
+    mem_free(v->touched); v->touched = NULL;
+    extent(v);
+    viewer_changed(v);
+}
+void viewer_changed(Viewer *v) { v->comp_all = true; }
+void viewer_take(Viewer *v, Viewer *from) {
+    int w = v->w, h = v->h;
+    double zoom = v->zoom, ox = v->ox, oy = v->oy;
+    bool had = v->layers.n > 0;
+    viewer_clear(v);
+    mem_free(v->layers.v);
+    v->layers = from->layers;
+    v->selected = from->selected; v->lines = from->lines;
+    mem_free(from);
+    extent(v);
+    if (had && v->w == w && v->h == h) { v->zoom = zoom; v->ox = ox; v->oy = oy; v->fit = false; }      /* same size: the view stays */
+    viewer_changed(v);
+}
+
+static Layer *add(Viewer *v, LayerKind kind, const char *name) {
+    Layer *l = NEW(Layer, 1);
+    l->name = str_dup(name); l->kind = kind; l->visible = true; l->opacity = 1; l->wanted = -1; l->brush = 10; l->selected = 1; l->z_range = 2;
+    PUSH(v->layers, l);
+    if (!v->selected) v->selected = l;
+    return l;
+}
+static void min_max(Arr a, double *lo, double *hi) {
+    size_t n = arr_count(a);
+    double mn = 1e300, mx = -1e300;
+    if (a.type == U16) { const u16 *p = a.p; u16 x = 65535, y = 0; for (size_t i = 0; i < n; i++) { if (p[i] < x) x = p[i]; if (p[i] > y) y = p[i]; } mn = x; mx = y; }
+    else if (a.type == U8) { const u8 *p = a.p; u8 x = 255, y = 0; for (size_t i = 0; i < n; i++) { if (p[i] < x) x = p[i]; if (p[i] > y) y = p[i]; } mn = x; mx = y; }
+    else { const float *p = a.p; for (size_t i = 0; i < n; i++) { if (p[i] < mn) mn = p[i]; if (p[i] > mx) mx = p[i]; } }
+    if (!n || mn > mx) { mn = 0; mx = 1; }
+    *lo = mn; *hi = mx;
+}
+Layer *viewer_add_image(Viewer *v, const char *name, Arr data, const char *colormap) {
+    Layer *l = add(v, LAYER_IMAGE, name);
+    if (data.type != U8 && data.type != U16 && data.type != F32) { Arr f = arr_to(data, F32); arr_free(&data); data = f; }
+    l->data = data;
+    l->cmap = viewer_colormap(colormap);
+    l->blend = BLEND_ADDITIVE;
+    min_max(data, &l->range_lo, &l->range_hi);
+    if (l->range_hi <= l->range_lo) l->range_hi = l->range_lo + 1;
+    l->lo = l->auto_lo = l->range_lo; l->hi = l->auto_hi = l->range_hi;
+    extent(v);
+    viewer_changed(v);
+    return l;
+}
+Layer *viewer_add_labels(Viewer *v, const char *name, Arr data, LabelColors colors) {
+    Layer *l = add(v, LAYER_LABELS, name);
+    l->file_type = data.type;
+    if (data.type != U8 && data.type != I32) { Arr f = arr_to(data, I32); arr_free(&data); data = f; }
+    l->data = data;
+    l->colors = colors;
+    l->blend = colors == COLORS_BUDS ? BLEND_TRANSLUCENT : BLEND_ADDITIVE;
+    l->opacity = 0.7;
+    extent(v);
+    viewer_changed(v);
+    return l;
+}
+Layer *viewer_add_points(Viewer *v, const char *name, Symbol symbol) { Layer *l = add(v, LAYER_POINTS, name); l->symbol = symbol; return l; }
+Layer *viewer_add_shapes(Viewer *v, const char *name) { return add(v, LAYER_SHAPES, name); }
+void viewer_point(Layer *l, double z, double y, double x, double size, Color c, const char *tip, const char *text) {
+    VPoint p = { (float)z, (float)y, (float)x, (float)size, c, tip ? str_dup(tip) : NULL, text ? str_dup(text) : NULL };
+    PUSH(l->points, p);
+}
+void viewer_shape(Layer *l, ShapeKind kind, double y0, double x0, double y1, double x1, Color edge, Color face, double width) {
+    VShape s = { kind, (float)y0, (float)x0, (float)y1, (float)x1, edge, face, (float)width };
+    PUSH(l->shapes, s);
+}
+void viewer_points_clear(Layer *l) {
+    for (int i = 0; i < l->points.n; i++) { mem_free(l->points.v[i].tip); mem_free(l->points.v[i].text); }
+    l->points.n = 0;
+}
+void viewer_shapes_clear(Layer *l) { l->shapes.n = 0; }
+Layer *viewer_find(Viewer *v, const char *name) {
+    for (int i = 0; i < v->layers.n; i++) if (str_eq(v->layers.v[i]->name, name)) return v->layers.v[i];
+    return NULL;
+}
+void viewer_remove(Viewer *v, Layer *l) {
+    for (int i = 0; i < v->layers.n; i++) if (v->layers.v[i] == l) {
+        memmove(v->layers.v + i, v->layers.v + i + 1, sizeof(Layer *) * (size_t)(v->layers.n - i - 1));
+        v->layers.n--;
+        viewer_forget_undo(v);
+        if (v->selected == l) v->selected = v->layers.n ? v->layers.v[MIN(i, v->layers.n - 1)] : NULL;
+        if (v->lines == l) v->lines = NULL;
+        layer_free(l);
+        extent(v);
+        viewer_changed(v);
+        return;
+    }
+}
+void viewer_move_after(Viewer *v, Layer *l, Layer *below) {
+    int from = -1;
+    for (int i = 0; i < v->layers.n; i++) if (v->layers.v[i] == l) from = i;
+    if (from < 0) return;
+    memmove(v->layers.v + from, v->layers.v + from + 1, sizeof(Layer *) * (size_t)(v->layers.n - from - 1));
+    int to = 0;
+    for (int i = 0; i < v->layers.n - 1; i++) if (v->layers.v[i] == below) to = i + 1;
+    memmove(v->layers.v + to + 1, v->layers.v + to, sizeof(Layer *) * (size_t)(v->layers.n - 1 - to));
+    v->layers.v[to] = l;
+    viewer_changed(v);
+}
+void viewer_select(Viewer *v, Layer *l) {
+    v->selected = l;
+    if (v->tool != TOOL_PAN && v->tool != TOOL_LINE && !(l && l->kind == LAYER_LABELS && l->editable)) v->tool = TOOL_PAN;
+}
+
+/* ---- label masks ---- */
+static inline i32 lab_get(const Layer *l, size_t i) { return l->data.type == U8 ? ((const u8 *)l->data.p)[i] : ((const i32 *)l->data.p)[i]; }
+static inline void lab_set(Layer *l, size_t i, i32 value) { if (l->data.type == U8) ((u8 *)l->data.p)[i] = (u8)value; else ((i32 *)l->data.p)[i] = value; }
+i32 viewer_label_at(const Layer *l, int z, int y, int x) {
+    if (!l->data.p || y < 0 || x < 0 || y >= l->data.h || x >= l->data.w) return 0;
+    z = CLAMP(z, 0, l->data.d - 1);
+    return lab_get(l, ((size_t)z * (size_t)l->data.h + (size_t)y) * (size_t)l->data.w + (size_t)x);
+}
+static void dirty(Viewer *v, int x0, int y0, int x1, int y1) {
+    if (v->dx1 <= v->dx0 || v->dy1 <= v->dy0) { v->dx0 = x0; v->dy0 = y0; v->dx1 = x1; v->dy1 = y1; }
+    else { v->dx0 = MIN(v->dx0, x0); v->dy0 = MIN(v->dy0, y0); v->dx1 = MAX(v->dx1, x1); v->dy1 = MAX(v->dy1, y1); }
+}
+static int group_counter, group_depth;
+void viewer_group_begin(Viewer *v) { if (!group_depth++) v->group = ++group_counter; }
+void viewer_group_end(Viewer *v) { if (group_depth > 0 && !--group_depth) v->group = 0; }
+static void record(Viewer *v, Change c) {
+    bool own = !group_depth;
+    if (own) viewer_group_begin(v);
+    c.group = v->group;
+    PUSH(v->undo, c);
+    changes_free(v->redo.v, v->redo.n);
+    v->redo.n = 0;
+    v->edits++;
+    if (own) viewer_group_end(v);
+}
+void viewer_replace(Viewer *v, Layer *l, const void *values) {
+    size_t n = arr_count(l->data);
+    struct { int *v; int n, cap; } idx = {0};
+    struct { i32 *v; int n, cap; } old = {0}, neu = {0};
+    for (size_t i = 0; i < n; i++) {
+        i32 a = lab_get(l, i), b = l->data.type == U8 ? ((const u8 *)values)[i] : ((const i32 *)values)[i];
+        if (a == b) continue;
+        PUSH(idx, (int)i); PUSH(old, a); PUSH(neu, b);
+        lab_set(l, i, b);
+    }
+    if (!idx.n) return;
+    Change c = { CHANGE_PIXELS, l, 0, idx.n, idx.v, old.v, neu.v, {0} };
+    record(v, c);
+    arr_free(&l->proj);
+    viewer_changed(v);
+}
+static void apply_change(Viewer *v, Change *c, bool undo) {
+    if (c->kind == CHANGE_LINE) {
+        if (undo) { if (c->layer->shapes.n) c->layer->shapes.n--; }
+        else PUSH(c->layer->shapes, c->shape);
+        return;
+    }
+    const i32 *values = undo ? c->old : c->neu;
+    for (int i = 0; i < c->n; i++) lab_set(c->layer, (size_t)c->idx[i], values[i]);
+    arr_free(&c->layer->proj);
+    (void)v;
+}
+static void step_history(Viewer *v, bool undo) {
+    __typeof__(v->undo) *from = undo ? &v->undo : &v->redo, *to = undo ? &v->redo : &v->undo;
+    if (!from->n) return;
+    int group = from->v[from->n - 1].group;
+    while (from->n && from->v[from->n - 1].group == group) {
+        Change c = from->v[--from->n];
+        apply_change(v, &c, undo);
+        PUSH(*to, c);
+    }
+    v->edits++;
+    viewer_changed(v);
+}
+void viewer_undo(Viewer *v) { step_history(v, true); }
+static void drop_lines(__typeof__(((Viewer *)0)->undo) *list) {
+    int n = 0;
+    for (int i = 0; i < list->n; i++) if (list->v[i].kind != CHANGE_LINE) list->v[n++] = list->v[i];
+    list->n = n;
+}
+void viewer_lines_clear(Viewer *v) {
+    if (!v->lines) return;
+    v->lines->shapes.n = 0;
+    drop_lines(&v->undo); drop_lines(&v->redo);
+}
+void viewer_redo(Viewer *v) { step_history(v, false); }
+
+static size_t plane_base(const Viewer *v, const Layer *l) { return l->data.d > 1 ? (size_t)CLAMP(v->z, 0, l->data.d - 1) * (size_t)l->data.h * (size_t)l->data.w : 0; }
+static void touch(Viewer *v, Layer *l, size_t i, i32 value) {
+    i32 old = lab_get(l, i);
+    if (old == value) return;
+    if (!v->touched[i]) { v->touched[i] = 1; PUSH(v->stroke_idx, (int)i); PUSH(v->stroke_old, old); }
+    lab_set(l, i, value);
+}
+static void paint_disc(Viewer *v, Layer *l, double fy, double fx, i32 value) {
+    double r = MAX(l->brush, 1) / 2.0;
+    int y0 = MAX((int)floor(fy - r), 0), y1 = MIN((int)ceil(fy + r), l->data.h - 1);
+    int x0 = MAX((int)floor(fx - r), 0), x1 = MIN((int)ceil(fx + r), l->data.w - 1);
+    size_t base = plane_base(v, l);
+    for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+        double dy = y + 0.5 - fy, dx = x + 0.5 - fx;
+        if (dy * dy + dx * dx <= r * r || (y == (int)fy && x == (int)fx)) touch(v, l, base + (size_t)y * (size_t)l->data.w + (size_t)x, value);
+    }
+    if (x1 >= x0 && y1 >= y0) dirty(v, x0, y0, x1 + 1, y1 + 1);
+}
+static void paint_line(Viewer *v, Layer *l, double y0, double x0, double y1, double x1, i32 value) {
+    double len = hypot(y1 - y0, x1 - x0), step = MAX(MAX(l->brush, 1) / 4.0, 0.5);
+    int n = MAX((int)ceil(len / step), 1);
+    for (int i = 1; i <= n; i++) paint_disc(v, l, y0 + (y1 - y0) * i / n, x0 + (x1 - x0) * i / n, value);
+}
+static void flood(Viewer *v, Layer *l, int y, int x, i32 value) {
+    if (y < 0 || x < 0 || y >= l->data.h || x >= l->data.w) return;
+    size_t base = plane_base(v, l);
+    int w = l->data.w, h = l->data.h;
+    i32 old = lab_get(l, base + (size_t)y * (size_t)w + (size_t)x);
+    if (old == value) return;
+    struct { int *v; int n, cap; } todo = {0};
+    PUSH(todo, y * w + x);
+    touch(v, l, base + (size_t)(y * w + x), value);
+    while (todo.n) {
+        int p = todo.v[--todo.n], py = p / w, px = p % w;
+        static const int dy[4] = { -1, 1, 0, 0 }, dx[4] = { 0, 0, -1, 1 };
+        for (int d = 0; d < 4; d++) {
+            int yy = py + dy[d], xx = px + dx[d];
+            if (yy < 0 || xx < 0 || yy >= h || xx >= w) continue;
+            size_t q = base + (size_t)yy * (size_t)w + (size_t)xx;
+            if (lab_get(l, q) != old) continue;
+            touch(v, l, q, value);
+            PUSH(todo, yy * w + xx);
+        }
+    }
+    mem_free(todo.v);
+    dirty(v, 0, 0, w, h);
+}
+static void stroke_begin(Viewer *v, Layer *l) {
+    mem_free(v->touched);
+    v->touched = NEW(u8, arr_count(l->data));
+    v->stroke_idx.n = v->stroke_old.n = 0;
+    v->stroke = true;
+}
+static void stroke_end(Viewer *v, Layer *l) {
+    v->stroke = false;
+    int n = v->stroke_idx.n;
+    if (!n) return;
+    Change c = { CHANGE_PIXELS, l, 0, n, NEW_RAW(int, n), NEW_RAW(i32, n), NEW_RAW(i32, n), {0} };
+    memcpy(c.idx, v->stroke_idx.v, sizeof(int) * (size_t)n);
+    memcpy(c.old, v->stroke_old.v, sizeof(i32) * (size_t)n);
+    for (int i = 0; i < n; i++) c.neu[i] = lab_get(l, (size_t)c.idx[i]);
+    record(v, c);
+    arr_free(&l->proj);
+}
+
+/* ---- combining the image and label layers ---- */
+static const void *shown_plane(Viewer *v, Layer *l) {
+    if (l->data.d <= 1) return l->data.p;
+    if (v->max_proj) {
+        if (!l->proj.p) l->proj = max_project(l->data);
+        return l->proj.p;
+    }
+    return arr_plane(l->data, CLAMP(v->z, 0, l->data.d - 1));
+}
+static void make_lut(Layer *l) {
+    int n = l->data.type == U8 ? 256 : 65536;
+    if (l->lut && l->lut_lo == l->lo && l->lut_hi == l->hi) return;
+    if (!l->lut) l->lut = NEW_RAW(u8, 65536);
+    double span = l->hi > l->lo ? l->hi - l->lo : 1;
+    for (int i = 0; i < n; i++) { double t = (i - l->lo) / span; l->lut[i] = (u8)(CLAMP(t, 0, 1) * 255 + 0.5); }
+    l->lut_lo = l->lo; l->lut_hi = l->hi;
+}
+typedef struct { Viewer *v; const void *plane[64]; Layer *layer[64]; int n, x0, y0, x1, y1, rows; } CompJob;
+static void comp_rows(void *ctx, int band) {
+    CompJob *j = ctx;
+    Viewer *v = j->v;
+    int w = j->x1 - j->x0;
+    int *acc = malloc(sizeof(int) * 3 * (size_t)w);
+    if (!acc) return;
+    int ya = j->y0 + band * j->rows, yb = MIN(ya + j->rows, j->y1);
+    for (int y = ya; y < yb; y++) {
+        memset(acc, 0, sizeof(int) * 3 * (size_t)w);
+        for (int k = 0; k < j->n; k++) {
+            Layer *l = j->layer[k];
+            if (y >= l->data.h) continue;
+            int lw = l->data.w, xe = MIN(j->x1, lw);
+            int op = (int)(l->opacity * 256 + 0.5);
+            if (l->kind == LAYER_IMAGE) {
+                Color c = cmap_colors[l->cmap];
+                int cr = (int)(c >> 16 & 255) * op >> 8, cg = (int)(c >> 8 & 255) * op >> 8, cb = (int)(c & 255) * op >> 8;
+                double span = l->hi > l->lo ? l->hi - l->lo : 1;
+                for (int x = j->x0; x < xe; x++) {
+                    int t;
+                    size_t i = (size_t)y * (size_t)lw + (size_t)x;
+                    if (l->data.type == U16) t = l->lut[((const u16 *)j->plane[k])[i]];
+                    else if (l->data.type == U8) t = l->lut[((const u8 *)j->plane[k])[i]];
+                    else { double f = (((const float *)j->plane[k])[i] - l->lo) / span; t = (int)(CLAMP(f, 0, 1) * 255 + 0.5); }
+                    int *a = acc + 3 * (x - j->x0);
+                    if (l->blend == BLEND_ADDITIVE) { a[0] += t * cr >> 8; a[1] += t * cg >> 8; a[2] += t * cb >> 8; }
+                    else {
+                        a[0] = (MIN(a[0], 255) * (256 - op) >> 8) + (t * cr >> 8); a[1] = (MIN(a[1], 255) * (256 - op) >> 8) + (t * cg >> 8);
+                        a[2] = (MIN(a[2], 255) * (256 - op) >> 8) + (t * cb >> 8);
+                    }
+                }
+            } else {
+                const u8 *p8 = l->data.type == U8 ? j->plane[k] : NULL;
+                const i32 *p32 = p8 ? NULL : j->plane[k];
+                int lh = l->data.h;
+#define LAB(yy, xx) (p8 ? (i32)p8[(size_t)(yy) * (size_t)lw + (size_t)(xx)] : p32[(size_t)(yy) * (size_t)lw + (size_t)(xx)])
+                for (int x = j->x0; x < xe; x++) {
+                    i32 value = LAB(y, x);
+                    if (!value) continue;
+                    Color c;
+                    int alpha = op;
+                    if (l->colors == COLORS_BUDS) {
+                        if (value == 1) c = 0xffff0000;
+                        else if (value == 3) { c = 0xffffffff; alpha = op / 4; }
+                        else continue;
+                    } else c = viewer_label_color(value);
+                    if (l->contour) {
+                        bool edge = (x > 0 && LAB(y, x - 1) != value) || (x + 1 < lw && LAB(y, x + 1) != value) ||
+                                    (y > 0 && LAB(y - 1, x) != value) || (y + 1 < lh && LAB(y + 1, x) != value);
+                        if (!edge) continue;
+                        alpha = MIN(alpha * 2 + 64, 256);
+                    }
+                    int *a = acc + 3 * (x - j->x0);
+                    int cr = (int)(c >> 16 & 255), cg = (int)(c >> 8 & 255), cb = (int)(c & 255);
+                    if (l->blend == BLEND_ADDITIVE) { a[0] += cr * alpha >> 8; a[1] += cg * alpha >> 8; a[2] += cb * alpha >> 8; }
+                    else {
+                        a[0] = (MIN(a[0], 255) * (256 - alpha) + cr * alpha) >> 8; a[1] = (MIN(a[1], 255) * (256 - alpha) + cg * alpha) >> 8;
+                        a[2] = (MIN(a[2], 255) * (256 - alpha) + cb * alpha) >> 8;
+                    }
+                }
+#undef LAB
+            }
+        }
+        u32 *out = v->comp + (size_t)y * (size_t)v->comp_w + j->x0;
+        for (int x = 0; x < w; x++) {
+            int r = MIN(acc[3 * x], 255), g = MIN(acc[3 * x + 1], 255), b = MIN(acc[3 * x + 2], 255);
+            out[x] = (u32)r << 16 | (u32)g << 8 | (u32)b;
+        }
+    }
+    free(acc);
+}
+static void composite(Viewer *v) {
+    if (v->comp_w != v->w || v->comp_h != v->h || !v->comp) {
+        mem_free(v->comp);
+        for (int i = 0; i < 3; i++) { mem_free(v->mip[i]); v->mip[i] = NULL; }
+        v->comp_w = v->w; v->comp_h = v->h;
+        v->comp = NEW(u32, (size_t)MAX(v->w, 1) * (size_t)MAX(v->h, 1));
+        v->comp_all = true;
+    }
+    if (v->comp_all) { v->dx0 = v->dy0 = 0; v->dx1 = v->w; v->dy1 = v->h; }
+    v->comp_all = false;
+    if (v->dx1 <= v->dx0 || v->dy1 <= v->dy0) return;
+    CompJob j = { .v = v, .x0 = MAX(v->dx0, 0), .y0 = MAX(v->dy0, 0), .x1 = MIN(v->dx1, v->w), .y1 = MIN(v->dy1, v->h) };
+    for (int i = 0; i < v->layers.n && j.n < 64; i++) {
+        Layer *l = v->layers.v[i];
+        if (!l->visible || !l->data.p || l->opacity <= 0 || (l->kind != LAYER_IMAGE && l->kind != LAYER_LABELS)) continue;
+        if (l->kind == LAYER_IMAGE && l->data.type != F32) make_lut(l);
+        j.plane[j.n] = shown_plane(v, l);
+        j.layer[j.n++] = l;
+    }
+    v->dx0 = v->dy0 = v->dx1 = v->dy1 = 0;
+    if (j.x1 <= j.x0 || j.y1 <= j.y0) return;
+    int rows = j.y1 - j.y0;
+    j.rows = rows * (j.x1 - j.x0) < 100000 ? rows : MAX(rows / (cpu_count() * 4) + 1, 16);
+    parallel_for((rows + j.rows - 1) / j.rows, comp_rows, &j);
+    v->mips_old = true;
+}
+/* smaller copies for when the image is shown much smaller than it is (every pixel is the mean of 2 x 2) */
+static void make_mips(Viewer *v) {
+    const u32 *src = v->comp;
+    int w = v->comp_w, h = v->comp_h;
+    for (int m = 0; m < 3; m++) {
+        int mw = MAX(w / 2, 1), mh = MAX(h / 2, 1);
+        if (!v->mip[m]) v->mip[m] = NEW_RAW(u32, (size_t)mw * (size_t)mh);
+        for (int y = 0; y < mh; y++) {
+            const u32 *a = src + (size_t)MIN(2 * y, h - 1) * (size_t)w, *b = src + (size_t)MIN(2 * y + 1, h - 1) * (size_t)w;
+            u32 *o = v->mip[m] + (size_t)y * (size_t)mw;
+            for (int x = 0; x < mw; x++) {
+                int x0 = MIN(2 * x, w - 1), x1 = MIN(2 * x + 1, w - 1);
+                u32 p = a[x0], q = a[x1], r = b[x0], s = b[x1];
+                u32 rb = ((p & 0xff00ff) + (q & 0xff00ff) + (r & 0xff00ff) + (s & 0xff00ff) + 0x020002) >> 2 & 0xff00ff;
+                u32 g = ((p & 0x00ff00) + (q & 0x00ff00) + (r & 0x00ff00) + (s & 0x00ff00) + 0x000200) >> 2 & 0x00ff00;
+                o[x] = rb | g;
+            }
+        }
+        src = v->mip[m]; w = mw; h = mh;
+    }
+    v->mips_old = false;
+}
+
+typedef struct { Viewer *v; Rect r; u32 *px; int pw; const u32 *src; int sw, sh; double zoom, ox, oy; int *xmap; int rows; } BlitJob;
+static void blit_rows(void *ctx, int band) {
+    BlitJob *j = ctx;
+    int ya = j->r.y + band * j->rows, yb = MIN(ya + j->rows, j->r.y + j->r.h);
+    for (int sy = ya; sy < yb; sy++) {
+        u32 *out = j->px + (size_t)sy * (size_t)j->pw + j->r.x;
+        int iy = (int)floor(j->oy + (sy - j->r.y + 0.5) / j->zoom);
+        if (iy < 0 || iy >= j->sh) { for (int x = 0; x < j->r.w; x++) out[x] = T.canvas & 0xffffff; continue; }
+        const u32 *row = j->src + (size_t)iy * (size_t)j->sw;
+        for (int x = 0; x < j->r.w; x++) out[x] = j->xmap[x] < 0 ? (T.canvas & 0xffffff) : row[j->xmap[x]];
+    }
+}
+
+/* ---- the canvas ---- */
+static double sx_of(const Viewer *v, double x) { return v->canvas.x + (x - v->ox) * v->zoom; }
+static double sy_of(const Viewer *v, double y) { return v->canvas.y + (y - v->oy) * v->zoom; }
+
+static void fit(Viewer *v, Rect r) {
+    if (v->w <= 0 || v->h <= 0 || r.w <= 0 || r.h <= 0) { v->zoom = 1; v->ox = v->oy = 0; return; }
+    v->zoom = MIN((double)(r.w - S(16)) / v->w, (double)(r.h - S(16)) / v->h);
+    if (v->zoom <= 0) v->zoom = 0.01;
+    v->ox = v->w / 2.0 - r.w / 2.0 / v->zoom;
+    v->oy = v->h / 2.0 - r.h / 2.0 / v->zoom;
+}
+static void zoom_at(Viewer *v, double factor, int mx, int my) {
+    double ix = v->ox + (mx - v->canvas.x) / v->zoom, iy = v->oy + (my - v->canvas.y) / v->zoom;
+    double z = CLAMP(v->zoom * factor, 0.02, 64);
+    v->zoom = z;
+    v->ox = ix - (mx - v->canvas.x) / z;
+    v->oy = iy - (my - v->canvas.y) / z;
+}
+
+static void text_outlined(int x, int y, const char *s, int style, Color c) {
+    int d = MAX(S(1), 1);
+    draw_text(x - d, y, s, style, 0xc0000000); draw_text(x + d, y, s, style, 0xc0000000);
+    draw_text(x, y - d, s, style, 0xc0000000); draw_text(x, y + d, s, style, 0xc0000000);
+    draw_text(x, y, s, style, c);
+}
+static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
+    const char *tip = NULL;
+    int mx = ui_mouse_x(), my = ui_mouse_y();
+    double thin = MAX(1.5 * ui_scale, 1.0);
+    for (int i = 0; i < v->layers.n; i++) {
+        Layer *l = v->layers.v[i];
+        if (!l->visible || l->opacity <= 0) continue;
+        if (l->kind == LAYER_SHAPES) {
+            for (int k = 0; k < l->shapes.n; k++) {
+                VShape *s = &l->shapes.v[k];
+                double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
+                if (MAX(x0, x1) < r.x - 50 || MIN(x0, x1) > r.x + r.w + 50 || MAX(y0, y1) < r.y - 50 || MIN(y0, y1) > r.y + r.h + 50) continue;
+                double width = MAX(s->width * v->zoom, thin);
+                Color edge = color_alpha(s->edge, l->opacity), face = color_alpha(s->face, l->opacity);
+                if (s->kind == SHAPE_LINE) draw_line(x0, y0, x1, y1, width, edge);
+                else if (s->kind == SHAPE_ELLIPSE) draw_ellipse((x0 + x1) / 2, (y0 + y1) / 2, fabs(x1 - x0) / 2, fabs(y1 - y0) / 2, width, edge, face);
+                else draw_box(MIN(x0, x1), MIN(y0, y1), MAX(x0, x1), MAX(y0, y1), width, edge);
+            }
+        } else if (l->kind == LAYER_POINTS) {
+            bool by_z = l->has_z && !v->max_proj && v->nz > 1;
+            for (int k = 0; k < l->points.n; k++) {
+                VPoint *p = &l->points.v[k];
+                double alpha = l->opacity;
+                if (by_z) {
+                    double dz = fabs(p->z - v->z);
+                    if (dz > l->z_range + 0.01) continue;
+                    alpha *= 1 - 0.7 * dz / (l->z_range + 1);
+                }
+                double x = sx_of(v, p->x + 0.5), y = sy_of(v, p->y + 0.5);
+                double half = p->size * v->zoom / 2;
+                if (x + half < r.x - 20 || x - half > r.x + r.w + 20 || y + half < r.y - 20 || y - half > r.y + r.h + 20) continue;
+                Color c = color_alpha(p->color, alpha);
+                bool inside = false;
+                switch (l->symbol) {
+                case SYM_SQUARE:
+                    draw_box(x - half, y - half, x + half, y + half, MAX(2.5 * ui_scale, 2), c);
+                    inside = fabs(mx - x) <= half + 2 && fabs(my - y) <= half + 2;
+                    break;
+                case SYM_TEXT:
+                    if (p->text) {
+                        int tw = text_width(p->text, FONT_NORMAL | FONT_BOLD), th = line_height(FONT_NORMAL);
+                        text_outlined((int)(x - tw / 2.0), (int)(y - th / 2.0), p->text, FONT_NORMAL | FONT_BOLD, c);
+                        inside = fabs(mx - x) <= tw / 2.0 + 3 && fabs(my - y) <= th / 2.0 + 2;
+                    }
+                    break;
+                case SYM_CROSS: {
+                    double h = MAX(half * 0.7, 3.5 * ui_scale);
+                    draw_line(x - h, y - h, x + h, y + h, thin, c);
+                    draw_line(x - h, y + h, x + h, y - h, thin, c);
+                    inside = hypot(mx - x, my - y) <= h + 1;
+                    break;
+                }
+                case SYM_DISC: case SYM_RING: default: {
+                    double rad = MAX(half, 4.5 * ui_scale);              /* never smaller than this on the screen */
+                    draw_ring(x, y, rad, l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : thin, c);
+                    inside = hypot(mx - x, my - y) <= rad + 1;
+                }
+                }
+                if (hover && inside && p->tip) tip = p->tip;
+            }
+        }
+    }
+    return tip;
+}
+
+static bool can_edit(const Viewer *v) {
+    Layer *l = v->selected;
+    return l && l->kind == LAYER_LABELS && l->editable && l->visible && !(v->max_proj && l->data.d > 1);
+}
+
+void viewer_canvas(Viewer *v, Rect r) {
+    Id id = ui_id("viewer canvas");
+    v->canvas = r;
+    /* a view that still is as "fit" left it follows the size of the window */
+    if (!v->fit && v->w > 0 && (r.w != v->fit_w || r.h != v->fit_h) && v->zoom == v->fit_zoom && v->ox == v->fit_ox && v->oy == v->fit_oy) v->fit = true;
+    if (v->fit && r.w > 0 && r.h > 0 && v->w > 0) {
+        fit(v, r);
+        v->fit = false;
+        v->fit_w = r.w; v->fit_h = r.h; v->fit_zoom = v->zoom; v->fit_ox = v->ox; v->fit_oy = v->oy;
+    }
+    Touch t = ui_touch(id, r);
+    bool hover = ui_hovered(r);
+    int mx = ui_mouse_x(), my = ui_mouse_y();
+    double ix = v->ox + (mx - r.x) / v->zoom, iy = v->oy + (my - r.y) / v->zoom;      /* the mouse in pixels of the image */
+    Layer *sel = v->selected;
+    bool edit = can_edit(v);
+    Tool tool = v->tool;
+    if ((tool == TOOL_PAINT || tool == TOOL_ERASE || tool == TOOL_FILL || tool == TOOL_PICK) && !edit) tool = TOOL_PAN;
+    if (tool == TOOL_LINE && !(v->lines && v->lines->visible)) tool = TOOL_PAN;
+
+    /* zoom and pan */
+    if (hover && ui_wheel() != 0) {
+        if (ui_mods() & MOD_CTRL) v->z = CLAMP(v->z + (ui_wheel() > 0 ? 1 : -1), 0, v->nz - 1), viewer_changed(v);
+        else zoom_at(v, pow(1.25, ui_wheel()), mx, my);
+        ui_use_wheel();
+        ui_refresh();
+    }
+    bool pan_button = (hover && !ui_is_active(id) && (ui_mouse_pressed(1) || ui_mouse_pressed(2))) || (t.pressed && tool == TOOL_PAN);
+    if (pan_button && !v->stroke && !v->lining) { v->panning = true; v->pan_x = mx; v->pan_y = my; ui_set_active(id); }
+    if (v->panning) {
+        if (!ui_mouse_down(0) && !ui_mouse_down(1) && !ui_mouse_down(2)) v->panning = false;
+        else {
+            v->ox -= (mx - v->pan_x) / v->zoom; v->oy -= (my - v->pan_y) / v->zoom;
+            v->pan_x = mx; v->pan_y = my;
+        }
+    } else if (t.pressed && (tool == TOOL_PAINT || tool == TOOL_ERASE)) {
+        stroke_begin(v, sel);
+        paint_disc(v, sel, iy, ix, tool == TOOL_ERASE ? 0 : sel->selected);
+        v->last_y = iy; v->last_x = ix;
+    } else if (v->stroke && t.held) {
+        if (iy != v->last_y || ix != v->last_x) paint_line(v, sel, v->last_y, v->last_x, iy, ix, v->tool == TOOL_ERASE ? 0 : sel->selected);
+        v->last_y = iy; v->last_x = ix;
+    } else if (t.pressed && tool == TOOL_FILL) {
+        stroke_begin(v, sel);
+        flood(v, sel, (int)floor(iy), (int)floor(ix), sel->selected);
+        stroke_end(v, sel);
+    } else if (t.pressed && tool == TOOL_PICK) {
+        i32 value = viewer_label_at(sel, v->z, (int)floor(iy), (int)floor(ix));
+        if (value) sel->selected = value;
+    } else if (t.pressed && tool == TOOL_LINE) {
+        v->lining = true; v->line_y = iy; v->line_x = ix;
+    }
+    if (v->stroke && !ui_mouse_down(0)) stroke_end(v, sel);
+    if (v->lining && !ui_mouse_down(0)) {
+        v->lining = false;
+        if (v->lines && hypot(iy - v->line_y, ix - v->line_x) >= 1.5) {
+            Change c = { CHANGE_LINE, v->lines, 0, 0, NULL, NULL, NULL, { SHAPE_LINE, (float)(v->line_y - 0.5), (float)(v->line_x - 0.5), (float)(iy - 0.5), (float)(ix - 0.5), 0xffffff00, 0, 4 } };
+            PUSH(v->lines->shapes, c.shape);
+            record(v, c);
+        }
+    }
+
+    /* the picture */
+    clip_push(r);
+    Rect cl = clip_now();
+    if (v->w > 0 && v->h > 0 && cl.w > 0 && cl.h > 0) {
+        composite(v);
+        int level = v->zoom <= 0.125 ? 3 : v->zoom <= 0.25 ? 2 : v->zoom <= 0.5 ? 1 : 0;
+        if (level && v->mips_old) make_mips(v);
+        BlitJob j = { .v = v, .r = cl, .src = level ? v->mip[level - 1] : v->comp };
+        j.sw = v->comp_w; j.sh = v->comp_h;
+        for (int m = 0; m < level; m++) { j.sw = MAX(j.sw / 2, 1); j.sh = MAX(j.sh / 2, 1); }
+        double k = 1.0 / (1 << level);
+        j.zoom = v->zoom / k;
+        j.ox = (v->ox + (cl.x - r.x) / v->zoom) * k; j.oy = (v->oy + (cl.y - r.y) / v->zoom) * k;
+        j.xmap = malloc(sizeof(int) * (size_t)cl.w);
+        j.px = ui_pixels(&j.pw);
+        if (j.xmap && j.px) {
+            for (int x = 0; x < cl.w; x++) { int sx = (int)floor(j.ox + (x + 0.5) / j.zoom); j.xmap[x] = sx < 0 || sx >= j.sw ? -1 : sx; }
+            j.rows = MAX(cl.h / (cpu_count() * 2) + 1, 32);
+            parallel_for((cl.h + j.rows - 1) / j.rows, blit_rows, &j);
+        }
+        free(j.xmap);
+        /* a thin frame around the image, so its edge shows on the black canvas */
+        draw_box(floor(sx_of(v, 0)) - 0.5, floor(sy_of(v, 0)) - 0.5, ceil(sx_of(v, v->w)) + 0.5, ceil(sy_of(v, v->h)) + 0.5, 1, 0xff30333a);
+    } else {
+        draw_rect(r, T.canvas);
+        draw_text_in(r, "No image open", FONT_BIG, T.text_off, ALIGN_CENTER);
+        Rect hint = rect(r.x, r.y + r.h / 2 + S(16), r.w, S(20));
+        draw_text_in(hint, "Correct images \xe2\x86\x92 Images: choose a config file or an image folder", FONT_NORMAL, T.text_off, ALIGN_CENTER);
+    }
+    const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
+    if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
+    if (hover && !v->panning && (tool == TOOL_PAINT || tool == TOOL_ERASE)) {
+        double rad = MAX(sel->brush, 1) / 2.0 * v->zoom;
+        draw_ring(mx, my, rad, MAX(ui_scale, 1), 0xffffffff);
+        draw_ring(mx, my, rad + MAX(ui_scale, 1), MAX(ui_scale, 1), 0x80000000);
+    }
+    clip_pop();
+    if (hover) ui_cursor(v->panning ? CUR_MOVE : tool == TOOL_PAN ? CUR_ARROW : CUR_CROSS);
+    if (tip && hover) ui_tooltip_now(tip);
+
+    /* what is under the mouse */
+    v->status[0] = 0;
+    int px = (int)floor(ix), py = (int)floor(iy);
+    if (hover && v->w > 0 && px >= 0 && py >= 0 && px < v->w && py < v->h) {
+        Buf b = {0};
+        if (v->nz > 1 && !v->max_proj) buf_fmt(&b, "z %d  ", v->z);
+        buf_fmt(&b, "y %d  x %d", py, px);
+        for (int i = v->layers.n - 1; i >= 0; i--) {
+            Layer *l = v->layers.v[i];
+            if (!l->visible || !l->data.p || px >= l->data.w || py >= l->data.h) continue;
+            if (l->kind == LAYER_LABELS) {
+                i32 value = l->data.d > 1 && v->max_proj ? 0 : viewer_label_at(l, v->z, py, px);
+                if (value) buf_fmt(&b, "   %s: %d%s", l->name, value, l->colors == COLORS_BUDS ? (value == 1 ? " (bud)" : value == 3 ? " (mother)" : "") : "");
+            } else if (l->kind == LAYER_IMAGE) {
+                Arr plane = { l->data.type, 1, l->data.h, l->data.w, (void *)shown_plane(v, l) };
+                double value = arr_get(plane, (size_t)py * (size_t)l->data.w + (size_t)px);
+                if (l->data.type == F32) buf_fmt(&b, "   %s: %.4g", l->name, value); else buf_fmt(&b, "   %s: %.0f", l->name, value);
+            }
+            if (b.n > sizeof v->status - 60) break;
+        }
+        snprintf(v->status, sizeof v->status, "%s", b.v);
+        mem_free(b.v);
+    }
+}
+
+void viewer_dims(Viewer *v, Rect r) {
+    bool stack = v->nz > 1;
+    Rect box = cut_right(&r, S(138));
+    bool mp = v->max_proj;
+    if (ui_check(box, "max projection", &mp, stack ? 0 : UI_DISABLED)) { v->max_proj = mp; viewer_changed(v); }
+    ui_tooltip(box, "Show the brightest value of all planes of the stack (and the spots of all planes)");
+    cut_right(&r, S(8));
+    char t[48];
+    snprintf(t, sizeof t, stack ? "%d / %d" : "-", v->z, v->nz - 1);
+    Rect num = cut_right(&r, S(64));
+    draw_text_in(num, t, FONT_NORMAL, stack && !v->max_proj ? T.text : T.text_off, ALIGN_RIGHT);
+    ui_label(cut_left(&r, S(18)), "z", stack && !v->max_proj ? T.text_dim : T.text_off);
+    double z = v->z;
+    if (ui_slider(r, "z slider", &z, 0, MAX(v->nz - 1, 1), stack && !v->max_proj ? 0 : UI_DISABLED)) {
+        int nz = (int)(z + 0.5);
+        if (nz != v->z) { v->z = nz; viewer_changed(v); }
+    }
+}
+
+static void kind_icon(Rect r, const Layer *l) {
+    int cx = r.x + r.w / 2, cy = r.y + r.h / 2, s = S(7);
+    if (l->kind == LAYER_IMAGE) draw_round(rect(cx - s, cy - s, 2 * s, 2 * s), S(2), color_mix(0xff000000, cmap_colors[l->cmap], 0.85));
+    else if (l->kind == LAYER_LABELS) {
+        Color a = l->colors == COLORS_BUDS ? 0xffff4040 : 0xff58c7f3, b = l->colors == COLORS_BUDS ? 0xffd0d0d0 : 0xfff2a654;
+        draw_disc(cx - s * 0.35, cy - s * 0.2, s * 0.72, a);
+        draw_disc(cx + s * 0.45, cy + s * 0.35, s * 0.55, b);
+    } else if (l->kind == LAYER_POINTS) {
+        Color c = l->points.n ? l->points.v[0].color : 0xffffffff;
+        if (l->symbol == SYM_SQUARE) draw_box(cx - s + 1, cy - s + 1, cx + s - 1, cy + s - 1, 1.5 * ui_scale, c);
+        else if (l->symbol == SYM_TEXT) draw_text_in(r, "S", FONT_NORMAL | FONT_BOLD, 0xffffffff, ALIGN_CENTER);
+        else draw_ring(cx, cy, s * 0.7, 1.5 * ui_scale, c);
+    } else {
+        Color c = l->shapes.n ? l->shapes.v[0].edge : 0xffffff00;
+        draw_line(cx - s, cy + s * 0.6, cx + s, cy - s * 0.6, 1.8 * ui_scale, c);
+        draw_disc(cx + s, cy - s * 0.6, 2 * ui_scale, c);
+    }
+}
+
+void viewer_layer_list(Viewer *v, Rect r) {
+    draw_round(r, S(4), T.field);
+    Rect col = ui_scroll_begin("layer list", rect_inset(r, S(3)));
+    if (!v->layers.n) draw_text_in(cut_top(&col, S(36)), "  no layers", FONT_NORMAL, T.text_off, ALIGN_LEFT);
+    for (int i = v->layers.n - 1; i >= 0; i--) {                 /* the top layer first, as napari shows them */
+        Layer *l = v->layers.v[i];
+        Rect row = cut_top(&col, S(26));
+        ui_push_id("layer", i);
+        Rect eye = rect(row.x + S(4), row.y, S(22), row.h);
+        Rect rest = rect(row.x + S(26), row.y, row.w - S(26), row.h);
+        if (ui_selectable(rest, "select", l == v->selected)) viewer_select(v, l);
+        if (l == v->selected) draw_rect(rect(row.x, row.y, S(26), row.h), T.select);
+        bool vis = l->visible;
+        if (ui_check(eye, "##visible", &vis, 0)) { l->visible = vis; l->wanted = -1; viewer_changed(v); }
+        ui_pop_id();
+        Rect icon = cut_left(&rest, S(24));
+        kind_icon(icon, l);
+        cut_left(&rest, S(4));
+        draw_text_in(rest, l->name, FONT_NORMAL, l->visible ? T.text : T.text_off, ALIGN_LEFT);
+        if (text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, l->name);
+    }
+    ui_scroll_end(col);
+}
+
+static bool tool_button(Viewer *v, Rect r, const char *label, Tool tool, bool enabled, const char *tip) {
+    bool clicked = ui_button(r, label, (v->tool == tool ? UI_ON : 0) | (enabled ? 0 : UI_DISABLED));
+    ui_tooltip(r, tip);
+    if (clicked) { v->tool = tool; ui_refresh(); }
+    return clicked;
+}
+
+void viewer_layer_controls(Viewer *v, Rect *col) {
+    Layer *l = v->selected;
+    if (!l) { ui_wrap(col, "Select a layer in the list below to change how it is shown.", T.text_off); return; }
+    int lw = S(74);
+    Rect row = cut_top(col, S(22));
+    draw_text_in(row, l->name, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_LEFT);
+    cut_top(col, S(4));
+    row = cut_top(col, ROW);
+    ui_label(cut_left(&row, lw), "opacity", T.text_dim);
+    if (ui_slider(row, "opacity", &l->opacity, 0, 1, 0)) viewer_changed(v);
+    cut_top(col, S(4));
+    if (l->kind == LAYER_IMAGE) {
+        row = cut_top(col, ROW);
+        ui_label(cut_left(&row, lw), "contrast", T.text_dim);
+        if (ui_range(row, "contrast", &l->lo, &l->hi, l->range_lo, l->range_hi, 0)) viewer_changed(v);
+        cut_top(col, S(4));
+        row = cut_top(col, ROW);
+        cut_left(&row, lw);
+        int dec = l->data.type == F32 && l->range_hi - l->range_lo < 100 ? 3 : 0;
+        int half = (row.w - S(4)) / 2;
+        if (ui_number(cut_left(&row, half), "contrast low", &l->lo, l->range_lo, l->hi, 0, dec, 0)) viewer_changed(v);
+        cut_left(&row, S(4));
+        if (ui_number(row, "contrast high", &l->hi, l->lo, l->range_hi, 0, dec, 0)) viewer_changed(v);
+        cut_top(col, S(4));
+        row = cut_top(col, ROW);
+        cut_left(&row, lw);
+        Rect b = cut_left(&row, half);
+        if (ui_button(b, "auto", 0)) { l->lo = l->auto_lo; l->hi = l->auto_hi; viewer_changed(v); }
+        ui_tooltip(b, "Back to the limits the image was opened with");
+        cut_left(&row, S(4));
+        if (ui_button(row, "full", 0)) { l->lo = l->range_lo; l->hi = l->range_hi; viewer_changed(v); }
+        ui_tooltip(row, "The whole range of the data");
+        cut_top(col, S(4));
+        row = cut_top(col, ROW);
+        ui_label(cut_left(&row, lw), "colour", T.text_dim);
+        int half2 = (row.w - GAP) / 2;
+        if (ui_combo(cut_left(&row, half2), "colormap", viewer_colormaps, viewer_colormap_count, &l->cmap, 0)) viewer_changed(v);
+        cut_left(&row, GAP);
+        static const char *const blends[] = { "additive", "translucent" };
+        int blend = l->blend;
+        if (ui_combo(row, "blending", blends, 2, &blend, 0)) { l->blend = (Blend)blend; viewer_changed(v); }
+    } else if (l->kind == LAYER_LABELS) {
+        row = cut_top(col, ROW);
+        cut_left(&row, lw);
+        if (ui_check(row, "outlines only", &l->contour, 0)) viewer_changed(v);
+        if (l->editable) {
+            bool ok = can_edit(v);
+            cut_top(col, S(4));
+            row = cut_top(col, ROW);
+            int bw = (row.w - 4 * S(4)) / 5;
+            tool_button(v, cut_left(&row, bw), "move", TOOL_PAN, true, "Move the image by dragging (key 6).\nThe right mouse button always moves it, the wheel zooms.");
+            cut_left(&row, S(4));
+            tool_button(v, cut_left(&row, bw), "paint", TOOL_PAINT, ok, "Paint the chosen label with the brush (key 2)");
+            cut_left(&row, S(4));
+            tool_button(v, cut_left(&row, bw), "erase", TOOL_ERASE, ok, "Erase with the brush (key 1)");
+            cut_left(&row, S(4));
+            tool_button(v, cut_left(&row, bw), "fill", TOOL_FILL, ok, "Fill the area you click with the chosen label (key 4)");
+            cut_left(&row, S(4));
+            tool_button(v, row, "pick", TOOL_PICK, ok, "Take the label you click as the label to paint (key 5)");
+            cut_top(col, S(4));
+            row = cut_top(col, ROW);
+            ui_label(cut_left(&row, lw), "label", T.text_dim);
+            if (l->colors == COLORS_BUDS) {
+                int bw2 = (row.w - S(4)) / 2;
+                if (ui_button(cut_left(&row, bw2), "1  bud", l->selected == 1 ? UI_ON : 0)) { l->selected = 1; if (ok) v->tool = TOOL_PAINT; }
+                cut_left(&row, S(4));
+                if (ui_button(row, "3  mother", l->selected == 3 ? UI_ON : 0)) { l->selected = 3; if (ok) v->tool = TOOL_PAINT; }
+            } else {
+                double value = l->selected;
+                if (ui_number(cut_left(&row, S(110)), "label number", &value, 0, 1e9, 1, 0, 0)) l->selected = (i32)value;
+                Rect sw = cut_left(&row, S(30));
+                draw_round(rect(sw.x + S(8), sw.y + S(5), S(16), S(16)), S(3), l->selected ? viewer_label_color(l->selected) : T.field);
+                Rect nb = cut_right(&row, S(52));
+                if (ui_button(nb, "new", 0)) {
+                    i32 top = 0;
+                    for (size_t i = 0; i < arr_count(l->data); i++) top = MAX(top, lab_get(l, i));
+                    l->selected = top + 1;
+                }
+                ui_tooltip(nb, "A label that is not used yet (key M)");
+            }
+            cut_top(col, S(4));
+            row = cut_top(col, ROW);
+            ui_label(cut_left(&row, lw), "brush", T.text_dim);
+            double b = l->brush;
+            if (ui_number(cut_right(&row, S(86)), "brush size", &b, 1, 200, 1, 0, 0)) l->brush = (int)b;
+            cut_right(&row, S(4));
+            b = l->brush;
+            if (ui_slider(row, "brush slider", &b, 1, 60, 0)) l->brush = MAX((int)(b + 0.5), 1);
+            cut_top(col, S(4));
+            row = cut_top(col, ROW);
+            cut_left(&row, lw);
+            int bw3 = (row.w - S(4)) / 2;
+            if (ui_button(cut_left(&row, bw3), "undo", v->undo.n ? 0 : UI_DISABLED)) viewer_undo(v);
+            ui_tooltip(rect(row.x - bw3, row.y, bw3, ROW), "Ctrl+Z");
+            cut_left(&row, S(4));
+            if (ui_button(row, "redo", v->redo.n ? 0 : UI_DISABLED)) viewer_redo(v);
+            ui_tooltip(row, "Ctrl+Shift+Z or Ctrl+Y");
+            if (v->max_proj && l->data.d > 1) { cut_top(col, S(4)); ui_wrap(col, "Turn off \"max projection\" to paint in a stack.", T.warn); }
+        }
+    } else if (l->kind == LAYER_POINTS) {
+        if (l->has_z && v->nz > 1) {
+            row = cut_top(col, ROW);
+            ui_label(cut_left(&row, lw), "planes \xc2\xb1", T.text_dim);
+            double zr = l->z_range;
+            if (ui_number(cut_right(&row, S(86)), "z range", &zr, 0, 100, 1, 0, 0)) l->z_range = (int)zr;
+            ui_tooltip(row, "Spots are shown on the planes this close to their own");
+        }
+        char t[64];
+        snprintf(t, sizeof t, "%d %s", l->points.n, l->symbol == SYM_SQUARE ? "box(es)" : l->symbol == SYM_TEXT ? "label(s)" : "spot(s)");
+        row = cut_top(col, S(22));
+        cut_left(&row, lw);
+        ui_label(row, t, T.text_dim);
+    } else {
+        char t[64];
+        snprintf(t, sizeof t, "%d shape(s)", l->shapes.n);
+        row = cut_top(col, S(22));
+        cut_left(&row, lw);
+        ui_label(row, t, T.text_dim);
+    }
+}
+
+void viewer_keys(Viewer *v) {
+    Layer *l = v->selected;
+    bool ok = can_edit(v);
+    if (ui_key('Z', MOD_CTRL)) viewer_undo(v);
+    if (ui_key('Z', MOD_CTRL | MOD_SHIFT) || ui_key('Y', MOD_CTRL)) viewer_redo(v);
+    if (ok && ui_key('1', 0)) v->tool = TOOL_ERASE;
+    if (ok && ui_key('2', 0)) v->tool = TOOL_PAINT;
+    if (ok && ui_key('4', 0)) v->tool = TOOL_FILL;
+    if (ok && ui_key('5', 0)) v->tool = TOOL_PICK;
+    if (ui_key('6', 0)) v->tool = TOOL_PAN;
+    if (l && l->kind == LAYER_LABELS && l->editable) {
+        if (ui_key('[', 0)) l->brush = MAX(l->brush - (l->brush > 10 ? 2 : 1), 1);
+        if (ui_key(']', 0)) l->brush = MIN(l->brush + (l->brush >= 10 ? 2 : 1), 200);
+        if (l->colors != COLORS_BUDS) {
+            if (ui_key('-', 0)) l->selected = MAX(l->selected - 1, 0);
+            if (ui_key('=', 0)) l->selected++;
+            if (ui_key('M', 0)) { i32 top = 0; for (size_t i = 0; i < arr_count(l->data); i++) top = MAX(top, lab_get(l, i)); l->selected = top + 1; }
+        }
+    }
+    if (l && ui_key('V', 0)) { l->visible = !l->visible; l->wanted = -1; viewer_changed(v); }
+    if (v->nz > 1 && !v->max_proj) {
+        if (ui_key(KEY_LEFT, 0) || ui_key(KEY_DOWN, 0)) { v->z = MAX(v->z - 1, 0); viewer_changed(v); }
+        if (ui_key(KEY_RIGHT, 0) || ui_key(KEY_UP, 0)) { v->z = MIN(v->z + 1, v->nz - 1); viewer_changed(v); }
+    }
+    if (ui_key(KEY_HOME, 0) || ui_key('R', MOD_CTRL)) { v->fit = true; ui_refresh(); }
+    if (v->canvas.w > 0) {
+        if (ui_key('=', MOD_CTRL)) zoom_at(v, 1.25, v->canvas.x + v->canvas.w / 2, v->canvas.y + v->canvas.h / 2);
+        if (ui_key('-', MOD_CTRL)) zoom_at(v, 0.8, v->canvas.x + v->canvas.w / 2, v->canvas.y + v->canvas.h / 2);
+    }
+}
