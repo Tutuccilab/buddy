@@ -105,8 +105,13 @@ static void read_work(void *ctx) {
         Layer *l = viewer_add_image(nv, "DIC", dic, "gray");
         snprintf(l->group, sizeof l->group, "images");
     }
-    for (int i = r.n - 1; i >= 0; i--) {                       /* as the plugin: the first channel on top */
-        Layer *l = viewer_add_image(nv, r.channel[i].name, r.channel[i].stack, r.channel[i].colormap);
+    const char **wanted = NEW(const char *, r.n + 1), **colour = NEW(const char *, r.n + 1);
+    int fish = 0;
+    for (int i = 0; i < r.n; i++) if (!str_eq(r.channel[i].name, "DAPI")) wanted[fish++] = r.channel[i].colormap;
+    viewer_distinct_colormaps(wanted, fish, colour);
+    for (int i = r.n - 1, k = fish; i >= 0; i--) {             /* as the plugin: the first channel on top */
+        const char *shown = str_eq(r.channel[i].name, "DAPI") ? r.channel[i].colormap : colour[--k];
+        Layer *l = viewer_add_image(nv, r.channel[i].name, r.channel[i].stack, shown);
         snprintf(l->channel, sizeof l->channel, "%s", r.channel[i].name);
         snprintf(l->group, sizeof l->group, "raw");
         l->visible = false;

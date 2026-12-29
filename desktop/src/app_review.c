@@ -484,16 +484,19 @@ static void load_image(void *ctx) {
     StrList channels = {0};
     for (int i = 0; results && results->type == J_DICT && i < results->n; i++)
         if (results->v[i]->type == J_DICT && json_get(results->v[i], "colormap")) PUSH(channels, results->keys[i]);
+    const char **wanted = NEW(const char *, channels.n + 1), **colour = NEW(const char *, channels.n + 1);
+    for (int i = 0; i < channels.n; i++) wanted[i] = json_text(json_get(json_get(results, channels.v[i]), "colormap"), "gray");
+    viewer_distinct_colormaps(wanted, channels.n, colour);
     for (int i = 0; i < channels.n; i++) {
         const char *ch = channels.v[i];
         path = str_fmt("%s/%s.tif", folder, ch);
-        add_image(L, path, ch, json_text(json_get(json_get(results, ch), "colormap"), "gray"), "raw", ch, false);
+        add_image(L, path, ch, colour[i], "raw", ch, false);
     }
     for (int i = 0; i < channels.n; i++) {
         const char *ch = channels.v[i];
         path = str_fmt("%s/%s_filtered.tif", folder, ch);
         char *name = str_fmt("%s background filtered", ch);
-        add_image(L, path, name, json_text(json_get(json_get(results, ch), "colormap"), "gray"), "filtered", ch, true);
+        add_image(L, path, name, colour[i], "filtered", ch, true);
     }
     /* the masks are read before the spots (spots are coloured by the cell they are in), but added after them */
     prefer(folder, cell_files, 3, &path);
@@ -513,7 +516,7 @@ static void load_image(void *ctx) {
         add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, true, 0);
         path = str_fmt("%s/%s_decomposed_spots.npy", folder, ch);
         char *dname = str_fmt("%s decomposed spots", ch);
-        add_spots(L, path, dname, ch, NULL, false, viewer_colormap_color(viewer_colormap(json_text(json_get(json_get(results, ch), "colormap"), "gray"))));
+        add_spots(L, path, dname, ch, NULL, false, viewer_colormap_color(viewer_colormap(colour[i])));
     }
     Layer *cells = NULL;
     if (cell_mask.p) { cells = add_labels(L, cell_mask, CELLS, COLORS_RANDOM, true, 0.2, BLEND_ADDITIVE); cells->file_type = cell_type; }

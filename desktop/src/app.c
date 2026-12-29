@@ -354,6 +354,7 @@ int app_main(int argc, char **argv) {
         plat_present(pixels, win_w, win_h);
         if (got && e.type == PE_KEY && e.key == KEY_F12) save_ppm();
     }
+    viewer_settings_save();
     cancel_requested = 1;
     plat_close();
     return 0;

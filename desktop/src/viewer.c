@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "viewer.h"
+#include "json.h"
 
 const char *const viewer_colormaps[] = { "gray", "red", "green", "blue", "magenta", "cyan", "yellow", "gold", "lime", "orange" };
 const int viewer_colormap_count = COUNT(viewer_colormaps);
@@ -19,6 +20,21 @@ int viewer_colormap(const char *name) {
     if (name && str_eqi(name, "grey")) return 0;
     for (int i = 0; i < viewer_colormap_count; i++) if (name && str_eqi(name, viewer_colormaps[i])) return i;
     return 0;
+}
+/* Channels that ask for the same colour would look alike: the first keeps its colour, each later one gets the next
+   colour of this list that no channel uses. Only what is shown changes, never the config. */
+void viewer_distinct_colormaps(const char *const *wanted, int n, const char **out) {
+    static const char *const spare[] = { "magenta", "gold", "lime", "cyan", "orange", "red", "green", "yellow" };
+    for (int i = 0; i < n; i++) {
+        out[i] = viewer_colormaps[viewer_colormap(wanted[i])];
+        bool taken = false;
+        for (int k = 0; k < i; k++) taken |= str_eq(out[k], out[i]);
+        for (int s = 0; taken && s < COUNT(spare); s++) {
+            bool used = false;
+            for (int k = 0; k < i; k++) used |= str_eq(out[k], spare[s]);
+            if (!used) { out[i] = spare[s]; taken = false; }
+        }
+    }
 }
 Color viewer_colormap_color(int cmap) { return cmap_colors[CLAMP(cmap, 0, viewer_colormap_count - 1)]; }
 
@@ -569,7 +585,75 @@ static bool can_edit(const Viewer *v) {
     return l && l->kind == LAYER_LABELS && l->editable && l->visible && !(v->max_proj && l->data.d > 1);
 }
 
+/* ---- contrast remembered per layer name (so per channel), in <home>/.buddy-desktop/settings.json ---- */
+static Json *settings;
+static bool settings_dirty;
+static double settings_changed_at;
+static char *settings_path(void) {
+    char *home = home_dir(), *dir = path_join(home, ".buddy-desktop"), *file = path_join(dir, "settings.json");
+    make_dirs(dir);
+    mem_free(home); mem_free(dir);
+    return file;
+}
+static Json *contrast_store(void) {
+    Guard g;
+    if (!settings) {
+        if (TRY(&g)) {
+            char *file = settings_path();
+            if (file_exists(file)) settings = json_load(file);
+            guard_ok(&g);
+        }
+        if (!settings || settings->type != J_DICT) settings = json_dict();
+    }
+    Json *c = json_get(settings, "contrast");
+    if (!c || c->type != J_DICT) { json_set(settings, "contrast", json_dict()); c = json_get(settings, "contrast"); }
+    return c;
+}
+void viewer_settings_save(void) {
+    if (!settings_dirty) return;
+    settings_dirty = false;
+    Guard g;
+    if (TRY(&g)) {
+        char *file = settings_path(), *text = json_dump(settings, 1, false);
+        file_write(file, text, strlen(text));
+        guard_ok(&g);
+    }
+}
+static void contrast_remember(Layer *l) {
+    double v[2] = { l->lo, l->hi };
+    Json *pair = json_list();
+    json_push(pair, json_float(v[0])); json_push(pair, json_float(v[1]));
+    json_set(contrast_store(), l->name, pair);
+    settings_dirty = true; settings_changed_at = now();
+}
+static void contrast_forget(Layer *l) {
+    Json *c = contrast_store();
+    if (json_get(c, l->name)) { json_del(c, l->name); settings_dirty = true; settings_changed_at = now(); }
+}
+static void contrast_recall(Viewer *v) {
+    for (int i = 0; i < v->layers.n; i++) {
+        Layer *l = v->layers.v[i];
+        if (l->recalled || l->kind != LAYER_IMAGE) continue;
+        l->recalled = true;
+        Json *pair = json_get(contrast_store(), l->name);
+        if (!pair || pair->type != J_LIST || pair->n != 2) continue;
+        double lo = json_num(pair->v[0], l->lo), hi = json_num(pair->v[1], l->hi);
+        if (!(hi > lo) || hi <= l->range_lo || lo >= l->range_hi) continue;      /* does not fit this image: automatic */
+        l->lo = MAX(lo, l->range_lo); l->hi = MIN(hi, l->range_hi);
+        viewer_changed(v);
+    }
+    if (settings_dirty && now() - settings_changed_at > 1) viewer_settings_save();
+}
+
+/* Mask layers that can be painted and the line layer stay: other parts of the program work on them. */
+static bool can_remove(const Viewer *v, const Layer *l) { return l && !(l->kind == LAYER_LABELS && l->editable) && l != v->lines; }
 void viewer_canvas(Viewer *v, Rect r) {
+    if (v->doomed) {
+        Layer *gone = v->doomed;
+        v->doomed = NULL;
+        for (int i = 0; i < v->layers.n; i++) if (v->layers.v[i] == gone && can_remove(v, gone)) { viewer_remove(v, gone); break; }
+    }
+    contrast_recall(v);
     Id id = ui_id("viewer canvas");
     v->canvas = r;
     /* a view that still is as "fit" left it follows the size of the window */
@@ -770,6 +854,10 @@ void viewer_layer_controls(Viewer *v, Rect *col) {
     if (!l) { ui_wrap(col, "Select a layer in the list below to change how it is shown.", T.text_off); return; }
     int lw = S(74);
     Rect row = cut_top(col, S(22));
+    Rect rm = cut_right(&row, S(64));
+    if (ui_button(rm, "remove", can_remove(v, l) ? 0 : UI_DISABLED)) { v->doomed = l; ui_refresh(); }
+    ui_tooltip(rm, can_remove(v, l) ? "Take this layer out of the view (Delete key). No file is deleted; open the image again to get it back."
+                                    : "Mask layers that can be corrected stay in the view: hide them with their check box.");
     draw_text_in(row, l->name, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_LEFT);
     cut_top(col, S(4));
     row = cut_top(col, ROW);
@@ -779,23 +867,23 @@ void viewer_layer_controls(Viewer *v, Rect *col) {
     if (l->kind == LAYER_IMAGE) {
         row = cut_top(col, ROW);
         ui_label(cut_left(&row, lw), "contrast", T.text_dim);
-        if (ui_range(row, "contrast", &l->lo, &l->hi, l->range_lo, l->range_hi, 0)) viewer_changed(v);
+        if (ui_range(row, "contrast", &l->lo, &l->hi, l->range_lo, l->range_hi, 0)) { contrast_remember(l); viewer_changed(v); }
         cut_top(col, S(4));
         row = cut_top(col, ROW);
         cut_left(&row, lw);
         int dec = l->data.type == F32 && l->range_hi - l->range_lo < 100 ? 3 : 0;
         int half = (row.w - S(4)) / 2;
-        if (ui_number(cut_left(&row, half), "contrast low", &l->lo, l->range_lo, l->hi, 0, dec, 0)) viewer_changed(v);
+        if (ui_number(cut_left(&row, half), "contrast low", &l->lo, l->range_lo, l->hi, 0, dec, 0)) { contrast_remember(l); viewer_changed(v); }
         cut_left(&row, S(4));
-        if (ui_number(row, "contrast high", &l->hi, l->lo, l->range_hi, 0, dec, 0)) viewer_changed(v);
+        if (ui_number(row, "contrast high", &l->hi, l->lo, l->range_hi, 0, dec, 0)) { contrast_remember(l); viewer_changed(v); }
         cut_top(col, S(4));
         row = cut_top(col, ROW);
         cut_left(&row, lw);
         Rect b = cut_left(&row, half);
-        if (ui_button(b, "auto", 0)) { l->lo = l->auto_lo; l->hi = l->auto_hi; viewer_changed(v); }
-        ui_tooltip(b, "Back to the limits the image was opened with");
+        if (ui_button(b, "auto", 0)) { l->lo = l->auto_lo; l->hi = l->auto_hi; contrast_forget(l); viewer_changed(v); }
+        ui_tooltip(b, "Automatic limits for this image; also forgets the limits remembered for this channel");
         cut_left(&row, S(4));
-        if (ui_button(row, "full", 0)) { l->lo = l->range_lo; l->hi = l->range_hi; viewer_changed(v); }
+        if (ui_button(row, "full", 0)) { l->lo = l->range_lo; l->hi = l->range_hi; contrast_remember(l); viewer_changed(v); }
         ui_tooltip(row, "The whole range of the data");
         cut_top(col, S(4));
         row = cut_top(col, ROW);
@@ -905,6 +993,7 @@ void viewer_keys(Viewer *v) {
             if (ui_key('M', 0)) { i32 top = 0; for (size_t i = 0; i < arr_count(l->data); i++) top = MAX(top, lab_get(l, i)); l->selected = top + 1; }
         }
     }
+    if (l && can_remove(v, l) && ui_key(KEY_DELETE, 0)) { v->doomed = l; ui_refresh(); }
     if (l && ui_key('V', 0)) { l->visible = !l->visible; l->wanted = -1; viewer_changed(v); }
     if (v->nz > 1 && !v->max_proj) {
         if (ui_key(KEY_LEFT, 0) || ui_key(KEY_DOWN, 0)) { v->z = MAX(v->z - 1, 0); viewer_changed(v); }
