@@ -14,9 +14,9 @@ detection parameters, correcting masks, and annotating and reassigning buds.
 
 ## Part 1 — Installation
 
-Install buddy and napari-buddy as described in [INSTALL.md](INSTALL.md): one command on Windows, macOS and
-Linux; GPU set-up, manual install and troubleshooting are there too. You need Anaconda or Miniconda and Git;
-Python 3.12 is installed for you, internet is needed on the first run, and a GPU is optional.
+Install buddy and napari-buddy as described in [INSTALL.md](INSTALL.md): download the zip,
+unpack it and start the installer (Windows, Linux and Mac). Python and everything else are installed for you; you need
+internet during the installation, and a GPU is optional. GPU set-up and troubleshooting are there too.
 
 ### 1.1 Expected folder layout
 

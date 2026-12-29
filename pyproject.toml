@@ -21,7 +21,7 @@ dependencies = [
     "scikit-learn",     # Big-FISH and Omnipose use it
     "big-fish",         # spot detection
     # reading .vsi (Olympus) through Bio-Formats: the jar of Bio-Formats 6.7.0 (+ JPype1), buddy/reading/vsi.py;
-    # Java itself comes from conda (installers). Pinned: the Bio-Formats version decides how a .vsi is parsed.
+    # Java itself comes from conda-forge (pixi.toml). Pinned: the Bio-Formats version decides how a .vsi is parsed.
     "bioformats_jar==6.7.0.post2",
     "tifffile",         # OME-TIFF channel stacks, TIFF input
     "pandas",           # per-cell tables; notebooks 02-05

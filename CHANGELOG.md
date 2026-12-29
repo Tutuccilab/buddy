@@ -4,6 +4,16 @@
 - Fixed: in small images with few cells, step 3 could shift the cell masks by up to 200 px. A shift was scored only on the
   spots that stayed inside the image, so one that threw out nearly all spots and left a few in a cell looked perfect.
   A shift must now keep at least 75% of the spots inside the image. Images that aligned well keep the same shift.
+- **Installing without Anaconda, Git or a terminal.** Unpack the zip and double-click `install.bat` (Linux, Mac:
+  `bash install.sh`). The installer brings Python, Java, napari, napari-buddy and the trained models, picks the
+  PyTorch build for the graphics card, and puts buddy on the desktop and in the start menu. Running it again updates
+  or repairs. The package versions are the same as before (`constraints/`). The installers for
+  Anaconda are still there, as `install-anaconda.ps1` and `install-anaconda.sh`. They are faster (uv instead of
+  pip, and PyTorch is no longer downloaded twice on Windows), stop with a clear message when a step fails, and
+  download napari-buddy when it is missing.
+- The installers warn when there is an NVIDIA card that PyTorch cannot use (buddy then silently ran on the processor).
+- For work on the code: `pixi run buddy`, `pixi run test`, `pixi run notebook` (`pixi.toml`).
+- `python -m buddy` opens napari with the buddy pipeline panel.
 - Fixed: with `"remove_edge_cells": true` the DIC -> fluorescence shift of step 3 could be several px off. It was found
   on the masks without the edge cells, while the spots of those cells still counted. The shift is now found with the
   edge cells included (step 2 keeps them in `DIC_masks_align.tif`); cells without DAPI or below `min_cell_area` stay
