@@ -87,7 +87,7 @@ static int gpu_timing(int crops, int size, bool large) {
         int sizes = large ? 4 : 3;
         double best = 1e30;
         int best_v = 0, best_w = 0;
-        for (int v = 0; v < cuda_conv_variants(); v++) {
+        for (int v = 0; v < (large ? cuda_conv_variants() : 2); v++) {       /* the 16-channel variants are several times slower (RTX 3070): only with --large-launches */
             double longest = 0;
             for (int k = 0; k < sizes; k++) {
                 if (k && longest * (double)(1 << (works[k] - works[k - 1])) > .5) {

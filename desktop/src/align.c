@@ -82,7 +82,9 @@ static double score(const Scorer *s, int dy, int dx)
         i64 y = s->v[(size_t)i * (size_t)s->cols + 1] + dy, x = s->v[(size_t)i * (size_t)s->cols + 2] + dx;
         if (y >= 0 && y < s->h && x >= 0 && x < s->w) s->values[k++] = s->dist[(size_t)y * (size_t)s->w + (size_t)x];
     }
-    if (!k) return -INFINITY;
+    /* A shift that moves more than a quarter of the spots out of the image is not allowed: on a small image a large
+       shift would leave a few spots that happen to lie in a cell, and score perfectly. */
+    if (!k || 4 * (i64)k < 3 * (i64)s->n) return -INFINITY;
     return -(numpy_sum(s->values, k) / (double)k);
 }
 
