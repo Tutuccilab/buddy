@@ -26,6 +26,7 @@ typedef struct {
 TiffInfo tiff_info(const char *path);
 Arr tiff_read(const char *path);                               /* all planes, in file order */
 Arr tiff_read_range(const char *path, int first, int count, int step);
+void tiff_keep_max(const char *path, Arr max);                  /* the projection of the stack just written to path, for tiff_read_max */
 Arr tiff_read_max(const char *path);                           /* maximum projection without loading the whole stack */
 void tiff_write(const char *path, Arr a, const char *ome_channel);   /* ome_channel != NULL: zlib-compressed OME-TIFF (ZYX) */
 

@@ -411,21 +411,23 @@ static char *channel_file(const char *folder, const char *name) {
 }
 /* readers.save_projection: the maximum over z of a stack as projections/<name>_max.tif next to the stack's file.
    The window shows these when an image is opened (much faster than reading the stacks). */
-void save_projection(const char *stack_file, Arr stack) {
+static void projection(const char *stack_file, Arr stack, bool keep) {
     if (!stack.p || stack.d < 1) return;
     char *dir = path_dir(stack_file), *folder = path_join(dir, "projections"), *stem = path_stem(stack_file);
     char *name = str_fmt("%s_max.tif", stem), *path = path_join(folder, name);
     make_dirs(folder);
     Arr m = max_project(stack);
     tiff_save_plain(path, m, false);
+    if (keep) tiff_keep_max(stack_file, m);
     arr_free(&m);
     mem_free(dir); mem_free(folder); mem_free(stem); mem_free(name); mem_free(path);
 }
+void save_projection(const char *stack_file, Arr stack) { projection(stack_file, stack, false); }
 /* one channel of readers.save_channel_stacks */
 void save_channel_stack(const char *image_folder, const char *name, Arr stack) {
     char *path = channel_file(image_folder, name);
     tiff_save_ome(path, stack, name);
-    save_projection(path, stack);
+    projection(path, stack, true);                            /* the stack is what was just written to that file */
     log_line("..saving %s channel to %s", name, path);
     mem_free(path);
 }
