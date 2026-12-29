@@ -25,6 +25,7 @@ int main(int argc, char **argv) {
         GlintPeaks a = glint_candidates(g, norm, n, 0, near, NULL);
         glint_use_card(true);
         GlintPeaks b = glint_candidates(g, norm, n, 0, near, NULL);
+        glint_rest();
         double ca = glint_valley(&a, inside, h, w, NULL), cb = glint_valley(&b, inside, h, w, NULL), worst = 0, moved = 0;
         int same = 0, spots = 0, other = 0, i = 0, j = 0;                          /* both lists are sorted by voxel */
 #define KEY(k) (((i64)(k).vz * h + (k).vy) * w + (k).vx)

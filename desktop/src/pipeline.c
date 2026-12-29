@@ -609,6 +609,7 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
         }
     }
     arr_free(&space);
+    glint_rest();
     double t_network = now() - tic - t_focus - t_prepare;
     log_line("..Glint: %.1f s for the in-focus slices, %.1f s to prepare the channels, %.1f s for the network (%s)", t_focus, t_prepare, t_network,
              found[0].tiles_card ? "graphics card" : "processor");

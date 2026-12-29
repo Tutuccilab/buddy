@@ -422,8 +422,9 @@ static void score_tile(void *ctx, int job) {
 /* ---- the same on the graphics card, several tiles at a time ---- */
 static bool card_wanted;
 void glint_use_card(bool on) { card_wanted = on; }
+void glint_rest(void) { cuda_keep(false); }
 enum { TOGETHER = 8 };
-static double card_clock[2 + 256], host_clock[3];                                   /* seconds: see cuda.h; cutting the tiles, their scores, the peaks */
+static double card_clock[2 + 256], host_clock[7];                                   /* seconds: see cuda.h; see glint_card_times */
 /* the seconds since the last call, for the log; all: how long everything took */
 char *glint_card_times(const Glint *g, double all) {
     static const char *const names[] = { [OP_CONV3] = "conv", [OP_POOL3] = "pool", [OP_JOIN3] = "join", [OP_SUM3] = "sum" };
@@ -431,14 +432,16 @@ char *glint_card_times(const Glint *g, double all) {
     double sum = 0;
     if (!g->net) return str_dup("");
     for (int i = 0; i < g->net->n; i++) sum += card_clock[2 + i];
-    buf_fmt(&b, "cutting tiles %.2f, copying to the card %.2f, network %.2f, copying back %.2f, scores %.2f, peaks %.2f, other %.2f; network:", host_clock[0], card_clock[0], sum, card_clock[1], host_clock[1], host_clock[2],
-            all - host_clock[0] - card_clock[0] - sum - card_clock[1] - host_clock[1] - host_clock[2]);
+    double known = sum + card_clock[0] + card_clock[1];
+    for (int i = 0; i < COUNT(host_clock); i++) known += host_clock[i];
+    buf_fmt(&b, "cutting tiles %.2f, copying to the card %.2f, network %.2f, copying back %.2f, scores %.2f, peaks %.2f, first test %.2f, empty tiles %.2f, memory %.2f, rest of the card's work %.2f, other %.2f; network:",
+            host_clock[0], card_clock[0], sum, card_clock[1], host_clock[1], host_clock[2], host_clock[3], host_clock[4], host_clock[5], host_clock[6], all - known);
     for (int i = 0; i < g->net->n; i++) { const Op *o = &g->net->v[i]; buf_fmt(&b, " %s %d>%d %.2f%s", names[o->kind], o->ci, o->co, card_clock[2 + i], i + 1 < g->net->n ? "," : ""); }
     memset(card_clock, 0, sizeof card_clock); memset(host_clock, 0, sizeof host_clock);
     return b.v;
 }
 typedef struct { const Score *s; int job[TOGETHER], n; Vol in; size_t size; int cut[4]; const float *r; } CardTiles;
-static void card_input(void *ctx, int i) {                                        /* tile_input, the target first, then the others */
+__attribute__((optimize("O3"))) static void card_input(void *ctx, int i) {                                        /* tile_input, the target first, then the others */
     const CardTiles *c = ctx;
     const Score *s = c->s;
     Tile t = tile_at(s, c->job[i]);
@@ -493,6 +496,7 @@ static bool card_agrees(Glint *g, const Vol *in) {
     mem_free(a.v); mem_free(b); mem_free(m.v);
     return ran && worst <= 1e-3;
 }
+static double card_seconds(const Glint *g) { double t = 0; for (int i = 0; i < g->net->n + 2; i++) t += card_clock[i]; return t; }
 /* scores as many tiles as the card can do; the others stay in s->todo. Returns how many are left. */
 static int score_on_card(Glint *g, const Score *s, int n) {
     if (!card_wanted || !cuda_ready() || g->card < 0 || n < 1) return n;
@@ -518,11 +522,21 @@ static int score_on_card(Glint *g, const Score *s, int n) {
         double tic = now();
         parallel_for(c.n, card_input, &c);
         host_clock[0] += now() - tic;
-        if (!g->card) g->card = card_agrees(g, &c.in) ? 1 : -1;
+        if (!g->card) {
+            double before[COUNT(card_clock)];                                       /* the test is counted as one thing */
+            tic = now();
+            memcpy(before, card_clock, sizeof before);
+            g->card = card_agrees(g, &c.in) ? 1 : -1;
+            memcpy(card_clock, before, sizeof before);
+            host_clock[3] += now() - tic;
+        }
         c.cut[0] = MAX(a.y0 - a.ya - 2, 0); c.cut[2] = MIN(a.ye - a.ya + 2, c.in.h) - c.cut[0];
         c.cut[1] = MAX(a.x0 - a.xa - 2, 0); c.cut[3] = MIN(a.xe - a.xa + 2, c.in.w) - c.cut[1];
         Map m = {0};
+        double on_card = card_seconds(g);
+        tic = now();
         bool ran = g->card > 0 && card_run(g, c.in.v, c.n, c.in.d, c.in.h, c.in.w, c.cut, &m, space_out);
+        host_clock[6] += now() - tic - (card_seconds(g) - on_card);
         if (ran) {
             c.r = m.v;
             tic = now();
@@ -533,8 +547,9 @@ static int score_on_card(Glint *g, const Score *s, int n) {
         }
         if (!ran) break;
     }
+    double tic = now();
     mem_free(space_in); mem_free(space_out);
-    cuda_keep(false);
+    host_clock[5] += now() - tic;
     cuda_clock = NULL;
     int k = 0;
     for (int i = 0; i < n; i++) if (!done[i]) { s->todo[2 * k] = s->todo[2 * i]; s->todo[2 * k + 1] = s->todo[2 * i + 1]; k++; }
@@ -561,9 +576,19 @@ static void find_peaks(void *ctx, int z) {
         const float *p = s->score + (size_t)z * P + (size_t)y * W + (size_t)x;
         if (x % 16 == 0 && x + 16 <= s->w && !any_above(p)) { x += 15; continue; }
         if (!(*p >= LOWEST) || (s->near && !s->near[(size_t)y * W + (size_t)x])) continue;
+        /* a neighbour that is clearly higher ends it without working out any score; above 5 the scores come too close
+           together for that. The nearest ones first: next to a spot one of them nearly always is. */
+        float clear = *p < 5 ? *p + 1e-3f : INFINITY;
+        if ((x > 0 && p[-1] > clear) || (x < s->w - 1 && p[1] > clear) || (y > 0 && *(p - W) > clear) || (y < s->h - 1 && *(p + W) > clear) ||
+            (z > 0 && *(p - P) > clear) || (z < s->d - 1 && *(p + P) > clear)) continue;
+        bool top = true;
+        for (int c = MAX(z - 1, 0); c <= MIN(z + 1, s->d - 1) && top; c++) for (int b = MAX(y - 2, 0); b <= MIN(y + 2, s->h - 1) && top; b++) {
+            const float *q = s->score + (size_t)c * P + (size_t)b * W;
+            for (int a = MAX(x - 2, 0); a <= MIN(x + 2, s->w - 1); a++) if (q[a] > clear) { top = false; break; }
+        }
+        if (!top) continue;
         float v = sigmoid(*p);
         if (!(v >= 1e-3f)) continue;
-        bool top = true;
         for (int c = MAX(z - 1, 0); c <= MIN(z + 1, s->d - 1) && top; c++) for (int b = MAX(y - 2, 0); b <= MIN(y + 2, s->h - 1) && top; b++) {
             const float *q = s->score + (size_t)c * P + (size_t)b * W;
             for (int a = MAX(x - 2, 0); a <= MIN(x + 2, s->w - 1); a++) if (q[a] > *p - 1e-3f && sigmoid(q[a]) > v) { top = false; break; }      /* (rounding: a hair lower may still give the same score) */
@@ -599,12 +624,14 @@ GlintPeaks glint_candidates(Glint *g, const Arr *norm, int channels, int target,
         if (any) { s.todo[2 * out.tiles_run] = y; s.todo[2 * out.tiles_run + 1] = x; out.tiles_run++; }
         else s.skip[out.tiles - 1] = true;
     }
+    double tic = now();
     parallel_for(out.tiles, nothing_there, &s);
+    host_clock[4] += now() - tic;
     int left = score_on_card(g, &s, out.tiles_run);
     out.tiles_card = out.tiles_run - left;
     parallel_for(left, score_tile, &s);
     Find f = { &s, NEW(PeakList, t.d) };
-    double tic = now();
+    tic = now();
     parallel_for(t.d, find_peaks, &f);
     host_clock[2] += now() - tic;
     for (int z = 0; z < t.d; z++) { for (int i = 0; i < f.plane[z].n; i++) PUSH(out, f.plane[z].v[i]); mem_free(f.plane[z].v); }

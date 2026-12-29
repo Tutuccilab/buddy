@@ -517,10 +517,12 @@ static int run_images(Net *net, const float *input, int first, int images, const
 }
 static Blocks blocks;                                       /* used with the lock held */
 static bool keep;
+static size_t kept_needs;                                   /* the most that a run needed whose memory was kept */
 /* true: the memory on the card is kept from one cuda_run to the next, for many runs in a row; false: given back */
 void cuda_keep(bool on) {
     lock();
     keep = on;
+    if (!on) kept_needs = 0;
     if (!on && S.ready && blocks.spares) {
         CUcontext was;
         if (cuCtxPushCurrent(S.ctx) == 0) { blocks_free(&blocks); cuCtxPopCurrent(&was); }
@@ -549,9 +551,13 @@ bool cuda_run_to(Net *net, const float *input, int n, int h, int w, Map *out, fl
     S.problem[0] = 0;
     if (note(cuCtxPushCurrent(S.ctx), "cuCtxPushCurrent(")) goto done;
     pushed = true;
-    if (upload_weights(net) || note(cuMemGetInfo(&free_bytes, &total), "cuMemGetInfo(")) goto done;
+    if (upload_weights(net)) goto done;
+    /* asking for the free memory can be slow; not needed when the run before was as large and its memory was kept */
+    size_t needs = (size_t)n * p.peak + p.extra;
+    bool known = keep && blocks.spares && needs <= kept_needs;
+    if (!known && note(cuMemGetInfo(&free_bytes, &total), "cuMemGetInfo(")) goto done;
     for (int i = 0; i < blocks.spares; i++) free_bytes += blocks.spare[i].bytes;
-    i64 fit = (i64)(((double)free_bytes * .9 - (double)p.extra) / (double)p.peak);
+    i64 fit = known ? n : (i64)(((double)free_bytes * .9 - (double)p.extra) / (double)p.peak);
     if (fit < 1) {                                          /* not an error of the card: the next, smaller image may fit */
         if (!S.told_large) log_line("network %s: one %d x %d image needs %.0f MB on the graphics card and %.0f MB are free: the processor does this one", net->name, w, h, (double)p.peak / 1e6, (double)free_bytes / 1e6);
         S.told_large = true; fatal = false;
@@ -568,6 +574,7 @@ bool cuda_run_to(Net *net, const float *input, int n, int h, int w, Map *out, fl
     if (r == CU_OUT_OF_MEMORY) note(r, "cuMemAlloc(");
     if (r == STOPPED) fatal = false;
     if (r || !keep) blocks_free(&blocks);
+    kept_needs = r || !keep ? 0 : MAX(kept_needs, step >= n ? needs : 0);
     if (!r && S.error) r = S.error;                         /* giving memory back failed */
     if (!r) fatal = false;
 done:

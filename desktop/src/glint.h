@@ -14,6 +14,7 @@ Glint *glint_load(const char *path);
 void glint_free(Glint *g);
 char *glint_card_times(const Glint *g, double all);      /* where these `all` seconds went, for the log */
 void glint_use_card(bool on);               /* "gpu_spot_detection" of the config */
+void glint_rest(void);                      /* after the last channel of an image: gives the card's memory back */
 
 /* camera counts -> photo-electrons -> Anscombe units, minus a smooth background (F32) */
 Arr glint_normalise(Arr stack);
