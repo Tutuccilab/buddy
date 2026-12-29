@@ -37,7 +37,7 @@ The module expects a directory containing the following files:
   Plugins → napari-buddy → Create config file.
 
 # Download code and example data
-Go to https://doi.org/10.5281/zenodo.22900927 to download buddy, napari-buddy and some test data.
+Go to https://doi.org/10.5281/zenodo.23771337 to download buddy, napari-buddy and some test data.
 The folder structure of the zipped file should allow you to directly start with the tutorial after installation.
 Note: newer versions of the code can be downloaded by cloning this repo.
 
