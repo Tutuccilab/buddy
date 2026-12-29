@@ -7,6 +7,7 @@
 #include <math.h>
 #include "../src/cuda.h"
 #include "../src/glint.h"
+#include "../src/imgproc.h"
 
 int main(int argc, char **argv) {
     bool card = argc > 5 && !strcmp(argv[argc - 1], "card");
@@ -43,9 +44,10 @@ int main(int argc, char **argv) {
                b.tiles_run, b.tiles_card, a.n, b.n, same, worst, moved, ca, cb, spots, other);
         return other || ca != cb;
     }
-    Arr score;
+    Arr score = {0};
     GlintPeaks p = glint_candidates(g, norm, n, 0, near, &score);
     double t2 = now();
+    for (size_t i = 0; i < arr_count(score); i++) ((float *)score.p)[i] = 1.0f / (1.0f + expf(-((float *)score.p)[i]));
     int count;
     double cut = glint_valley(&p, inside, h, w, &count);
     Buf b = {0};

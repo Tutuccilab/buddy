@@ -596,10 +596,11 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
     Arr cells = tiff_read(in(folder, "DIC_masks_pp.tif")), all_cells = file_exists(edge_file) ? tiff_read(edge_file) : cells;
     u8 *grown = glint_grow(&cells, h, w, GROW), *near = glint_grow(&all_cells, h, w, GROW + SEARCH);
     GlintPeaks found[MOST];
+    Arr space = {0};
     struct { i64 *v; int n, cap; } all = {0};
     for (int k = 0; k < channels.n; k++) {
         report(im->stem, str_fmt("Glint: detecting spots (%s)", channels.v[k]));
-        found[k] = glint_candidates(M.glint, norm, channels.n, k, near, NULL);
+        found[k] = glint_candidates(M.glint, norm, channels.n, k, near, &space);
         double cut = glint_valley(&found[k], grown, h, w, NULL);
         for (int i = 0; i < found[k].n; i++) {
             const GlintPeak *p = &found[k].v[i];
@@ -607,9 +608,11 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
             PUSH(all, round_even(p->z)); PUSH(all, CLAMP(round_even(p->y), 0, h - 1)); PUSH(all, CLAMP(round_even(p->x), 0, w - 1));
         }
     }
-    log_line("..Glint: %.1f s for the in-focus slices, %.1f s to prepare the channels, %.1f s for the network (%s)", t_focus, t_prepare, now() - tic - t_focus - t_prepare,
+    arr_free(&space);
+    double t_network = now() - tic - t_focus - t_prepare;
+    log_line("..Glint: %.1f s for the in-focus slices, %.1f s to prepare the channels, %.1f s for the network (%s)", t_focus, t_prepare, t_network,
              found[0].tiles_card ? "graphics card" : "processor");
-    if (found[0].tiles_card) log_line("....seconds: %s", glint_card_times(M.glint));
+    if (found[0].tiles_card) log_line("....seconds: %s", glint_card_times(M.glint, t_network));
     for (int k = 0; k < channels.n; k++) arr_free(&norm[k]);
     set_time(im, "03-detect-spots", now() - tic);
 

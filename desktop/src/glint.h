@@ -12,7 +12,7 @@
 typedef struct Glint Glint;
 Glint *glint_load(const char *path);
 void glint_free(Glint *g);
-char *glint_card_times(const Glint *g);     /* where the time on the card went, for the log */
+char *glint_card_times(const Glint *g, double all);      /* where these `all` seconds went, for the log */
 void glint_use_card(bool on);               /* "gpu_spot_detection" of the config */
 
 /* camera counts -> photo-electrons -> Anscombe units, minus a smooth background (F32) */
@@ -22,8 +22,10 @@ typedef struct { double z, y, x; float score; int vz, vy, vx; } GlintPeak;      
 typedef struct { GlintPeak *v; int n, cap; int tiles_run, tiles, tiles_card; } GlintPeaks;       /* tiles_card: how many of tiles_run the graphics card did */
 /* norm: the normalised stacks of all spot channels; the network sees `target` and the brightest of the others.
    near (h x w, may be NULL): tiles without such a pixel are skipped, and candidates are only kept there.
-   score (may be NULL) receives the score of every voxel. */
-GlintPeaks glint_candidates(Glint *g, const Arr *norm, int channels, int target, const u8 *near, Arr *score);
+   space (may be NULL) receives the network's value for every voxel: the score before the sigmoid 1 / (1 + exp(-v)),
+   -infinity where nothing was computed. What is in it already (space->p) is used again, so give the same one for all
+   channels of an image and free it after the last. */
+GlintPeaks glint_candidates(Glint *g, const Arr *norm, int channels, int target, const u8 *near, Arr *space);
 
 /* the automatic cut, from the candidates inside `mask` (h x w, > 0; NULL = all of them) */
 double glint_valley(const GlintPeaks *p, const u8 *mask, int h, int w, int *inside);

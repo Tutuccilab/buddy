@@ -527,7 +527,8 @@ void cuda_keep(bool on) {
     }
     unlock();
 }
-bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) {
+bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) { return cuda_run_to(net, input, n, h, w, out, NULL); }
+bool cuda_run_to(Net *net, const float *input, int n, int h, int w, Map *out, float *space) {
     Plan p;
     if (!S.ready || n < 1 || h < 1 || w < 1 || net->n < 1 || net->n_out < 1) return false;
     plan(net, h, w, &p);
@@ -535,7 +536,7 @@ bool cuda_run(Net *net, const float *input, int n, int h, int w, Map *out) {
     for (int i = 0; i < net->n_out; i++) out[i].v = NULL;
     for (int i = 0; i < net->n_out; i++) {                  /* before the card is touched: this may fail */
         int m = net->outputs[i];
-        out[i] = (Map){ NEW_RAW(float, (size_t)n * (size_t)p.h[m] * (size_t)p.w[m] * (size_t)net->channels[m]), n, p.h[m], p.w[m], net->channels[m] };
+        out[i] = (Map){ i == 0 && space ? space : NEW_RAW(float, (size_t)n * (size_t)p.h[m] * (size_t)p.w[m] * (size_t)net->channels[m]), n, p.h[m], p.w[m], net->channels[m] };
     }
     lock();
     int r = -1;
@@ -576,7 +577,7 @@ done:
         switch_off();
     }
     unlock();
-    if (r) for (int i = 0; i < net->n_out; i++) { mem_free(out[i].v); out[i].v = NULL; }
+    if (r) for (int i = 0; i < net->n_out; i++) { if (i > 0 || !space) mem_free(out[i].v); out[i].v = NULL; }
     if (r == STOPPED) fail("stopped");
     return r == 0;
 }
