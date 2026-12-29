@@ -27,6 +27,7 @@ typedef struct Layer {
     Arr data, proj;                /* proj: maximum projection, made when it is first shown */
     int cmap;                      /* index in viewer_colormaps */
     double lo, hi, range_lo, range_hi, auto_lo, auto_hi;
+    bool recalled;                 /* the contrast remembered for a layer of this name has been looked up */
     u8 *lut;
     double lut_lo, lut_hi;
     PType file_type;               /* labels: the type the file had, used again when saving */
@@ -47,6 +48,7 @@ typedef struct Change Change;
 typedef struct Viewer {
     struct { Layer **v; int n, cap; } layers;      /* the first is drawn first (at the bottom) */
     Layer *selected;
+    Layer *doomed;                 /* to be removed from the view at the start of the next frame */
     int w, h, nz;                  /* size of the largest layer */
     int z;
     bool max_proj;
@@ -77,6 +79,8 @@ extern const char *const viewer_colormaps[];
 extern const int viewer_colormap_count;
 int viewer_colormap(const char *name);                     /* gray when the name is unknown */
 Color viewer_colormap_color(int cmap);
+void viewer_settings_save(void);                           /* writes the remembered contrast limits when they changed */
+void viewer_distinct_colormaps(const char *const *wanted, int n, const char **out);   /* a colour of its own for every channel */
 Color viewer_label_color(i32 label);
 
 Viewer *viewer_new(void);
