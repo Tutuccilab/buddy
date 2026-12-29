@@ -4,7 +4,11 @@
 #define BUDS_H
 #include "nn.h"
 
-enum { BUD = 1, BACKGROUND = 2, MOTHER = 3 };           /* values of a bud mask */
+#ifndef BUD_MASK_VALUE
+#define BUD_MASK_VALUE
+enum { BUD = 1 };                 /* also in engine.h */
+#endif
+enum { BACKGROUND = 2, MOTHER = 3 };           /* values of a bud mask */
 
 typedef struct {
     Net *net;

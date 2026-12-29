@@ -88,7 +88,11 @@ EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3
                                  double alpha, double beta, double gamma);
 
 /* ---- 5. bud masks by hand (buddy/buds/bud_tools.py); masks are h x w, cells I32, buds U8 ----------------------- */
-enum { BUD = 1, BUD_BACKGROUND = 2, BUD_MOTHER = 3 };                               /* the values of bud_corrected_masks.tif */
+#ifndef BUD_MASK_VALUE
+#define BUD_MASK_VALUE
+enum { BUD = 1 };                 /* also in buds.h */
+#endif
+enum { BUD_BACKGROUND = 2, BUD_MOTHER = 3 };                               /* the values of bud_corrected_masks.tif */
 typedef struct { int y0, x0, y1, x1; } EngineBox;
 typedef struct { EngineBox *v; int n, cap; } EngineBoxes;
 /* No bud model result: every cell a mother, small cells (< 0.5 x the median area) marked as bud, buds of `earlier`

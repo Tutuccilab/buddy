@@ -1,0 +1,844 @@
+/* pipeline.c - the steps, image by image: buddy/pipeline.py with image.py (img.json), experiment.py (models), paths.py
+   (file names) and the image loop, progress and time estimate of the napari panel (_pipeline_widget.py).
+
+   Small strings and JSON values made while an image is processed are not freed one by one; the stacks are. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include "pipeline.h"
+#include "engine_internal.h"
+#include "imgproc.h"
+#include "deflate.h"
+#include "omnipose.h"
+#include "cleanup.h"
+#include "buds.h"
+#include "spots.h"
+#include "align.h"
+#include "cuda.h"
+#include "reading.h"
+#include "quant.h"
+
+/* ================================================================================ the two parts written elsewhere */
+/* Joined with reading.c and quant.c.
+
+   step_read: read_image() of pipeline.py without img.json. Reads <inputdir>/<source> (a .vsi or a TIFF stack) and the
+   DIC image <inputdir>/<dic> (dic = NULL: the DIC channel of the stack), and writes into `folder` (it exists):
+   <channel>.tif for every channel of the config found in the file (OME-TIFF z-stacks), DIC.tif and
+   projections/<channel>_max.tif. Fails with a clear message when nothing can be read. */
+static ReadResult step_read(const Config *c, const char *source, const char *dic, const char *folder) {
+    char *file = path_join(c->inputdir, source), *dic_file = dic ? path_join(c->inputdir, dic) : NULL;
+    ReadResult r = read_step(file, dic_file, folder, c->channels, c->flat);
+    mem_free(file); mem_free(dic_file);
+    return r;
+}
+/* count_spots(), flag_cells() and assign_cell_cycle() of pipeline.py for the image in `folder` (quant.c) */
+static void step_count(const Config *c, const char *folder, const StrList *channels, Json *results) {
+    Json *cfg = json_dict();
+    json_set(cfg, "cell_flags", json_copy(c->cell_flags));
+    json_set(cfg, "cell_cycle", json_copy(c->cell_cycle));
+    json_set(cfg, "bud_classification", json_copy(c->bud));
+    json_set(cfg, "parameters", json_copy(c->flat));
+    QuantResults q = {0};
+    count_step(folder, cfg, *channels, &q);
+    if (q.cell_flags) json_set(results, "cell_flags", q.cell_flags);
+    if (q.cell_cycle) json_set(results, "cell_cycle", q.cell_cycle);
+}
+
+/* ================================================================================================== small helpers */
+static char *in(const char *folder, const char *name) { return path_join(folder, name); }
+static char *in2(const char *folder, const char *channel, const char *suffix) {
+    char *name = str_fmt("%s%s", channel, suffix), *p = path_join(folder, name);
+    mem_free(name);
+    return p;
+}
+#define CORRECTED_CELLS "corrected/DIC_corrected_masks.tif"
+#define CORRECTED_NUCLEI "corrected/DAPI_corrected_masks.tif"
+#define CORRECTED_BUDS "corrected/bud_corrected_masks.tif"
+
+static const char *const STEP_LABEL[] = { "Read", "Segment", "Spots", "Reassign" };
+static const char *const STEP_TITLE[] = { "Read", "Segment", "Spots + buds + counts", "Reassign spots" };
+static const char *const STEP_OF_FILE_1 = "step 1 (read)", *const STEP_OF_FILE_2 = "step 2 (segment)", *const STEP_OF_FILE_3 = "step 3 (spots)";
+
+static struct {
+    volatile int stop;
+    EngineNotify notify; void *user;
+    EngineStep step;
+    int done, total, failed;
+} R;
+
+static void emit(EngineEventKind kind, double seconds_left, const char *text) {
+    if (!R.notify) return;
+    EngineEvent e = { kind, R.step, R.done, R.total, R.failed, seconds_left, text };
+    R.notify(&e, R.user);
+}
+/* what is being done right now (pipeline.progress_callback) */
+static void report(const char *stem, const char *what) {
+    char text[512];
+    snprintf(text, sizeof text, "%s: %s", stem, what);
+    emit(ENGINE_DETAIL, -1, text);
+    check_cancel();
+}
+static void need(const char *path, const char *step) {
+    if (!file_exists(path)) fail("%s is missing: it is written by %s - run that step for this image first", path, step);
+}
+static Json *dict_in(Json *d, const char *key) {            /* d[key], made when absent */
+    Json *v = json_get(d, key);
+    if (!v || v->type != J_DICT) { v = json_dict(); json_set(d, key, v); }
+    return v;
+}
+static void doubles(const Json *list, double *out, int n, const char *what) {
+    if (!list || list->type != J_LIST || list->n != n) fail("config: \"%s\" must be a list of %d numbers", what, n);
+    for (int i = 0; i < n; i++) out[i] = json_num(list->v[i], 0);
+}
+static float *as_float(Arr a) { Arr f = arr_to(a, F32); return f.p; }
+
+/* ---- the time estimate of the napari panel (_pipeline_widget.Estimate) ---- */
+typedef struct { int left; double prior, sum; int n; } Phase;
+typedef struct { Phase phase[2]; int phases, total, done; double last; } Estimate;
+static void format_seconds(char out[32], double s) {
+    if (s < 60) snprintf(out, 32, "%d s", MAX(1, (int)round_even(s)));
+    else if (s < 3600) snprintf(out, 32, "%d min", (int)round_even(s / 60));
+    else snprintf(out, 32, "%.1f h", s / 3600);
+}
+static void estimate_done(Estimate *e, int phase) {
+    double t = now();
+    e->phase[phase].sum += t - e->last; e->phase[phase].n++; e->phase[phase].left--;
+    e->done++; e->last = t;
+}
+static double estimate_left(const Estimate *e) {              /* < 0: not known */
+    double total = 0;
+    for (int i = 0; i < e->phases; i++) {
+        const Phase *p = &e->phase[i];
+        if (p->left <= 0) continue;
+        double weight = p->prior > 0 ? 2 : 0;                  /* the prior counts as two images */
+        if (p->n + weight == 0) return -1;
+        total += p->left * (p->prior * weight + p->sum) / (weight + p->n);
+    }
+    return total;
+}
+static void progress(const Estimate *e, const char *label) {
+    double left = estimate_left(e);
+    char t[32], text[256];
+    format_seconds(t, left);
+    if (left < 0) snprintf(text, sizeof text, "%s: %d/%d \xc2\xb7 estimating...", label, e->done, e->total);
+    else if (left < 1) snprintf(text, sizeof text, "%s: %d/%d \xc2\xb7 almost done", label, e->done, e->total);
+    else snprintf(text, sizeof text, "%s: %d/%d \xc2\xb7 about %s left", label, e->done, e->total, t);
+    R.done = e->done; R.total = e->total;
+    emit(ENGINE_PROGRESS, left, text);
+}
+/* median time per image of earlier runs: the sum of `keys` in img.json -> time; 0 when there is none */
+static double prior_seconds(const char *outputdir, const char *const *keys, int n_keys) {
+    struct { double *v; int n, cap; } totals = {0};
+    if (!dir_exists(outputdir)) return 0;
+    StrList names = dir_list(outputdir);
+    for (int i = 0; i < names.n; i++) {
+        char *folder = path_join(outputdir, names.v[i]), *file = in(folder, "img.json");
+        Guard g;
+        if (file_exists(file) && TRY(&g)) {
+            const Json *times = json_get(json_load(file), "time");
+            double sum = 0; int found = 0;
+            for (int k = 0; k < n_keys; k++) { const Json *v = json_get(times, keys[k]); if (v && v->type == J_NUM) { sum += v->num; found++; } }
+            guard_ok(&g);
+            if (found) PUSH(totals, sum);
+        }
+    }
+    return totals.n ? median_f64(totals.v, (size_t)totals.n) : 0;
+}
+
+/* ============================================================================================ img.json (image.py) */
+typedef struct {
+    char *folder, *stem;
+    Json *meta;                    /* vsi_file, cell_file, stem, savepath, parameters, segmentation, results, time */
+    Json *results, *time;
+} Image;
+
+static void image_init(Image *im, const char *folder, Json *meta) {
+    im->folder = path_full(folder);
+    im->meta = meta;
+    json_set(meta, "savepath", json_str(im->folder));
+    im->stem = str_dup(json_text(json_get(meta, "stem"), path_name(im->folder)));
+    im->results = dict_in(meta, "results");
+    im->time = dict_in(meta, "time");
+}
+static Image image_load(const char *folder) {
+    Image im = {0};
+    char *file = in(folder, "img.json");
+    Json *meta = json_load(file);
+    if (meta->type != J_DICT) fail("%s: not an img.json file", file);
+    const char *stored = json_text(json_get(meta, "savepath"), NULL);
+    char *full = path_full(folder);
+    if (stored) {
+        char *was = path_full(stored);
+        if (!str_eq(was, full)) log_line("image folder moved: img.json says %s, using %s", stored, full);
+    }
+    image_init(&im, folder, meta);
+    return im;
+}
+/* Image.record_settings */
+static void image_record(Image *im, const Config *c, EngineStep step) {
+    static const char *const names[] = { "read", "segment", "spots" };
+    json_set(dict_in(im->results, "settings"), names[step], engine_step_settings(c, step));
+    json_set(im->meta, "parameters", json_copy(c->flat));
+}
+/* Image.save_json */
+static void image_save(Image *im, const char *stage) {
+    static const char *const keys[] = { "vsi_file", "cell_file", "stem", "savepath", "parameters", "segmentation", "results", "time" };
+    char *file = in(im->folder, "img.json");
+    log_line("saving metadata to file: %s", file);
+    Json *out = json_dict();
+    for (int i = 0; i < COUNT(keys); i++) {
+        Json *v = json_get(im->meta, keys[i]);
+        if (v) json_set(out, keys[i], v);
+        else if (i == 1) json_set(out, keys[i], json_null());
+    }
+    json_set(out, "last_run", json_str(stage));
+    char *text = json_dump(out, 4, true);
+    file_write(file, text, strlen(text));
+    mem_free(text);
+}
+static void set_time(Image *im, const char *key, double seconds) { json_set(im->time, key, json_float(seconds)); }
+static StrList fluorescence_channels(const Config *c) {
+    StrList l = {0};
+    for (int i = 0; i < c->channels->n; i++) if (!str_eq(c->channels->keys[i], "DAPI")) PUSH(l, c->channels->keys[i]);
+    return l;
+}
+static void save_max(const char *folder, const char *name, Arr stack) {
+    if (stack.d < 1) return;
+    char *dir = in(folder, "projections"), *file = in2(dir, name, "_max.tif");
+    make_dirs(dir);
+    Arr m = max_project(stack);
+    tiff_write(file, m, NULL);
+    arr_free(&m);
+}
+
+/* ============================================================================================ models (experiment.py) */
+static struct {
+    Net *cells, *nuclei;
+    char *cells_name, *nuclei_name;
+    BudModel bud; bool bud_loaded; char *bud_key;
+    bool gpu;
+} M;
+
+char *find_weights(const char *file, const char *extra_dir, const char *url) {
+    char *exe = exe_dir(), *home = home_dir();
+    char *dirs[5] = { path_join(exe, "models"), str_dup(exe), path_join(home, ".cellpose/models"), extra_dir && *extra_dir ? str_dup(extra_dir) : NULL, NULL };
+    char *up = path_dir(exe);
+    dirs[4] = path_join(up, "models");                          /* desktop/../models: buddy's own models folder in a source tree */
+    for (int i = 0; i < 5; i++) {
+        if (!dirs[i]) continue;
+        char *p = path_join(dirs[i], file);
+        if (file_exists(p) && file_size(p) > 1000) return p;
+    }
+    char *target = path_join(extra_dir && *extra_dir ? extra_dir : dirs[0], file);
+    if (url) {
+        Guard g;
+        volatile bool ok = false;
+        if (TRY(&g)) {
+            char *dir = path_dir(target), *part = str_fmt("%s.part", target);
+            make_dirs(dir);
+            log_line("downloading %s (once): %s", file, url);
+            const char *argv[] = { "curl", "-L", "--fail", "--silent", "--show-error", "-o", part, url, NULL };
+            int code = run_command(argv);
+            if (code == 0 && file_exists(part) && file_size(part) > 1000000) ok = file_rename(part, target);
+            else { log_line("..download failed (curl %s)", code < 0 ? "is not on this computer" : "reported an error"); if (file_exists(part)) file_delete(part); }
+            guard_ok(&g);
+        }
+        if (ok && file_exists(target)) return target;
+    }
+    fail("The model file %s was not found.%s%s\nPut it in the folder %s (next to the program) and run the step again.",
+         file, url ? "\nDownload it from " : "", url ? url : "", dirs[0]);
+}
+
+static void gpu_setup(const Config *c) {
+    bool wanted = json_true(json_get(c->flat, "use_gpu"), true);
+    cuda_enable(wanted);
+    M.gpu = wanted && cuda_start();
+    if (wanted && !M.gpu) log_line("use_gpu is true, but no NVIDIA graphics card can be used (%s) - running on the processor", cuda_problem());
+    else if (M.gpu) log_line("networks run on the graphics card: %s", cuda_name());
+}
+static Net *omnipose_net(const char *model, const char *what) {
+    char *file = str_fmt("%storch_0", model), *url = str_fmt("https://www.cellpose.org/models/%s", file);
+    char *path = find_weights(file, NULL, url);
+    Weights *w = weights_load(path);
+    Net *net = net_omnipose(w, what);
+    weights_free(w);
+    return net;
+}
+static void load_omnipose(const Config *c) {
+    const char *cm = json_text(json_get(c->omni, "cell_model"), "cyto2_omni"), *nm = json_text(json_get(c->omni, "nucleus_model"), "nuclei");
+    if (M.cells && str_eq(M.cells_name, cm) && M.nuclei && str_eq(M.nuclei_name, nm)) return;
+    log_line("loading Omnipose models (cells: %s, nuclei: %s) on %s", cm, nm, M.gpu ? "GPU" : "CPU");
+    if (M.cells) net_free(M.cells);
+    if (M.nuclei) net_free(M.nuclei);
+    M.cells = M.nuclei = NULL;
+    M.cells = omnipose_net(cm, "cells"); M.cells_name = str_dup(cm);
+    M.nuclei = omnipose_net(nm, "nuclei"); M.nuclei_name = str_dup(nm);
+}
+static void load_bud_model(const Config *c) {
+    const char *name = json_text(json_get(c->bud, "model"), "DIC_DAPI_only"), *dir = json_text(json_get(c->bud, "weights_dir"), NULL);
+    char *key = str_fmt("%s|%s", name, dir ? dir : "");
+    if (!(M.bud_loaded && str_eq(M.bud_key, key))) {
+        const char *file = bud_model_file(name);
+        if (!file) fail("unknown bud model '%s', choose one of DIC_DAPI_only, with_ASH1CLB2", name);
+        char *url = str_fmt("https://github.com/Tutuccilab/buddy/releases/download/bud-models/%s", file);
+        if (M.bud_loaded && M.bud.net) net_free(M.bud.net);
+        M.bud_loaded = false;
+        M.bud = bud_model_load(name, find_weights(file, dir, url));
+        M.bud_loaded = true; M.bud_key = key;
+        log_line("bud model %s loaded", name);
+    }
+    M.bud.snap = json_true(json_get(c->bud, "snap"), true);
+    const Json *turn = json_get(c->bud, "dic_rotation");
+    M.bud.dic_rotation = json_is_null(turn) ? -1 : (int)json_num(turn, 0) % 4;
+}
+
+/* ====================================================================================================== step 2 */
+/* masks.omnipose_settings: preset, min size, what the config overrides, tile */
+static Json *omnipose_params(const Config *c, bool nuclei) {
+    Json *p = engine_preset(nuclei ? NULL : json_text(json_get(c->flat, "organism"), "S.cerevisiae"));
+    Json *preset = json_copy(p);
+    json_set(p, "min_size", json_copy(json_get(c->flat, nuclei ? "nuclei_min_size" : "min_size")));
+    if (!json_true(json_get(c->omni, "use_preset"), false)) {
+        const Json *over = json_get(c->omni, nuclei ? "nuclei" : "cells");
+        for (int i = 0; over && i < over->n; i++) if (!json_equal(over->v[i], json_get(preset, over->keys[i]))) json_set(p, over->keys[i], json_copy(over->v[i]));
+    }
+    json_set(p, "tile", json_copy(json_get(c->omni, "tile")));
+    static const char *const fixed[] = { "invert", "transparency", "omni", "cluster", "resample", "verbose", "augment", "affinity_seg", "channels" };
+    for (int i = 0; i < COUNT(fixed); i++)
+        if (!json_equal(json_get(p, fixed[i]), json_get(preset, fixed[i])) && !str_eq(fixed[i], "transparency") && !str_eq(fixed[i], "verbose"))
+            fail("config \"segmentation/%s\": this program runs Omnipose with \"%s\" as in the preset only; remove that setting", nuclei ? "nuclei" : "cells", fixed[i]);
+    return p;
+}
+static OmniSettings omni_settings(const Json *p) {
+    OmniSettings s = {0};
+    s.diameter = json_num(json_get(p, "diameter"), 0);
+    s.rescale = json_num(json_get(p, "rescale"), 0);
+    s.mask_threshold = json_num(json_get(p, "mask_threshold"), 0);
+    s.flow_threshold = json_num(json_get(p, "flow_threshold"), 0);
+    s.min_size = (int)json_num(json_get(p, "min_size"), 10);
+    s.tile = json_true(json_get(p, "tile"), false);
+    s.niter = (int)json_num(json_get(p, "niter"), 0);
+    return s;
+}
+/* masks.save_masks: the plain name and a name that carries the settings */
+static void save_masks(const char *folder, const i32 *masks, int h, int w, const char *plain, const char *prefix, const char *model, const Json *p) {
+    Arr a = labels_arr(masks, h, w);
+    char *file = in(folder, plain);
+    tiff_write(file, a, NULL);
+    Buf name = {0};
+    static const char *const keys[] = { "channels", "diameter", "min_size", "mask_threshold", "flow_threshold" }, *const tags[] = { "chan", "diameter", "minsize", "mask", "flow" };
+    buf_fmt(&name, "%smodel=%s", prefix, model);
+    for (int i = 0; i < 5; i++) {
+        Buf v = {0};
+        json_python(&v, json_get(p, keys[i]));
+        if (i == 0) { char *q = v.v, *o = v.v; for (; *q; q++) if (*q != ' ') *o++ = *q; *o = 0; }
+        buf_fmt(&name, "_%s=%s", tags[i], v.v);
+    }
+    buf_str(&name, ".tif");
+    char *named = in(folder, name.v);
+    tiff_write(named, a, NULL);
+    log_line("..written %s (and %s)", file, name.v);
+    arr_free(&a);
+}
+static void segment_image(const Config *c, const char *folder) {
+    Image im = image_load(folder);
+    char *dapi_file = in(folder, "DAPI.tif"), *dic_file = in(folder, "DIC.tif");
+    need(dapi_file, STEP_OF_FILE_1); need(dic_file, STEP_OF_FILE_1);
+    report(im.stem, "loading stacks + masks");
+    Arr dic_raw = tiff_read(dic_file), dapi_max = tiff_read_max(dapi_file);
+    int h = dic_raw.h, w = dic_raw.w;
+    if (dic_raw.d != 1) fail("%s: the DIC image must be one plane, this file has %d", dic_file, dic_raw.d);
+    if (dapi_max.h != h || dapi_max.w != w)
+        fail("the DIC image (%d x %d) and the DAPI stack (%d x %d) of %s differ in size: Omnipose needs them equal", w, h, dapi_max.w, dapi_max.h, im.stem);
+    float *dic = as_float(dic_raw), *dapi = as_float(dapi_max);
+    arr_free(&dic_raw); arr_free(&dapi_max);
+    Json *seg = json_dict();
+    json_set(seg, "cells", json_dict()); json_set(seg, "dapi", json_dict());
+    json_set(im.meta, "segmentation", seg);
+
+    /* cells */
+    report(im.stem, "segmenting cells (Omnipose)");
+    double tic = now();
+    Json *pc = omnipose_params(c, false);
+    OmniSettings sc = omni_settings(pc);
+    log_line("segmenting cells (Omnipose %s, tile=%s)", M.cells_name, sc.tile ? "True" : "False");
+    i32 *cells = omnipose_run(M.cells, NULL, dic, h, w, &sc);
+    log_line("..found %d cells", (int)max_label(cells, (size_t)h * (size_t)w));
+    Json *rec = json_copy(pc);
+    json_set(rec, "model_type", json_str(M.cells_name));
+    json_set(seg, "cells", rec);
+    save_masks(folder, cells, h, w, "DIC_masks.tif", "DIC_masks.", M.cells_name, pc);
+    set_time(&im, "02-segment-cells", now() - tic);
+
+    /* nuclei */
+    report(im.stem, "segmenting nuclei (Omnipose)");
+    tic = now();
+    Json *pn = omnipose_params(c, true);
+    OmniSettings sn = omni_settings(pn);
+    log_line("segmenting nuclei (Omnipose %s, tile=%s)", M.nuclei_name, sn.tile ? "True" : "False");
+    i32 *nuclei = omnipose_run(M.nuclei, dapi, NULL, h, w, &sn);
+    log_line("..found %d nuclei", (int)max_label(nuclei, (size_t)h * (size_t)w));
+    rec = json_copy(pn);
+    json_set(rec, "model_type", json_str(M.nuclei_name));
+    json_set(seg, "dapi", rec);
+    save_masks(folder, nuclei, h, w, "DAPI_masks.tif", "DAPI_masks_", M.nuclei_name, pn);
+    set_time(&im, "02-segment-dapi", now() - tic);
+
+    /* clean-up */
+    report(im.stem, "cleaning up the masks");
+    tic = now();
+    Arr cells_raw = labels_arr(cells, h, w), nuclei_raw = labels_arr(nuclei, h, w);       /* for their pixel types: Python keeps them */
+    CleanUp cu = { (int)json_num(json_get(c->flat, "min_cell_area"), 20), (int)json_num(json_get(c->flat, "expand_px"), 0),
+                   json_true(json_get(c->flat, "remove_edge_cells"), false), 0, 0, 0, 0 };
+    log_line("postprocessing masks (min_cell_area=%d, expand_px=%d, remove_edge_cells=%s)", cu.min_cell_area, cu.expand_px, cu.remove_edge_cells ? "True" : "False");
+    clean_up_masks(cells, nuclei, h, w, &cu);
+    log_line("....%d cell(s) without DAPI signal removed, %d smaller than %d px, %d touching the image edge; %d DAPI mask(s) without a cell removed",
+             cu.without_dapi, cu.too_small, cu.min_cell_area, cu.edge_cells_removed, cu.nuclei_without_cell);
+    Json *pp = json_dict();
+    json_set(pp, "min_cell_area", json_int(cu.min_cell_area));
+    json_set(pp, "expand_px", json_int(cu.expand_px));
+    json_set(pp, "remove_edge_cells", json_bool(cu.remove_edge_cells));
+    json_set(pp, "edge_cells_removed", json_int(cu.edge_cells_removed));
+    json_set(seg, "postprocess", pp);
+    Arr a = labels_arr(nuclei, h, w), b = arr_to(a, nuclei_raw.type);
+    tiff_write(in(folder, "DAPI_masks.tif"), b, NULL);
+    arr_free(&a); arr_free(&b);
+    a = labels_arr(cells, h, w); b = arr_to(a, cells_raw.type);
+    tiff_write(in(folder, "DIC_masks_pp.tif"), b, NULL);
+    arr_free(&a); arr_free(&b); arr_free(&cells_raw); arr_free(&nuclei_raw);
+    set_time(&im, "02-segment-pp", now() - tic);
+    mem_free(cells); mem_free(nuclei); mem_free(dic); mem_free(dapi);
+
+    image_record(&im, c, STEP_SEGMENT);
+    image_save(&im, "segment");
+}
+
+/* ====================================================================================================== step 3 */
+static void write_spots_csv(const char *file, Table t) {
+    Buf b = {0};
+    buf_str(&b, ",z,y,x,intensity,filtered_intensity\n");
+    for (int i = 0; i < t.n; i++) {
+        buf_fmt(&b, "%d", i);
+        for (int k = 0; k < t.cols; k++) buf_fmt(&b, ",%lld", (long long)t.v[(size_t)i * (size_t)t.cols + (size_t)k]);
+        buf_str(&b, "\n");
+    }
+    file_write(file, b.v, b.n);
+    mem_free(b.v);
+}
+static Json *alignment_json(const Alignment *a) {
+    Json *j = json_dict();
+    double m[2] = { a->mask_shift[0], a->mask_shift[1] }, s[2] = { a->spot_shift[0], a->spot_shift[1] }, t[2] = { a->target_h, a->target_w };
+    json_set(j, "mask_shift", json_ints(m, 2));
+    json_set(j, "spot_shift", json_ints(s, 2));
+    json_set(j, "cell_mask_source", json_str("pp"));
+    json_set(j, "target_shape", json_ints(t, 2));
+    json_set(j, "n_spots", json_int(a->n_spots));
+    return j;
+}
+static bool alignment_from(const Json *j, Alignment *a) {
+    const Json *m = json_get(j, "mask_shift"), *s = json_get(j, "spot_shift"), *t = json_get(j, "target_shape");
+    if (!j || j->type != J_DICT || !m || m->type != J_LIST || m->n != 2) return false;
+    memset(a, 0, sizeof *a);
+    for (int i = 0; i < 2; i++) {
+        a->mask_shift[i] = (int)json_num(m->v[i], 0);
+        a->spot_shift[i] = s && s->type == J_LIST && s->n == 2 ? (int)json_num(s->v[i], 0) : -a->mask_shift[i];
+    }
+    if (t && t->type == J_LIST && t->n == 2) { a->target_h = (int)json_num(t->v[0], 0); a->target_w = (int)json_num(t->v[1], 0); }
+    a->n_spots = (int)json_num(json_get(j, "n_spots"), 0);
+    a->from_pp = str_eq(json_text(json_get(j, "cell_mask_source"), ""), "pp");
+    return true;
+}
+
+/* spots_image: in-focus planes, background filter, detection, dense regions, alignment */
+static void spots_image(const Config *c, Image *im) {
+    const char *folder = im->folder;
+    report(im->stem, "loading stacks + masks");
+    char *masks_file = in(folder, "DIC_masks_pp.tif"), *nuclei_file = in(folder, "DAPI_masks.tif");
+    need(masks_file, STEP_OF_FILE_2); need(nuclei_file, STEP_OF_FILE_2);
+    for (int i = 0; i < c->channels->n; i++) need(in2(folder, c->channels->keys[i], ".tif"), STEP_OF_FILE_1);
+    StrList channels = fluorescence_channels(c);
+    SpotSettings s = spot_defaults();
+    doubles(json_get(c->flat, "scale"), s.scale, 3, "scale");
+    doubles(json_get(c->flat, "spot_radius"), s.spot_radius, 3, "spot_radius");
+    doubles(json_get(c->flat, "sigma"), s.sigma, 3, "sigma");
+    double patch[2];
+    doubles(json_get(c->flat, "patch_size"), patch, 2, "patch_size");
+    const Json *dec = json_get(c->flat, "decomposition");
+    s.alpha = json_num(json_get(dec, "alpha"), 0.5); s.beta = json_num(json_get(dec, "beta"), 2); s.gamma = json_num(json_get(dec, "gamma"), 1);
+
+    Arr mask = tiff_read(masks_file);
+    int py, px;
+    log_line("finding focus");
+    densest_patch(mask, (int)patch[0], (int)patch[1], &py, &px);
+    arr_free(&mask);
+
+    /* one channel after the other, so that only one stack is in memory; the times are added up per stage as Python reports them */
+    double t_detect = 0, t_decompose = 0;
+    struct { i64 *v; int n, cap; } all = {0};                 /* z, y, x of the spots of all channels, for the alignment */
+    for (int k = 0; k < channels.n; k++) {
+        const char *ch = channels.v[k];
+        const Json *cfg_ch = json_get(c->channels, ch);
+        Json *r = json_dict();
+        json_set(im->results, ch, r);
+        json_set(r, "colormap", json_copy(json_get(cfg_ch, "colormap")));
+        Arr stack = tiff_read(in2(folder, ch, ".tif"));
+        if (stack.type != U16) { Arr u = arr_to(stack, U16); arr_free(&stack); stack = u; }
+        double tic = now();
+        report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
+        Focus f = find_focus(stack, py, px, (int)patch[0], (int)patch[1]);
+        if (f.at_edge) log_line("....focus detection: max focus is too close to highest or lowest slice");
+        json_set(r, "z_max_focus", json_int(f.z_max_focus));
+        json_set(r, "ifx_1", json_int(f.ifx_1));
+        json_set(r, "ifx_2", json_int(f.ifx_2));
+        log_line("..channel %s: [%d, %d], max focus slice %d", ch, f.ifx_1, f.ifx_2, f.z_max_focus);
+
+        report(im->stem, str_fmt("background filter (%s)", ch));
+        Arr filtered = remove_background(stack, s.sigma);
+        json_set(r, "filter_backend", json_str("cpu (C)"));
+
+        report(im->stem, str_fmt("detecting spots (%s)", ch));
+        const Json *thr = json_get(cfg_ch, "threshold");
+        s.threshold = json_is_null(thr) ? NAN : thr->num;
+        Detection d = detect_spots(stack, filtered, f.ifx_1, f.ifx_2, &s, false);
+        json_set(r, "threshold", json_is_null(thr) ? (isnan(d.threshold) ? json_null() : json_float(d.threshold)) : json_copy(thr));
+        json_set(r, "detection_backend", json_str("cpu (C)"));
+        /* the filtered stack with the planes outside the focus range emptied, and its projection */
+        size_t plane = (size_t)filtered.h * (size_t)filtered.w * sizeof(u16);
+        Arr selected = { U16, f.ifx_2 - f.ifx_1, filtered.h, filtered.w, arr_plane(filtered, f.ifx_1) };
+        char *filtered_name = str_fmt("%s_filtered", ch);
+        if (selected.d > 0) save_max(folder, filtered_name, selected);
+        memset(filtered.p, 0, plane * (size_t)f.ifx_1);
+        memset(arr_plane(filtered, f.ifx_2), 0, plane * (size_t)(filtered.d - f.ifx_2));
+        tiff_write(in2(folder, ch, "_filtered.tif"), filtered, NULL);
+        arr_free(&filtered);
+        npy_write(in2(folder, ch, "_spots.npy"), d.spots);
+        write_spots_csv(in2(folder, ch, "_spots.csv"), d.spots);
+        json_set(r, "nr_spots", json_int(d.spots.n));
+        Buf thr_text = {0};
+        json_python(&thr_text, json_get(r, "threshold"));
+        log_line("..channel %s: found %d spots, threshold=%s", ch, d.spots.n, thr_text.v);
+        for (int i = 0; i < d.spots.n; i++) for (int q = 0; q < 3; q++) PUSH(all, d.spots.v[(size_t)i * (size_t)d.spots.cols + (size_t)q]);
+        t_detect += now() - tic;
+
+        tic = now();
+        report(im->stem, str_fmt("decomposing dense spots (%s)", ch));
+        Decomposition dc = decompose_spots(stack, d.spots, &s, false);
+        json_set(r, "decomposition_backend", json_str("cpu (C)"));
+        npy_write(in2(folder, ch, "_decomposed_spots.npy"), dc.spots);
+        npy_write(in2(folder, ch, "_dense_regions.npy"), dc.regions);
+        tiff_write(in2(folder, ch, "_reference_spot.tif"), dc.reference, NULL);
+        log_line("..channel %s: found %d dense regions, %d decomposed spots (from %d)", ch, dc.regions.n, dc.spots.n, d.spots.n);
+        t_decompose += now() - tic;
+        decomposition_free(&dc);
+        detection_free(&d);
+        focus_free(&f);
+        arr_free(&stack);
+    }
+    set_time(im, "03-detect-spots", t_detect);
+    set_time(im, "04-decompose-spots", t_decompose);
+
+    /* alignment */
+    report(im->stem, "aligning masks to the spots");
+    double tic = now();
+    log_line("aligning DIC / cell masks to detected spots");
+    Table spots = { all.v, all.n / 3, 3 };
+    AlignFiles files = { masks_file, in(folder, "DIC.tif"), in(folder, "aligned_DIC_masks.tif"), in(folder, "aligned_DIC.tif"), in(folder, CORRECTED_CELLS) };
+    Alignment previous, record;
+    bool had = alignment_from(json_get(im->results, "alignment"), &previous);
+    AlignSettings as = align_defaults();
+    Arr aligned_masks = {0}, aligned_dic = {0};
+    char *corrected = in(folder, "corrected");
+    if (align_image(&files, spots, had ? &previous : NULL, true, &as, &record, &aligned_masks, &aligned_dic)) {
+        json_set(im->results, "alignment", alignment_json(&record));
+    } else log_line("..no spots or no cell masks: nothing aligned");
+    arr_free(&aligned_masks); arr_free(&aligned_dic);
+    mem_free(all.v);
+    set_time(im, "align", now() - tic);
+
+    make_dirs(corrected);
+    char *corrected_nuclei = in(folder, CORRECTED_NUCLEI);
+    if (!file_exists(corrected_nuclei) && file_exists(nuclei_file)) file_copy(nuclei_file, corrected_nuclei);
+    json_set(im->time, "processing_mode", json_str("serial"));
+    image_record(im, c, STEP_SPOTS);
+    image_save(im, "spots");
+}
+
+static char *file_md5(const char *path) {
+    size_t n;
+    u8 *data = file_read(path, &n);
+    char *out = mem(33);
+    md5_hex(data, n, out);
+    mem_free(data);
+    return out;
+}
+/* classify_buds: the bud model on the aligned DIC image and cell masks */
+static void classify_buds(const Config *c, Image *im) {
+    const char *folder = im->folder;
+    char *buds_file = in(folder, CORRECTED_BUDS), *cells_file = in(folder, "DIC_masks_pp.tif");
+    const Json *earlier = json_get(im->results, "bud_classification");
+    if (file_exists(buds_file) && !json_true(json_get(c->bud, "overwrite_manual_corrections"), false)) {
+        char *sum = file_md5(buds_file);
+        if (!str_eq(sum, json_text(json_get(earlier, "bud_mask_md5"), ""))) {
+            log_line("..corrected/bud_corrected_masks.tif was made or edited by hand - not overwritten (set \"overwrite_manual_corrections\": true to replace it)");
+            return;
+        }
+    }
+    log_line("classifying buds (model: %s)", M.bud.name);
+    Alignment al;
+    if (!alignment_from(json_get(im->results, "alignment"), &al)) {
+        log_line("..no alignment found - run step 3 (spots) first; skipping bud classification");
+        return;
+    }
+    need(cells_file, STEP_OF_FILE_2);
+    int h = al.target_h, w = al.target_w, dy = al.mask_shift[0], dx = al.mask_shift[1];
+    Arr raw = tiff_read(cells_file), padded = pad_image(raw, h, w), moved = shift_image(padded, dy, dx);
+    i32 *cells = labels_from(moved);
+    arr_free(&raw); arr_free(&padded); arr_free(&moved);
+    char *aligned_dic = in(folder, "aligned_DIC.tif"), *dic_file = in(folder, "DIC.tif");
+    Arr dic_a;
+    if (file_exists(aligned_dic)) dic_a = tiff_read(aligned_dic);
+    else {
+        need(dic_file, STEP_OF_FILE_1);
+        Arr d0 = tiff_read(dic_file), d1 = pad_image(d0, h, w);
+        dic_a = shift_image(d1, dy, dx);
+        arr_free(&d0); arr_free(&d1);
+    }
+    char *dapi_file = in(folder, "DAPI.tif");
+    need(dapi_file, STEP_OF_FILE_1);
+    Arr dapi_a = tiff_read_max(dapi_file), ash_a = {0};
+    if (M.bud.uses_ash) {
+        const char *ash_channel = json_text(json_get(c->bud, "ash_channel"), "ASH1CLB2");
+        char *ash_file = in2(folder, ash_channel, ".tif");
+        need(ash_file, STEP_OF_FILE_1);
+        ash_a = tiff_read_max(ash_file);
+    }
+    float *dic = as_float(dic_a), *dapi = as_float(dapi_a), *ash = ash_a.p ? as_float(ash_a) : NULL;
+    BudResult r = buds_classify(&M.bud, dic, dic_a.h, dic_a.w, dapi, dapi_a.h, dapi_a.w, ash, ash_a.h, ash_a.w, cells, h, w);
+    mem_free(dic); mem_free(dapi); mem_free(ash); mem_free(cells);
+    arr_free(&dic_a); arr_free(&dapi_a); arr_free(&ash_a);
+
+    make_dirs(in(folder, "corrected"));
+    Arr merged = labels_arr(r.cell_masks, r.h, r.w), merged16 = arr_to(merged, U16), buds = arr_new(U8, 1, r.h, r.w);
+    memcpy(buds.p, r.bud_masks, (size_t)r.h * (size_t)r.w);
+    tiff_write(in(folder, CORRECTED_CELLS), merged16, NULL);
+    tiff_write(buds_file, buds, NULL);
+    arr_free(&merged); arr_free(&merged16); arr_free(&buds);
+    buds_write_csv(&r, in(folder, "bud_flags.csv"), in(folder, "bud_pairs.csv"), in(folder, "bud_model_cells.csv"));
+    Json *j = json_dict(), *light = json_dict();
+    json_set(j, "model", json_str(M.bud.name));
+    json_set(j, "cut_off", json_float(M.bud.cut_off));
+    json_set(j, "snap", json_bool(M.bud.snap));
+    json_set(j, "device", json_str(cuda_on() ? "cuda" : "cpu"));
+    json_set(j, "dic_rotation_k", json_int(r.rotation));
+    json_set(j, "dic_rotation_fixed", json_bool(M.bud.dic_rotation >= 0));
+    json_set(light, "angle", json_float(r.light_angle));
+    json_set(light, "consistency", json_float(r.light_consistency));
+    json_set(light, "n_cells", json_int(r.light_cells));
+    json_set(j, "dic_light", light);
+    json_set(j, "n_cells", json_int(r.n_cells));
+    json_set(j, "n_pairs", json_int(r.n_pairs));
+    json_set(j, "n_flags", json_int(r.n_flags));
+    json_set(j, "bud_mask_md5", json_str(file_md5(buds_file)));
+    json_set(im->results, "bud_classification", j);
+    log_line("..%d mother-bud pairs, %d cells flagged for checking", r.n_pairs, r.n_flags);
+    buds_free(&r);
+}
+/* buds_and_counts (record = true) and reassign_image (record = false) */
+static void counts_image(const Config *c, Image *im, bool with_buds, bool record) {
+    StrList channels = fluorescence_channels(c);
+    if (with_buds && json_true(json_get(c->bud, "enabled"), false)) {
+        report(im->stem, "bud model");
+        double tic = now();
+        classify_buds(c, im);
+        set_time(im, "bud-classification", now() - tic);
+    }
+    report(im->stem, "counting spots per cell");
+    double tic = now();
+    log_line("assign spots");
+    need(in(im->folder, CORRECTED_CELLS), STEP_OF_FILE_3);
+    need(in(im->folder, CORRECTED_NUCLEI), STEP_OF_FILE_3);
+    for (int i = 0; i < channels.n; i++) {
+        need(in2(im->folder, channels.v[i], "_spots.npy"), STEP_OF_FILE_3);
+        need(in2(im->folder, channels.v[i], "_dense_regions.npy"), STEP_OF_FILE_3);
+    }
+    step_count(c, im->folder, &channels, im->results);
+    set_time(im, "05-assign-spots", now() - tic);
+    if (record) image_record(im, c, STEP_SPOTS);
+    image_save(im, "spots");
+}
+
+/* ====================================================================================================== step 1 */
+static void read_image(const Config *c, const EngineImage *e) {
+    Image im = {0};
+    Json *meta = json_dict();
+    json_set(meta, "vsi_file", json_str(e->source));
+    json_set(meta, "cell_file", json_str(e->dic));
+    json_set(meta, "stem", json_str(e->stem));
+    bool made = !dir_exists(e->folder);
+    make_dirs(e->folder);
+    log_line("%s output dir %s", made ? "created" : "found", e->folder);
+    image_init(&im, e->folder, meta);
+    json_set(meta, "parameters", json_copy(c->flat));
+    double tic = now();
+    report(im.stem, "reading the microscope files");
+    ReadResult r = step_read(c, e->source, e->dic, im.folder);
+    for (int i = 0; i < r.channels.n; i++)
+        if (!str_eq(r.channels.v[i], "DAPI")) json_set(im.results, r.channels.v[i], json_dict());
+    if (r.dic_from_stack) json_set(meta, "cell_file", json_null());
+    log_line("..%d channel(s), %d x %d x %d", r.channels.n, r.planes, r.height, r.width);
+    set_time(&im, "01-configure", now() - tic);
+    json_set(im.time, "processing_mode", json_str("serial"));
+    image_record(&im, c, STEP_READ);
+    image_save(&im, "configure");
+}
+
+/* ================================================================================================ the image loop */
+static const char *hint(const char *message, EngineStep step) {
+    if (strstr(message, "out of memory") || strstr(message, "not enough memory"))
+        return step == STEP_SEGMENT ? "Set \"tile\": true in the \"segmentation\" block of the config file (Omnipose on tiles), or close other programs."
+                                    : "Close other programs, or images that are open in the window.";
+    if (strstr(message, "is missing: it is written by")) return "Run the step that writes this file first (the steps skip images they already did).";
+    return "";
+}
+/* moves the corrected masks of an image that is segmented again aside (which_images.select_images) */
+static void move_corrections_aside(const char *folder, const char *stamp) {
+    char *corrected = in(folder, "corrected");
+    if (!dir_exists(corrected)) return;
+    StrList inside = dir_list(corrected);
+    if (!inside.n) return;
+    char *name = str_fmt("corrected_replaced_%s", stamp), *aside = in(folder, name);
+    if (file_rename(corrected, aside)) log_line("  moved %s/corrected -> %s", path_name(folder), name);
+    else log_line("  could not move %s aside (is a file in it open in another program?)", corrected);
+}
+
+static int run_step(const PipelineRun *run) {
+    EngineStep step = run->step;
+    char text[1024];
+    double started = now();
+    log_line("found cfg file %s", run->cfg_file);
+    Json *cfg = engine_load_config(run->cfg_file, run->inputdir, run->outputdir);
+    Config c = engine_validate(cfg);
+    StrList todo = {0};
+    EnginePlan plan = engine_plan_todo(run->cfg_file, c.inputdir, c.outputdir, step, run->overwrite, &todo);
+    log_line("%s", plan.text);
+    if (plan.n_changed) log_line(run->overwrite ? "  -> overwriting %d image(s)" : "  -> skipping them (to overwrite: answer yes, or set \"if_already_processed\": \"overwrite\")", plan.n_changed);
+    log_line("  processing %d image(s)", todo.n);
+    R.total = todo.n;
+    if (!todo.n) {
+        snprintf(text, sizeof text, "%s: nothing to do", STEP_TITLE[step]);
+        log_line("%s", text);
+        emit(ENGINE_FINISHED, -1, text);
+        return 0;
+    }
+    snprintf(text, sizeof text, "%s: %d image(s)", STEP_LABEL[step], todo.n);
+    emit(ENGINE_STATUS, -1, text);
+
+    EngineImages images = {0};
+    Estimate est = { { { todo.n, 0, 0, 0 }, { 0, 0, 0, 0 } }, 1, todo.n, 0, 0 };
+    if (step == STEP_READ) {
+        static const char *const keys[] = { "01-configure" };
+        images = engine_list_images(run->cfg_file, c.inputdir, c.outputdir);
+        est.phase[0].prior = prior_seconds(c.outputdir, keys, 1);
+        if (est.phase[0].prior <= 0) est.phase[0].prior = 35;
+    } else if (step == STEP_SEGMENT) {
+        static const char *const keys[] = { "02-segment-cells", "02-segment-dapi", "02-segment-pp" };
+        est.phase[0].prior = prior_seconds(c.outputdir, keys, 3);
+        if (est.phase[0].prior <= 0) est.phase[0].prior = 50;
+        char stamp[32];
+        time_stamp(stamp, "%Y%m%d-%H%M%S");
+        for (int i = 0; i < todo.n; i++) move_corrections_aside(todo.v[i], stamp);
+        gpu_setup(&c);
+        snprintf(text, sizeof text, "Segment: loading the Omnipose models (%s)", M.gpu ? "GPU" : "CPU");
+        emit(ENGINE_WAITING, -1, text);
+        load_omnipose(&c);
+    } else if (step == STEP_SPOTS) {
+        static const char *const a[] = { "03-detect-spots", "04-decompose-spots", "align" }, *const b[] = { "bud-classification", "05-assign-spots" };
+        est.phases = 2; est.total = 2 * todo.n;
+        est.phase[1].left = todo.n;
+        est.phase[0].prior = prior_seconds(c.outputdir, a, 3);
+        est.phase[1].prior = prior_seconds(c.outputdir, b, 2);
+        if (est.phase[0].prior <= 0) est.phase[0].prior = 80;
+        if (est.phase[1].prior <= 0) est.phase[1].prior = 20;
+        if (json_true(json_get(c.bud, "enabled"), false)) {
+            gpu_setup(&c);
+            emit(ENGINE_WAITING, -1, "Spots: loading the bud model");
+            load_bud_model(&c);
+        } else log_line("automatic bud classification is off (\"bud_classification\" -> \"enabled\": false)");
+    } else {
+        static const char *const keys[] = { "05-assign-spots" };
+        est.phase[0].prior = prior_seconds(c.outputdir, keys, 1);
+        if (est.phase[0].prior <= 0) est.phase[0].prior = 15;
+    }
+    est.last = now();
+    R.total = est.total;
+    progress(&est, STEP_LABEL[step]);
+
+    int done = 0, failed = 0;
+    for (int i = 0; i < todo.n && !R.stop; i++) {
+        const char *folder = todo.v[i];
+        Guard g;
+        volatile int phase = 0;
+        if (TRY(&g)) {
+            if (step == STEP_READ) {
+                const EngineImage *e = NULL;
+                for (int k = 0; k < images.n; k++) if (images.v[k].source && str_eq(images.v[k].folder, folder)) e = &images.v[k];
+                if (!e) fail("no microscope file for %s", folder);
+                read_image(&c, e);
+            } else if (step == STEP_SEGMENT) segment_image(&c, folder);
+            else if (step == STEP_SPOTS) {
+                Image im = image_load(folder);
+                spots_image(&c, &im);
+                estimate_done(&est, 0);
+                phase = 1;
+                progress(&est, STEP_LABEL[step]);
+                counts_image(&c, &im, true, true);
+            } else {
+                Image im = image_load(folder);
+                counts_image(&c, &im, false, false);
+            }
+            guard_ok(&g);
+            done++;
+            log_line("..%s done (%d of %d)", path_name(folder), done + failed, todo.n);
+        } else {
+            if (cancel_requested) fail("stopped");
+            failed++;
+            R.failed = failed;
+            const char *h = hint(g.message, step);
+            log_line("step %d (%s) of image %s failed: %s%s%s", step == STEP_REASSIGN ? 5 : (int)step + 1, STEP_LABEL[step], path_name(folder), g.message, *h ? "\n  -> " : "", h);
+            snprintf(text, sizeof text, "%s: %.200s failed: %.700s", STEP_LABEL[step], path_name(folder), g.message);
+            emit(ENGINE_STATUS, -1, text);
+            if (step == STEP_SPOTS && phase == 0) { estimate_done(&est, 0); }       /* keeps the count of the bar right */
+        }
+        estimate_done(&est, est.phases - 1);
+        progress(&est, STEP_LABEL[step]);
+    }
+    char t[32];
+    format_seconds(t, now() - started);
+    Buf b = {0};
+    buf_fmt(&b, "%s: %d of %d image(s) done in %s", STEP_TITLE[step], done, todo.n, t);
+    if (failed) buf_fmt(&b, ", %d failed (see the log)", failed);
+    if (R.stop && done + failed < todo.n) buf_str(&b, " - stopped");
+    log_line("%s", b.v);
+    R.done = est.done; R.failed = failed;
+    emit(ENGINE_FINISHED, -1, b.v);
+    return failed;
+}
+
+int pipeline_run(const PipelineRun *run) {
+    memset(&R, 0, sizeof R);
+    R.notify = run->notify; R.user = run->user; R.step = run->step;
+    Guard g;
+    volatile int failed = -1;
+    if (TRY(&g)) {
+        failed = run_step(run);
+        guard_ok(&g);
+    } else {
+        char text[2200];
+        snprintf(text, sizeof text, "%s", g.message);
+        log_line("%s stopped: %s", STEP_TITLE[run->step], text);
+        R.failed = -1;
+        emit(ENGINE_FINISHED, -1, text);
+    }
+    return failed;
+}
+void pipeline_stop_after_image(void) { R.stop = 1; }
