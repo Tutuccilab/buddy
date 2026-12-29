@@ -16,7 +16,7 @@ Steps: read, segment, spots, reassign, all. The log is also written to `<output 
 ## Spot detection: LoG detection, or Glint
 Config > Spots > **detector** (in the config file: `"spots": {"detector": "threshold"}` or `"network"`).
 - `LoG detection (standard)` (the default): the LoG filter and the thresholds of buddy 0.6. Its results are unchanged.
-- `Glint (neural network)`: the trained 3D network. It can also be tried on one image in Spot tuning, Detect. It is slower (about 50 s instead of 30 s per image on a graphics card)
+- `Glint (neural network)`: the trained 3D network. It can also be tried on one image in Spot tuning, Detect. It is slower (about 43 s instead of 26 s per image on a graphics card)
   and its spot counts might be off in certain cases. It needs `models/glint_v5rd250_s0.pt` (or the file named in
   "Glint network") and sets its own cut in every image, so the thresholds of the channels are not used. The dense regions
   are split by the same code and the same alpha, beta and gamma as before.

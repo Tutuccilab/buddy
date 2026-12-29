@@ -395,7 +395,7 @@ static void spots_tab(Rect *col) {
     app_note(col, "Spot detection (step 3) - the \"spots\" block of the config file", false);
     Rect r = app_field(col, "detector");
     ui_combo(cut_left(&r, S(200)), "detector", DETECTOR_NAMES, 2, &f->detector, 0);
-    app_note(col, "Glint is slower than LoG detection (about 50 s instead of 30 s per image on a graphics card), and its spot counts might be off "
+    app_note(col, "Glint is slower than LoG detection (about 43 s instead of 26 s per image on a graphics card), and its spot counts might be off "
              "in certain cases. LoG detection is the standard.", f->detector == 1);
     if (f->detector == 1) {
         app_path_row(col, "Glint network", f->network, sizeof f->network, PICK_OPEN, ".pt", "Choose the Glint network file");
