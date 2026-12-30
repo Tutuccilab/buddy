@@ -812,6 +812,13 @@ void ui_scroll_end(Rect col) {
     clip_pop();
 }
 void ui_scroll_to_end(const char *name) { *stored(ui_id(name)) = 1 << 28; U.again = true; }
+void ui_scroll_show(const char *name, int height, int y, int h) {
+    int *off = stored(ui_id(name));
+    if (y < *off) *off = MAX(y - h, 0);
+    else if (y + h > *off + height) *off = y + 2 * h - height;
+    U.again = true;
+}
+int ui_count(const char *name, int value) { return (int)floor(ui_ease(ui_id(name), value, 0.45) + 0.5); }
 
 bool ui_splitter(const char *name, Rect r, int *value, int lo, int hi, int sign) {
     Id id = ui_id(name);

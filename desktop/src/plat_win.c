@@ -335,6 +335,31 @@ void plat_wake(void) {
     }
 }
 
+/* the taskbar (Windows 7 and later); without it these do nothing */
+static ITaskbarList3 *taskbar(void) {
+    static ITaskbarList3 *t;
+    static bool tried;
+    if (tried) return t;
+    tried = true;
+    static const GUID list = { 0x56fdf344, 0xfd6d, 0x11d0, { 0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90 } };
+    static const GUID list3 = { 0xea1afb91, 0x9e28, 0x4b86, { 0x90, 0xe9, 0x9e, 0x9f, 0x8a, 0x5e, 0xef, 0xaf } };
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(CoCreateInstance(&list, NULL, CLSCTX_INPROC_SERVER, &list3, (void **)&t))) t = NULL;
+    else if (FAILED(t->lpVtbl->HrInit(t))) { t->lpVtbl->Release(t); t = NULL; }
+    return t;
+}
+void plat_progress(double f) {
+    ITaskbarList3 *t = W.w ? taskbar() : NULL;
+    if (!t) return;
+    if (f < 0) { t->lpVtbl->SetProgressState(t, W.w, TBPF_NOPROGRESS); return; }
+    t->lpVtbl->SetProgressState(t, W.w, TBPF_NORMAL);
+    t->lpVtbl->SetProgressValue(t, W.w, (ULONGLONG)(CLAMP(f, 0, 1) * 1000), 1000);
+}
+void plat_attention(void) {
+    if (!W.w || GetForegroundWindow() == W.w) return;
+    FLASHWINFO f = { sizeof f, W.w, FLASHW_TRAY, 1, 0 };
+    FlashWindowEx(&f);
+}
 void plat_title(const char *title) {
     if (!W.w) return;
     WCHAR *t = wide_text(title);

@@ -36,6 +36,8 @@ bool plat_vsync(void);                                 /* waits until the screen
 bool plat_event(PlatEvent *e, int wait_ms);            /* next event; waits at most wait_ms (-1: until one arrives) */
 void plat_wake(void);                                  /* from any thread: plat_event returns PE_WAKE */
 void plat_title(const char *title);
+void plat_progress(double fraction);                   /* 0..1: shown on the button in the taskbar (Linux: in front of the title); < 0: nothing */
+void plat_attention(void);                             /* the button in the taskbar flashes, when the user is in another program */
 void plat_icon(const u32 *argb, int size);             /* square, 0xAARRGGBB */
 void plat_cursor(PlatCursor c);
 void plat_clipboard_set(const char *text);

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <time.h>
 #include "app.h"
+#include "cells.h"
 #include "intro.h"
 
 App A;
@@ -382,10 +383,57 @@ extern const int icon_size;                                 /* icon_data.c: the 
 extern const u32 icon_argb[];
 static void make_icon(void) { plat_icon(icon_argb, icon_size); }
 
+/* ---- --test-run: runs steps 1-3 by itself, opens the result, glides over some cells, writes how long the pictures took
+   to buddy_window_timing.txt in the output folder and closes. For measuring on another computer; nothing is overwritten ---- */
+static struct { bool on; int stage, cell; double since, start, run, last; struct { float *v; int n, cap; } draw[2], gap[2]; } auto_run;
+static int by_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static void auto_frame(double tic, double done) {          /* a picture was drawn; 0: during the run, 1: after it */
+    if (!auto_run.on || auto_run.stage < 1) return;
+    int k = auto_run.stage > 1;
+    PUSH(auto_run.draw[k], (float)((done - tic) * 1000));
+    if (auto_run.last && ui_motion_wait() >= 0) PUSH(auto_run.gap[k], (float)((done - auto_run.last) * 1000));
+    auto_run.last = ui_motion_wait() >= 0 ? done : 0;
+}
+static void auto_line(Buf *b, const char *what, float *v, int n) {
+    if (!n) return;
+    qsort(v, (size_t)n, sizeof *v, by_float);
+    buf_fmt(b, "%-46s %6d   median %6.1f   90%% %6.1f   99%% %6.1f   slowest %6.1f ms\n", what, n, v[n / 2], v[n * 9 / 10], v[n * 99 / 100], v[n - 1]);
+}
+static void auto_step(void) {
+    if (!auto_run.on) return;
+    double t = now() - auto_run.since;
+    bool cells = A.viewer->w > 0 && !A.jobs;
+    if (auto_run.stage == 0 && t > 1) { auto_run.stage = 1; auto_run.start = now(); pipeline_run_all(); return; }
+    if (dialog_open() && !pipeline_running() && auto_run.stage == 1) { fprintf(stderr, "test run: a question is open; use an empty output folder\n"); A.quit = true; }
+    if (auto_run.stage == 1 && !pipeline_busy() && !dialog_open() && now() - auto_run.start > 0.2) {
+        auto_run.run = now() - auto_run.start; auto_run.stage = 2; auto_run.since = now(); auto_run.last = 0;
+        pipeline_open_review();
+    } else if (auto_run.stage == 2 && cells && t > 1) { auto_run.stage = 3; auto_run.since = 0; A.sub[2] = 2; }
+    else if (auto_run.stage == 3 && t > 0.7) {
+        const Cells *c = cells_of_view(A.viewer);
+        if (c && c->n && auto_run.cell < 12) { cells_choose(A.viewer, c->v[(auto_run.cell++ * 7) % c->n].label, true); auto_run.since = now(); }
+        else auto_run.stage = 4;
+    }
+    if (auto_run.stage == 4 || (auto_run.stage == 2 && t > 60)) {
+        Buf b = {0};
+        buf_fmt(&b, "window %d x %d, movement %s\nrun of steps 1-3: %.2f s\n", win_w, win_h, ui_motion ? "on" : "off", auto_run.run);
+        auto_line(&b, "during the run: time to draw a picture", auto_run.draw[0].v, auto_run.draw[0].n);
+        auto_line(&b, "during the run: time between pictures", auto_run.gap[0].v, auto_run.gap[0].n);
+        auto_line(&b, "looking at the result: time to draw a picture", auto_run.draw[1].v, auto_run.draw[1].n);
+        auto_line(&b, "looking at the result: time between pictures", auto_run.gap[1].v, auto_run.gap[1].n);
+        Guard g;
+        if (TRY(&g)) { char *file = path_join(A.outputdir, "buddy_window_timing.txt"); file_write(file, b.v, strlen(b.v)); guard_ok(&g); }
+        printf("%s", b.v);
+        mem_free(b.v);
+        A.quit = true;
+    }
+}
+
 int app_main(int argc, char **argv) {
     const char *volatile open = NULL, *volatile film = NULL;
     for (int i = 1; i < argc; i++) {
         if (str_eq(argv[i], "--animation") && i + 1 < argc) film = argv[++i];
+        else if (str_eq(argv[i], "--test-run")) { auto_run.on = true; film = "none"; }
         else if (str_eq(argv[i], "--screenshot") && i + 1 < argc) shot_path = argv[++i];
         else if (str_eq(argv[i], "--scale") && i + 1 < argc) {
 #ifdef _WIN32
@@ -394,7 +442,7 @@ int app_main(int argc, char **argv) {
             setenv("BUDDY_SCALE", argv[++i], 1);
 #endif
         } else if (str_eq(argv[i], "--help") || str_eq(argv[i], "-h")) {
-            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|chase|lantern|lock|none]\n");
+            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|chase|lantern|lock|none]\n      [--test-run: runs steps 1-3 of the config, looks at the result, writes buddy_window_timing.txt in the output folder and closes]\n");
             return 0;
         } else if (argv[i][0] != '-' || !argv[i][1]) open = argv[i];
     }
@@ -425,6 +473,7 @@ int app_main(int argc, char **argv) {
     if (kind >= 0) intro_start(kind);
     double shown = 0, cost = 0;
     bool first = true;
+    auto_run.since = now();
     while (!A.quit) {
         PlatEvent e = {0};
         double wake = ui_next_wake();
@@ -437,6 +486,7 @@ int app_main(int argc, char **argv) {
             gap = MAX(shown + gap - now(), 0);
             wake = wake < 0 ? gap : MIN(wake, gap);
         }
+        if (auto_run.on) { auto_step(); wake = wake < 0 ? 0.05 : MIN(wake, 0.05); }
         if (intro_active()) wake = 0;
         bool got = first ? false : plat_event(&e, wake < 0 ? -1 : (int)(wake * 1000) + 1);
         first = false;
@@ -475,6 +525,7 @@ int app_main(int argc, char **argv) {
         plat_present(pixels, win_w, win_h);
         shown = now();
         cost = cost * 0.8 + (shown - tic) * 0.2;
+        auto_frame(tic, shown);
         if (!got && !busy && ui_motion_wait() >= 0 && ui_motion_wait() < 0.02 && plat_vsync()) shown = 0;     /* in step with the screen */
         if (got && e.type == PE_KEY && e.key == KEY_F12) save_ppm();
     }

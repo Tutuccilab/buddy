@@ -142,6 +142,8 @@ void ui_panel(Rect r, Color c);
 Rect ui_scroll_begin(const char *name, Rect area);
 void ui_scroll_end(Rect col);
 void ui_scroll_to_end(const char *name);
+void ui_scroll_show(const char *name, int height, int y, int h);               /* scroll so that y..y+h of what is in it can be seen */
+int ui_count(const char *name, int value);     /* a number that counts up or down to its new value */
 bool ui_splitter(const char *name, Rect r, int *value, int lo, int hi, int sign);  /* a bar that is dragged sideways */
 
 /* ---- dialogs (ui_dialog.c): shown above everything else, one at a time (the others wait) ---- */

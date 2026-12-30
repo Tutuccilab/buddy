@@ -136,10 +136,37 @@ void plat_present(const u32 *pixels, int w, int h) {
 
 bool plat_vsync(void) { if (X.d) XSync(X.d, False); return false; }
 
+static char own_title[600];
+static int percent = -1;
+static void show_title(void) {
+    char t[640];
+    if (percent >= 0) snprintf(t, sizeof t, "%d %% - %s", percent, own_title); else snprintf(t, sizeof t, "%s", own_title);
+    XStoreName(X.d, X.w, t);
+    XChangeProperty(X.d, X.w, X.net_name, X.utf8, 8, PropModeReplace, (const unsigned char *)t, (int)strlen(t));
+}
 void plat_title(const char *title) {
     if (!X.d) return;
-    XStoreName(X.d, X.w, title);
-    XChangeProperty(X.d, X.w, X.net_name, X.utf8, 8, PropModeReplace, (const unsigned char *)title, (int)strlen(title));
+    snprintf(own_title, sizeof own_title, "%s", title);
+    show_title();
+}
+void plat_progress(double f) {
+    int p = f < 0 ? -1 : (int)(CLAMP(f, 0, 1) * 100);
+    if (!X.d || p == percent) return;
+    percent = p;
+    show_title();
+}
+void plat_attention(void) {
+    Window has;
+    int revert;
+    if (!X.d) return;
+    XGetInputFocus(X.d, &has, &revert);
+    if (has == X.w) return;
+    XEvent e = {0};
+    e.xclient.type = ClientMessage; e.xclient.window = X.w; e.xclient.format = 32;
+    e.xclient.message_type = XInternAtom(X.d, "_NET_WM_STATE", False);
+    e.xclient.data.l[0] = 1;                                /* add; the window manager takes it away when the window is used */
+    e.xclient.data.l[1] = (long)XInternAtom(X.d, "_NET_WM_STATE_DEMANDS_ATTENTION", False);
+    XSendEvent(X.d, DefaultRootWindow(X.d), False, SubstructureNotifyMask | SubstructureRedirectMask, &e);
 }
 
 void plat_icon(const u32 *argb, int size) {

@@ -26,9 +26,19 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - Buttons, tabs, lists, the zoom and new results glide or fade in. A click always does its work at once, the movement follows.
 - The window draws only while something moves, and beside a running step it uses at most about a tenth of one processor core.
   An idle window uses nothing.
+- In Correct images the cell under the mouse lights up, with its number, phase and detected spots beside it; a bud lights up with its
+  mother. The tab "Cells" lists all cells: a click lets the view glide to one. What an undo or a correction changed glows for a
+  moment, and the bud links follow an undo. In Spot tuning the number of spots follows the threshold slider (the same number Run finds).
+- The time left of a run is shown next to "Stop after this image"; how long the steps took on this computer is remembered for it
+  (`step_seconds` in the settings). On Windows the button in the taskbar shows the progress and flashes when the run is done.
 - To turn it off: "movement in the window" in the middle of the empty window (`"movement": false` in `.buddy-desktop/settings.json`).
-- Code: `ui_ease`, `ui_since` and `ui_motion_wait` in `src/ui.c`, the live view in `src/live.c`, its pictures `EnginePreview` in
+- Code: `ui_ease`, `ui_since` and `ui_motion_wait` in `src/ui.c`, the cells in `src/cells.c`, the live view in `src/live.c`, its pictures `EnginePreview` in
   `src/engine.h` and `preview_...` in `src/pipeline.c`.
+
+## Measuring the window
+    buddy.exe config.json --test-run
+Runs steps 1-3 in the window by itself, opens the result, glides over twelve cells, writes the run time and how long the pictures
+took to `buddy_window_timing.txt` in the output folder, and closes. Use a new output folder: images that are done are not run again.
 
 ## Command line (no window)
     buddy.exe --run config.json --step all --outputdir D:\test_out

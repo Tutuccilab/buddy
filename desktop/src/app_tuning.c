@@ -6,7 +6,12 @@
 #include "app.h"
 #include "imgproc.h"
 
-typedef struct { char channel[48]; double threshold, scale[3], radius[3]; } Meta;      /* what the spots of a channel were detected with */
+typedef struct {
+    char channel[48];
+    double threshold, scale[3], radius[3];      /* what the spots of a channel were detected with */
+    const void *log;                            /* the LoG image that `above` was made from */
+    u32 *above;                                 /* above[t]: how many spots there are above threshold t (COUNT_FROM..65535) */
+} Meta;
 static struct {
     char vsi[2048], dic[2048], status[900];
     bool bad, started;
@@ -44,6 +49,69 @@ static Meta *meta_of(const char *channel) {
     memset(m, 0, sizeof *m);
     snprintf(m->channel, sizeof m->channel, "%s", channel);
     return m;
+}
+/* The number of spots for every threshold at once, so that it follows the slider without any computing. Exactly what
+   Run finds: one spot per connected (26 neighbours) group of maxima above the threshold. Two groups become one at the
+   threshold where the pixels that join them come in: so n = maxima above t - joins above t. */
+typedef struct { int a, b; u16 v; } Join;
+enum { COUNT_FROM = 4 };                                    /* below this there is only noise: millions of maxima, no use counting them */
+static int root_of(int *up, int i) { while (up[i] != i) { up[i] = up[up[i]]; i = up[i]; } return i; }
+static u32 *counts_above(Arr log, Arr maxima) {
+    if (log.type != U16 || maxima.type != U8) return NULL;
+    struct { size_t *v; int n, cap; } at = {0};
+    const u16 *v = log.p;
+    const u8 *m = maxima.p;
+    size_t n = arr_count(log), w = (size_t)log.w, plane = w * (size_t)log.h;
+    u32 *above = NEW(u32, 65536 + 1);
+    for (size_t i = 0; i < n; i++) if (m[i] && v[i] > COUNT_FROM) { PUSH(at, i); above[v[i] - 1]++; }        /* counts for every t < v */
+    struct { Join *v; int n, cap; } join = {0};
+    for (int dz = 0; dz <= 1; dz++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+        i64 off = ((i64)dz * log.h + dy) * log.w + dx;
+        if (off <= 0 || (!dz && (dy < 0 || (!dy && dx <= 0)))) continue;                         /* each pair once */
+        for (int i = 0, k = 0; i < at.n; i++) {                                                 /* the list is in order: both ends only move on */
+            size_t to = at.v[i] + (size_t)off;
+            while (k < at.n && at.v[k] < to) k++;
+            if (k == at.n) break;
+            if (at.v[k] != to) continue;
+            i64 y = (i64)(at.v[i] % plane / w) + dy, x = (i64)(at.v[i] % w) + dx;
+            if (y < 0 || y >= log.h || x < 0 || x >= log.w) continue;
+            Join q = { i, k, MIN(v[at.v[i]], v[to]) };
+            PUSH(join, q);
+        }
+    }
+    /* the brightest first */
+    int *place = NEW(int, 65536 + 1), *order = NEW_RAW(int, join.n + 1);
+    for (int i = 0; i < join.n; i++) place[65535 - join.v[i].v + 1]++;
+    for (int i = 0; i < 65536; i++) place[i + 1] += place[i];
+    for (int i = 0; i < join.n; i++) order[place[65535 - join.v[i].v]++] = i;
+    int *up = NEW_RAW(int, at.n + 1);
+    for (int i = 0; i < at.n; i++) up[i] = i;
+    for (int i = 0; i < join.n; i++) {
+        const Join *q = &join.v[order[i]];
+        int a = root_of(up, q->a), b = root_of(up, q->b);
+        if (a != b) { up[a] = b; above[q->v - 1]--; }
+    }
+    for (int t = 65535; t > 0; t--) above[t - 1] += above[t];   /* the sums are never negative: a join comes after both its ends */
+    mem_free(place); mem_free(order); mem_free(up); mem_free(join.v); mem_free(at.v);
+    return above;
+}
+static void live_count(Rect *col, const char *channel, double threshold, const double *scale, const double *radius) {
+    Meta *m = meta_of(channel);
+    char *name = str_fmt("%s LoG filtered", channel);
+    Layer *lg = viewer_find(A.viewer, name);
+    mem_free(name);
+    if (!m->above || !lg || lg->data.p != m->log) return;
+    if (scale && (scale[0] != m->scale[0] || scale[1] != m->scale[1] || radius[0] != m->radius[0] || radius[1] != m->radius[1])) return;     /* another filter: Run first */
+    Rect row = cut_top(col, S(30));
+    cut_left(&row, S(128));
+    char t[32] = "many";
+    ui_push_id(channel, 0);
+    if (threshold >= COUNT_FROM) snprintf(t, sizeof t, "%d", ui_count("live count", (int)m->above[(int)CLAMP(threshold, 0, 65535)]));
+    ui_pop_id();
+    int w = text_width(t, FONT_BIG);
+    draw_text_in(cut_left(&row, w + S(8)), t, FONT_BIG, T.text, ALIGN_LEFT);
+    draw_text_in(rect(row.x, row.y + S(2), row.w, row.h), "spots above this threshold", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
+    cut_top(col, S(4));
 }
 static void list_layers(LayerKind kind) {
     Viewer *v = A.viewer;
@@ -252,11 +320,12 @@ static void filter_tab(Rect *col) {
 }
 
 /* ---- Detect ---- */
-typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; } DetectJob;
+typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; } DetectJob;
 static void detect_work(void *ctx) {
     DetectJob *j = ctx;
     j->out = engine_detect(j->in, j->scale, j->radius);
     j->spots = engine_threshold(j->out.log, j->out.maxima, j->threshold);
+    j->above = counts_above(j->out.log, j->out.maxima);
 }
 static void detect_done(void *ctx, const char *error) {
     DetectJob *j = ctx;
@@ -281,9 +350,13 @@ static void detect_done(void *ctx, const char *error) {
     spots_layer(name, j->channel, j->spots, SYM_DISC, 10);
     Meta *m = meta_of(j->channel);
     m->threshold = j->threshold;
+    mem_free(m->above);
+    m->above = j->above; m->log = j->out.log.p;
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
     N.threshold2 = j->threshold;
+    list_layers(LAYER_IMAGE);                                  /* the filtered channel stays chosen, not the new LoG image */
+    for (int i = 0; i < N.count; i++) if (N.layers[i]->data.p == j->in.p) N.image = i;
     set_status(false, "%d spot(s) detected in %s at threshold %g.", j->spots.n, j->channel, j->threshold);
     mem_free(log_name); mem_free(max_name); mem_free(name); mem_free(j->spots.v);
     free(j);
@@ -354,6 +427,8 @@ static void detect_tab(Rect *col) {
     Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.image);
     if (N.detector == 1) { detect_glint(col, l); return; }
     slider_row(col, "threshold", "Spots are the local maxima of the LoG-filtered image above this value", &N.threshold, 0, 200, 1, 0);
+    double scale[2] = { N.scale_z, N.scale_yx }, radius[2] = { N.radius_z, N.radius_yx };
+    if (l) live_count(col, channel_of(l), N.threshold, scale, radius);
     slider_row(col, "scale z", "Size of a voxel along z in nm", &N.scale_z, 0, 2000, 5, 1);
     slider_row(col, "scale yx", "Size of a pixel in nm", &N.scale_yx, 0, 2000, 5, 1);
     slider_row(col, "spot radius z", "Expected radius of a spot along z in nm", &N.radius_z, 0, 2000, 10, 1);
@@ -405,6 +480,7 @@ static void threshold_done(void *ctx, const char *error) {
 static void threshold_tab(Rect *col) {
     Layer *l = layer_row(col, "spots layer", LAYER_POINTS, &N.points);
     slider_row(col, "threshold", "Keep the local maxima of the LoG-filtered image above this value", &N.threshold2, 0, 2000, 1, 0);
+    if (l) live_count(col, channel_of(l), N.threshold2, NULL, NULL);
     Rect row = cut_top(col, ROW);
     if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
         const char *channel = channel_of(l);

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "viewer.h"
+#include "cells.h"
 #include "json.h"
 
 const char *const viewer_colormaps[] = { "gray", "red", "green", "blue", "magenta", "cyan", "yellow", "gold", "lime", "orange" };
@@ -14,6 +15,7 @@ const int viewer_colormap_count = COUNT(viewer_colormaps);
 static const Color cmap_colors[] = { 0xffffffff, 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffff00ff, 0xff00ffff, 0xffffff00, 0xffffd700, 0xff00ff00, 0xffffa500 };
 
 struct Change { int kind; Layer *layer; int group, n; int *idx; i32 *old, *neu; VShape shape, before; };
+#define FLASH_EDIT 0xffffd873                                /* the glow of what a correction, an undo or a redo changed */
 enum { CHANGE_PIXELS, CHANGE_LINE, CHANGE_LINE_MOVE };     /* CHANGE_LINE_MOVE: shape n of the layer went from before to shape */
 
 int viewer_colormap(const char *name) {
@@ -94,7 +96,8 @@ void viewer_clear(Viewer *v) {
     for (int i = 0; i < v->layers.n; i++) layer_free(v->layers.v[i]);
     v->layers.n = 0; v->selected = NULL; v->lines = NULL;
     v->stroke = v->lining = v->panning = false; v->grab = -1;
-    v->edits = 0; v->fit = true; v->tool = TOOL_PAN;
+    v->edits = 0; v->fit = true; v->tool = TOOL_PAN; v->go_since = 0;
+    cells_forget();
     mem_free(v->touched); v->touched = NULL;
     extent(v);
     viewer_changed(v);
@@ -207,6 +210,15 @@ void viewer_select(Viewer *v, Layer *l) {
 }
 
 /* ---- label masks ---- */
+static void dirty(Viewer *v, int x0, int y0, int x1, int y1);
+static void dirty_pixels(Viewer *v, const Layer *l, const int *idx, int n) {      /* only the part of the picture that changed is made again */
+    int w = l->data.w, h = l->data.h, x0 = w, y0 = h, x1 = 0, y1 = 0;
+    for (int i = 0; i < n; i++) {
+        int x = idx[i] % w, y = idx[i] / w % h;
+        x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y);
+    }
+    if (n > 0) dirty(v, MAX(x0 - 1, 0), MAX(y0 - 1, 0), x1 + 2, y1 + 2);        /* the outline of the pixels next to them changes too */
+}
 static inline i32 lab_get(const Layer *l, size_t i) { return l->data.type == U8 ? ((const u8 *)l->data.p)[i] : ((const i32 *)l->data.p)[i]; }
 static inline void lab_set(Layer *l, size_t i, i32 value) { if (l->data.type == U8) ((u8 *)l->data.p)[i] = (u8)value; else ((i32 *)l->data.p)[i] = value; }
 i32 viewer_label_at(const Layer *l, int z, int y, int x) {
@@ -245,34 +257,39 @@ void viewer_replace(Viewer *v, Layer *l, const void *values) {
     Change c = { CHANGE_PIXELS, l, 0, idx.n, idx.v, old.v, neu.v, {0}, {0} };
     record(v, c);
     arr_free(&l->proj);
-    viewer_changed(v);
+    cells_flash(l, c.idx, c.n, FLASH_EDIT);
+    dirty_pixels(v, l, c.idx, c.n);
 }
+void (*viewer_undone)(void);
 static void apply_change(Viewer *v, Change *c, bool undo) {
     if (c->kind == CHANGE_LINE) {
-        if (undo) { if (c->layer->shapes.n) c->layer->shapes.n--; }
-        else PUSH(c->layer->shapes, c->shape);
+        if (undo) { if (c->layer->shapes.n) { c->layer->shapes.n--; cells_flash_line(&c->shape, FLASH_EDIT); } }
+        else { PUSH(c->layer->shapes, c->shape); c->layer->shapes.v[c->layer->shapes.n - 1].born = now(); }
         return;
     }
     if (c->kind == CHANGE_LINE_MOVE) {
-        if (c->n >= 0 && c->n < c->layer->shapes.n) c->layer->shapes.v[c->n] = undo ? c->before : c->shape;
+        if (c->n >= 0 && c->n < c->layer->shapes.n) { c->layer->shapes.v[c->n] = undo ? c->before : c->shape; cells_flash_line(&c->layer->shapes.v[c->n], FLASH_EDIT); }
         return;
     }
     const i32 *values = undo ? c->old : c->neu;
     for (int i = 0; i < c->n; i++) lab_set(c->layer, (size_t)c->idx[i], values[i]);
     arr_free(&c->layer->proj);
-    (void)v;
+    cells_flash(c->layer, c->idx, c->n, FLASH_EDIT);
+    dirty_pixels(v, c->layer, c->idx, c->n);
 }
 static void step_history(Viewer *v, bool undo) {
     __typeof__(v->undo) *from = undo ? &v->undo : &v->redo, *to = undo ? &v->redo : &v->undo;
     if (!from->n) return;
     int group = from->v[from->n - 1].group;
+    bool cells = false;
     while (from->n && from->v[from->n - 1].group == group) {
         Change c = from->v[--from->n];
         apply_change(v, &c, undo);
+        cells |= c.kind == CHANGE_PIXELS && c.layer->data.type == I32;
         PUSH(*to, c);
     }
     v->edits++;
-    viewer_changed(v);
+    if (cells && viewer_undone) viewer_undone();
 }
 void viewer_undo(Viewer *v) { step_history(v, true); }
 static void drop_lines(__typeof__(((Viewer *)0)->undo) *list) {
@@ -530,6 +547,28 @@ static void zoom_glide(Viewer *v) {
     zoom_at(v, exp(left * (1 - exp(-dt / 0.045))), v->zoom_mx, v->zoom_my);
     ui_moving();
 }
+/* the view glides so that this part of the image comes to the middle; the zoom only changes when the part would be tiny
+   or would not fit */
+void viewer_go_to(Viewer *v, int y0, int x0, int y1, int x1) {
+    Rect r = v->canvas;
+    if (r.w <= 0 || r.h <= 0 || v->w <= 0) return;
+    double size = MAX(MAX(y1 - y0, x1 - x0), 1), room = MIN(r.w, r.h), zoom = CLAMP(v->zoom, room * 0.2 / size, room * 0.6 / size);
+    v->go_from[0] = log(v->zoom); v->go_from[1] = v->oy + r.h / 2.0 / v->zoom; v->go_from[2] = v->ox + r.w / 2.0 / v->zoom;
+    v->go_to[0] = log(CLAMP(zoom, 0.02, 64)); v->go_to[1] = (y0 + y1) / 2.0; v->go_to[2] = (x0 + x1) / 2.0;
+    v->go_since = now();
+    v->want_zoom = v->zoom_t = 0; v->fit = false;
+    ui_refresh();
+}
+static void go_glide(Viewer *v) {
+    if (!v->go_since) return;
+    double t = ui_since(v->go_since, 0.38), e = t < 0.5 ? 4 * t * t * t : 1 - 4 * (1 - t) * (1 - t) * (1 - t), z = exp(v->go_from[0] + (v->go_to[0] - v->go_from[0]) * e);
+    /* the point in the middle moves with the size of what is shown, so that the picture runs evenly while the zoom changes */
+    double za = exp(v->go_from[0]), zb = exp(v->go_to[0]), k = fabs(zb - za) < 1e-6 * za ? e : (1 / za - 1 / z) / (1 / za - 1 / zb);
+    v->zoom = z;
+    v->oy = v->go_from[1] + (v->go_to[1] - v->go_from[1]) * k - v->canvas.h / 2.0 / z;
+    v->ox = v->go_from[2] + (v->go_to[2] - v->go_from[2]) * k - v->canvas.w / 2.0 / z;
+    if (t >= 1) v->go_since = 0;
+}
 static void zoom_at(Viewer *v, double factor, int mx, int my) {
     double ix = v->ox + (mx - v->canvas.x) / v->zoom, iy = v->oy + (my - v->canvas.y) / v->zoom;
     double z = CLAMP(v->zoom * factor, 0.02, 64);
@@ -543,6 +582,101 @@ static void text_outlined(int x, int y, const char *s, int style, Color c) {
     draw_text(x - d, y, s, style, 0xc0000000); draw_text(x + d, y, s, style, 0xc0000000);
     draw_text(x, y - d, s, style, 0xc0000000); draw_text(x, y + d, s, style, 0xc0000000);
     draw_text(x, y, s, style, c);
+}
+/* The spots of a full field are tens of thousands of small rings and dots: each shape is worked out once for sixteen
+   places within a pixel (a quarter of a pixel apart) and then stamped, by all cores, each its own band of the canvas. */
+typedef struct { int side; u8 *dark, *light; } Stamp;       /* how much of each pixel is covered: by the dark rim, by the marker */
+enum { STAMP_SIZES = 9 };                                   /* 0..8 eighths: new spots grow */
+typedef struct {
+    const Viewer *v; const Layer *l; Rect cl; u32 *px; int pw, bands;
+    Stamp stamp[STAMP_SIZES][16];
+    bool by_z, fresh;
+    double rim;                                              /* strength of the dark rim */
+} StampJob;
+static double ring_cover(double d, double radius, double width) {
+    double out = radius + width / 2, in = radius - width / 2, c = CLAMP(out - d + 0.5, 0, 1);
+    return in > 0 ? c - CLAMP(in - d + 0.5, 0, 1) : c;
+}
+static void stamp_make(StampJob *j, double half) {
+    double thin = MAX(1.5 * ui_scale, 1.0);
+    const Layer *l = j->l;
+    for (int s = 0; s < STAMP_SIZES; s++) {
+        double h = half * s / (STAMP_SIZES - 1), rad, ring;
+        if (l->symbol == SYM_DOT) { rad = CLAMP(h * 0.32, 1.8 * ui_scale, 3.5 * ui_scale); ring = 0; }
+        else {
+            rad = l->symbol == SYM_RING ? MAX(h, 4.5 * ui_scale) : CLAMP(h, 4 * ui_scale, 11 * ui_scale);
+            ring = l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : MAX(1.3 * ui_scale, 1);
+        }
+        if (!j->fresh && s < STAMP_SIZES - 1) continue;
+        int r = (int)ceil(rad + ring / 2 + 0.7 * ui_scale + 1.5) + 1, side = 2 * r + 1;
+        if (l->symbol == SYM_DOT) { r = (int)ceil(rad + ui_scale + 1) + 1; side = 2 * r + 1; }
+        for (int q = 0; q < 16; q++) {
+            Stamp *t = &j->stamp[s][q];
+            t->side = side;
+            t->dark = NEW(u8, 2 * side * side); t->light = t->dark + side * side;
+            double cx = r + (q % 4 + 0.5) / 4, cy = r + (q / 4 + 0.5) / 4;
+            for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
+                double d = hypot(x + 0.5 - cx, y + 0.5 - cy);
+                double a = l->symbol == SYM_DOT ? CLAMP(rad + ui_scale - d + 0.5, 0, 1) : ring_cover(d, rad, ring + 1.4 * ui_scale);
+                double b = l->symbol == SYM_DOT ? CLAMP(rad - d + 0.5, 0, 1) : ring_cover(d, rad, ring);
+                t->dark[y * side + x] = (u8)(a * 255 + 0.5); t->light[y * side + x] = (u8)(b * 255 + 0.5);
+            }
+        }
+    }
+}
+static void stamp_band(void *ctx, int band) {
+    StampJob *j = ctx;
+    const Viewer *v = j->v;
+    const Layer *l = j->l;
+    int ya = j->cl.y + (int)((i64)j->cl.h * band / j->bands), yb = j->cl.y + (int)((i64)j->cl.h * (band + 1) / j->bands);
+    int xa = j->cl.x, xb = j->cl.x + j->cl.w;
+    double t0 = ui_time() - l->born;
+    for (int k = 0; k < l->points.n; k++) {
+        const VPoint *p = &l->points.v[k];
+        double y = sy_of(v, p->y + 0.5), x = sx_of(v, p->x + 0.5), alpha = l->opacity;
+        if (y < ya - 80 || y > yb + 80 || x < xa - 80 || x > xb + 80) continue;
+        if (j->by_z) {
+            double dz = fabs(p->z - v->z);
+            if (dz > l->z_range + 0.01) continue;
+            alpha *= 1 - 0.7 * dz / (l->z_range + 1);
+        }
+        int size = STAMP_SIZES - 1;
+        if (j->fresh) {
+            double t = (t0 - ((u32)k * 2654435761u >> 16) / 65536.0 * 0.6) / 0.3;
+            if (t <= 0) continue;
+            if (t < 1) { size = CLAMP((int)(ui_spring(t) * (STAMP_SIZES - 1) + 0.5), 1, STAMP_SIZES - 1); alpha *= ui_smooth(t); }
+        }
+        int ix = (int)floor(x), iy = (int)floor(y);
+        const Stamp *t = &j->stamp[size][(int)((y - iy) * 4) * 4 + (int)((x - ix) * 4)];
+        int r = t->side / 2, x0 = MAX(ix - r, xa), x1 = MIN(ix + r + 1, xb), y0 = MAX(iy - r, ya), y1 = MIN(iy + r + 1, yb);
+        u32 light = (u32)(CLAMP(alpha * (p->color >> 24) / 255.0, 0, 1) * 256 + 0.5), dark = (u32)(CLAMP(alpha * j->rim, 0, 1) * 256 + 0.5);
+        u32 crb = p->color & 0xff00ff, cg = p->color & 0x00ff00;
+        for (int yy = y0; yy < y1; yy++) {
+            u32 *out = j->px + (size_t)yy * (size_t)j->pw;
+            const u8 *a = t->dark + (yy - iy + r) * t->side + r - ix, *b = t->light + (yy - iy + r) * t->side + r - ix;
+            for (int xx = x0; xx < x1; xx++) {
+                if (!a[xx] && !b[xx]) continue;
+                u32 q = out[xx], m = 256 - (a[xx] * dark / 255), n = b[xx] * light / 255;
+                u32 rb = (q & 0xff00ff) * m >> 8 & 0xff00ff, g = (q & 0x00ff00) * m >> 8 & 0x00ff00;
+                m = 256 - n;
+                out[xx] = ((crb * n + rb * m) >> 8 & 0xff00ff) | ((cg * n + g * m) >> 8 & 0x00ff00);
+            }
+        }
+    }
+}
+static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh) {
+    if (l->points.n < 400 || (l->symbol != SYM_DOT && l->symbol != SYM_DISC && l->symbol != SYM_RING) || l->points.v[0].tip) return false;
+    float size = l->points.v[0].size;
+    for (int k = 1; k < l->points.n; k++) if (l->points.v[k].size != size) return false;
+    double half = size * v->zoom / 2;
+    if (l->symbol == SYM_RING && half > 40 * ui_scale) return false;
+    StampJob j = { .v = v, .l = l, .cl = clip_now(), .by_z = by_z, .fresh = fresh, .rim = l->symbol == SYM_DOT ? 0.45 : 0.3, .bands = MIN(cpu_count(), 16) };
+    j.px = ui_pixels(&j.pw);
+    if (j.cl.w <= 0 || j.cl.h <= 0) return true;
+    stamp_make(&j, half);
+    parallel_draw(j.bands, stamp_band, &j);
+    for (int s = 0; s < STAMP_SIZES; s++) for (int q = 0; q < 16; q++) mem_free(j.stamp[s][q].dark);
+    return true;
 }
 static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
     const char *tip = NULL;
@@ -567,6 +701,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
             }
         } else if (l->kind == LAYER_POINTS) {
             bool by_z = l->has_z && !v->max_proj && v->nz > 1, fresh = ui_since(l->born, 0.95) < 1;
+            if (draw_stamped(v, l, by_z, fresh)) continue;
             for (int k = 0; k < l->points.n; k++) {
                 VPoint *p = &l->points.v[k];
                 double alpha = l->opacity;
@@ -785,6 +920,8 @@ void viewer_canvas(Viewer *v, Rect r) {
         v->fit = false;
         v->fit_w = r.w; v->fit_h = r.h; v->fit_zoom = v->zoom; v->fit_ox = v->ox; v->fit_oy = v->oy;
     }
+    if (v->go_since && ((ui_hovered(r) && ui_wheel() != 0) || v->panning)) v->go_since = 0;      /* the hand on the mouse wins */
+    go_glide(v);
     zoom_glide(v);
     Touch t = v->w > 0 ? ui_touch(id, r) : (Touch){0};       /* without an image the clicks are for the card in the middle */
     bool hover = ui_hovered(r);
@@ -804,9 +941,17 @@ void viewer_canvas(Viewer *v, Rect r) {
         ui_refresh();
     }
     bool pan_button = (hover && !ui_is_active(id) && (ui_mouse_pressed(1) || ui_mouse_pressed(2))) || (t.pressed && tool == TOOL_PAN);
-    if (pan_button && !v->stroke && !v->lining) { v->panning = true; v->pan_x = mx; v->pan_y = my; v->want_zoom = v->zoom_t = 0; ui_set_active(id); }
+    if (pan_button && !v->stroke && !v->lining) { v->panning = true; v->pan_x = v->press_x = mx; v->pan_y = v->press_y = my; v->want_zoom = v->zoom_t = v->go_since = 0; ui_set_active(id); }
     if (v->panning) {
-        if (!ui_mouse_down(0) && !ui_mouse_down(1) && !ui_mouse_down(2)) v->panning = false;
+        if (!ui_mouse_down(0) && !ui_mouse_down(1) && !ui_mouse_down(2)) {
+            v->panning = false;
+            /* a click that did not move the image chooses the cell under it */
+            if (tool == TOOL_PAN && hover && hypot(mx - v->press_x, my - v->press_y) < 3 * ui_scale) {
+                Layer *cells = viewer_find(v, "DIC masks");
+                i32 label = cells && cells->kind == LAYER_LABELS && cells->visible ? viewer_label_at(cells, 0, (int)floor(iy), (int)floor(ix)) : 0;
+                cells_choose(v, label, false);
+            }
+        }
         else {
             v->ox -= (mx - v->pan_x) / v->zoom; v->oy -= (my - v->pan_y) / v->zoom;
             v->pan_x = mx; v->pan_y = my;
@@ -905,6 +1050,7 @@ void viewer_canvas(Viewer *v, Rect r) {
         ui_tooltip(mr, "Buttons, lists and zooming glide, and results appear one after the other. Off: everything is there at once.");
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
+    cells_canvas(v, r, hover && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
     ghost_draw(v);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
     if (tool == TOOL_LINE && !v->lining && !v->panning && (hover || v->grab >= 0)) {

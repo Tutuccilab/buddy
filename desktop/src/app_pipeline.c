@@ -25,9 +25,15 @@ static struct {
     double line_time;                          /* the newest lines of the log are lit for a moment */
     int line_first;
     EnginePlan plan;
+    int todo, steps;                           /* images of this step; steps of this run (1, or 3 for Run 1-3) */
+    double started, end;                       /* of this step; end: when the last estimate says it is done, 0: not known */
+    double shown_end;                          /* the whole run; follows the estimates slowly, so that the time left runs down evenly */
+    double shown_t, run_started;
+    int shown_left;
 } P;
 
 bool pipeline_running(void) { return P.running; }
+bool pipeline_busy(void) { return P.running || P.chained; }
 
 static void set_status(bool bad, const char *fmt, ...) PRINTF(2, 3);
 static void set_status(bool bad, const char *fmt, ...) {
@@ -42,6 +48,62 @@ static void format_seconds(char out[32], double s) {
     else if (s < 3600) snprintf(out, 32, "%d min", (int)(s / 60 + 0.5));
     else snprintf(out, 32, "%.1f h", s / 3600);
 }
+
+/* ---- the time left: from the estimate of the engine (images done now and earlier in this folder), else from how long an
+   image took the last time on this computer ("step_seconds" in the settings) ---- */
+static double seconds_before(EngineStep step) {              /* per image; 0: not known */
+    const Json *l = viewer_setting("step_seconds");
+    return l && l->type == J_LIST && (int)step < l->n ? json_num(l->v[step], 0) : 0;
+}
+static void remember_seconds(EngineStep step, double seconds) {
+    double v[STEP_COUNT];
+    for (int i = 0; i < STEP_COUNT; i++) v[i] = i == (int)step ? seconds : seconds_before((EngineStep)i);
+    Json *l = json_list();
+    for (int i = 0; i < STEP_COUNT; i++) json_push(l, json_float(v[i]));
+    viewer_setting_set("step_seconds", l);
+}
+/* "about 40 s left", in round numbers that only go down (unless the estimate was far off); false: nothing to say */
+static bool time_left(char *out, size_t cap) {
+    if (!P.running || !P.end) { P.shown_end = 0; return false; }
+    double t = now(), end = MAX(P.end, t);
+    for (int i = 0; i < P.chained; i++) {
+        double s = seconds_before(P.chain[i]);
+        if (s <= 0) { P.shown_end = 0; return false; }
+        end += s * P.todo;
+    }
+    if (!P.shown_end) { P.shown_end = end; P.shown_left = 1 << 30; }
+    else P.shown_end += (end - P.shown_end) * MIN((t - P.shown_t) / 2.5, 1);
+    P.shown_t = t;
+    double left = P.shown_end - t;
+    int unit = left < 20 ? 5 : left < 100 ? 10 : left < 3600 ? 60 : 1800, round = MAX((int)(left / unit + 0.5), 1) * unit;
+    if (round > P.shown_left && left < P.shown_left * 1.3 + 5) round = P.shown_left;
+    P.shown_left = round;
+    if (t > P.end + 0.15 * (P.end - P.started) + 5 && !P.chained) snprintf(out, cap, "taking a little longer");
+    else if (left < 3) snprintf(out, cap, "almost done");
+    else if (round < 100) snprintf(out, cap, "about %d s left", round);
+    else if (round < 3600) snprintf(out, cap, "about %d min left", (round + 30) / 60);
+    else snprintf(out, cap, "about %.1f h left", round / 3600.0);
+    return true;
+}
+/* how far the running step is, 0..1; within an image by the time (never beyond 95 % of it) */
+static double step_fraction(void) {
+    if (!P.progress) return 0;
+    double part = P.running && P.per_unit > 0 ? MIN((now() - P.since) / P.per_unit, 0.95) : 0;
+    return (P.done + (P.done < P.total ? part : 0)) / P.total;
+}
+/* on the taskbar: the whole run. The steps count for about the time they take */
+static void show_taskbar(void) {
+    static const double weight[] = { 0.12, 0.23, 0.65, 1 };
+    if (!P.running) { plat_progress(-1); return; }
+    double f = step_fraction();
+    if (P.steps == 3 && P.step <= STEP_SPOTS) {
+        double before = 0;
+        for (int i = 0; i < (int)P.step; i++) before += weight[i];
+        f = before + weight[P.step] * f;
+    }
+    plat_progress(f);
+}
+double pipeline_run_seconds(void) { return P.run_started ? now() - P.run_started : 0; }
 
 void pipeline_log(const char *line) {
     if (now() - P.line_time > 0.25) P.line_first = P.log.n;
@@ -113,6 +175,8 @@ static void start_now(void *ctx) {
         return;
     }
     P.running = true; P.stop_asked = false; P.progress = false; P.waiting[0] = 0;
+    P.todo = todo; P.started = now();
+    P.end = seconds_before(step) > 0 ? P.started + seconds_before(step) * todo : 0;
     P.failed[step] = false;
     live_start();
     P.done = 0; P.total = 1;
@@ -145,6 +209,8 @@ static void run_step(EngineStep step) {
 static void run(EngineStep step, bool all) {
     P.stop_asked = false;
     P.chained = 0;
+    P.steps = all ? 3 : 1;
+    P.run_started = now();
     if (all) { P.chain[0] = STEP_SEGMENT; P.chain[1] = STEP_SPOTS; P.chained = 2; }
     run_step(step);
 }
@@ -156,9 +222,15 @@ void pipeline_event(const EngineEvent *e) {
     case ENGINE_PROGRESS: {
         double left = MAX(e->total - e->done, 1);
         P.progress = true; P.done = e->done; P.total = MAX(e->total, 1);
-        P.per_unit = e->seconds_left > 0 ? e->seconds_left / left : 0;
         P.since = now();
-        snprintf(P.step_status[e->step], sizeof P.step_status[e->step], "%s", e->text);
+        /* the engine starts from a guess when this folder has no earlier images: what this computer needed the last time is
+           nearer, until a good part of a longer series is done */
+        bool known = seconds_before(e->step) > 0 && (P.todo < 4 || e->done * 3 < e->total);
+        if (e->seconds_left >= 0 && !known) P.end = P.since + e->seconds_left;
+        P.per_unit = P.end > P.since ? (P.end - P.since) / left : 0;
+        /* the engine's own time ("... · about 2 min left") is left out: one estimate, under the bar */
+        const char *dot = strstr(e->text, " \xc2\xb7 ");
+        snprintf(P.step_status[e->step], sizeof P.step_status[e->step], "%.*s", dot ? (int)(dot - e->text) : (int)strlen(e->text), e->text);
         break;
     }
     case ENGINE_STATUS: case ENGINE_DETAIL: set_status(false, "%s", e->text); break;
@@ -172,15 +244,18 @@ void pipeline_event(const EngineEvent *e) {
         if (P.progress && e->failed >= 0 && !P.stop_asked) P.done = P.total;
         set_status(e->failed != 0, "%s", e->text);
         P.failed[e->step] = e->failed != 0;
+        if (!e->failed && !P.stop_asked && P.todo > 0) remember_seconds(e->step, (now() - P.started) / P.todo);
         show_done();
         review_results_changed();
         if (e->failed < 0) { P.chained = 0; app_error("The step stopped with an error", e->text); }
         else continue_chain();
+        if (!P.running) { plat_attention(); show_taskbar(); }
         break;
     }
     ui_refresh();
 }
 void pipeline_tick(void) {
+    show_taskbar();
     if (!P.waiting[0]) return;
     char t[32];
     double waited = now() - P.waiting_since;
@@ -190,6 +265,7 @@ void pipeline_tick(void) {
 }
 
 static void review_go(void *ctx) { (void)ctx; A.panel = 2; A.sub[2] = 0; review_open_experiment(); }
+void pipeline_run_all(void) { run(STEP_READ, true); }
 void pipeline_open_review(void) { app_leave_image(review_go, NULL); }
 static void open_output(void) { if (dir_exists(A.outputdir)) plat_open_folder(A.outputdir); }
 
@@ -291,19 +367,15 @@ static void pipeline_tab(Rect r) {
     Rect all = cut_top(&col, ROW);
     if (ui_button(all, "Run 1-3  (read, segment, spots + buds + counts)", (busy ? UI_DISABLED : 0) | UI_PRIMARY)) run(STEP_READ, true);
     cut_top(&col, S(10));
-    /* progress: moves within an image by the time estimate (never beyond 95 % of the image) */
-    double f = 0;
-    if (P.progress) {
-        double part = busy && P.per_unit > 0 ? MIN((now() - P.since) / P.per_unit, 0.95) : 0;
-        f = (P.done + (P.done < P.total ? part : 0)) / P.total;
-    }
-    ui_progress(cut_top(&col, S(16)), f, busy, NULL);
+    ui_progress(cut_top(&col, S(16)), step_fraction(), busy, NULL);
     cut_top(&col, S(8));
     row = cut_top(&col, ROW);
     if (ui_button(cut_left(&row, S(190)), P.stop_asked && busy ? "Stopping after this image\xe2\x80\xa6" : "Stop after this image", busy && !P.stop_asked ? 0 : UI_DISABLED)) {
         engine_stop_after_image();
         P.stop_asked = true;
     }
+    char left[64];
+    if (time_left(left, sizeof left)) draw_text_in(row, left, FONT_NORMAL, T.text, ALIGN_RIGHT);
     cut_top(&col, GAP);
     if (!P.status[0] && !busy) set_status(false, "%s", file_exists(A.cfg_file) && !dir_exists(A.cfg_file) ? "Ready." : "Choose a config file.");
     app_note(&col, P.status, P.status_bad);

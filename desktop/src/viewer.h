@@ -57,6 +57,7 @@ typedef struct Viewer {
     double zoom, ox, oy;           /* pixel of the image at the top left corner of the canvas */
     double want_zoom, zoom_t;      /* the wheel: the zoom that is on its way, around this point of the window. 0: none */
     int zoom_mx, zoom_my;
+    double go_since, go_from[3], go_to[3];      /* the view glides (0: not): log zoom and the image point in the middle, y and x */
     bool fit;                      /* fit the image in the canvas at the next frame */
     int fit_w, fit_h;              /* the canvas and the view of the last fit: while the view is still that one, */
     double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
@@ -76,7 +77,7 @@ typedef struct Viewer {
     int grab, grab_part;           /* the drawn line being dragged (-1 = none) and by what: 0 = whole line, 1 = first end, 2 = second end */
     VShape grab_from;              /* that line before the drag, with the mouse position of the grab in grab_y, grab_x */
     double grab_y, grab_x;
-    double last_y, last_x, line_y, line_x, pan_x, pan_y;
+    double last_y, last_x, line_y, line_x, pan_x, pan_y, press_x, press_y;
     u8 *touched;
     struct { int *v; int n, cap; } stroke_idx;
     struct { i32 *v; int n, cap; } stroke_old;
@@ -116,6 +117,8 @@ void viewer_move_after(Viewer *v, Layer *l, Layer *below);  /* l is drawn just a
 void viewer_take(Viewer *v, Viewer *from);                /* all layers of `from` replace those of v; `from` is freed */
 void viewer_changed(Viewer *v);                            /* a layer changed: draw the picture again */
 void viewer_select(Viewer *v, Layer *l);
+void viewer_go_to(Viewer *v, int y0, int x0, int y1, int x1);      /* glide to this part of the image */
+extern void (*viewer_undone)(void);                        /* after an undo or redo that changed a mask of the cells */
 i32 viewer_label_at(const Layer *l, int z, int y, int x);
 /* replace the whole mask of a label layer (I32 or U8 values as the layer holds them); can be undone. Changes made
    between viewer_group_begin and _end are undone together. */

@@ -71,6 +71,9 @@ void pipeline_event(const EngineEvent *e);
 void pipeline_log(const char *line);
 void pipeline_open_review(void);                           /* step 4: the results in Correct images */
 bool pipeline_running(void);
+bool pipeline_busy(void);                                  /* idem, or another step follows */
+void pipeline_run_all(void);                               /* Run 1-3 */
+double pipeline_run_seconds(void);                         /* since the start of the last run */
 void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);
 void config_defaults(void);

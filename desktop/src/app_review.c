@@ -7,6 +7,7 @@
 #include <math.h>
 #include "app.h"
 #include "imgproc.h"
+#include "cells.h"
 
 #define CELLS "DIC masks"
 #define BUDS "bud masks"
@@ -124,15 +125,54 @@ static void tally(Tallies *t, i32 label) {
     Tally x = { label, 1 };
     PUSH(*t, x);
 }
-static i32 most(const Tallies *t) {                           /* the most frequent label, the lowest of equals */
-    i32 best = 0;
-    int count = 0;
-    for (int i = 0; i < t->n; i++) if (t->v[i].count > count || (t->v[i].count == count && t->v[i].label < best)) { best = t->v[i].label; count = t->v[i].count; }
-    return best;
-}
 static const i32 *cells_of(Layer *l) { return l && l->kind == LAYER_LABELS && l->data.type == I32 && l->data.d == 1 ? l->data.p : NULL; }
 static const u8 *buds_of(Layer *l) { return l && l->kind == LAYER_LABELS && l->data.type == U8 && l->data.d == 1 ? l->data.p : NULL; }
 
+/* The painted buds: connected (side by side) pixels with label 1 on the same cell, in reading order. Only the runs of
+   painted pixels are looked at, so that a click is answered at once on a full field too. */
+typedef struct { i32 cell; double y, x; int n, y0, x0, y1, x1; } BudPart;
+typedef struct { BudPart *v; int n, cap; } BudParts;
+static int root_of(int *up, int i) { while (up[i] != i) { up[i] = up[up[i]]; i = up[i]; } return i; }
+static BudParts bud_parts(const i32 *cells, const u8 *buds, int h, int w) {
+    typedef struct { int y, a, b; i32 cell; } Run;
+    struct { Run *v; int n, cap; } run = {0};
+    struct { int *v; int n, cap; } up = {0};
+    int above = 0, row = 0;                                    /* the runs of the line above start here, those of this line there */
+    for (int y = 0; y < h; y++) {
+        const u8 *p = buds + (size_t)y * (size_t)w;
+        const i32 *c = cells + (size_t)y * (size_t)w;
+        above = row; row = run.n;
+        if (above < row && run.v[above].y != y - 1) above = row;
+        int k = above, end = row;
+        for (int x = 0; x < w;) {
+            const u8 *hit = memchr(p + x, BUD, (size_t)(w - x));
+            if (!hit) break;
+            int a = (int)(hit - p), b = a + 1;
+            while (b < w && p[b] == BUD && c[b] == c[a]) b++;
+            Run r = { y, a, b, c[a] };
+            int me = run.n;
+            PUSH(run, r); PUSH(up, me);
+            while (k < end && run.v[k].b <= a) k++;
+            for (int q = k; q < end && run.v[q].a < b; q++) if (run.v[q].cell == r.cell) {
+                int s = root_of(up.v, q), t = root_of(up.v, me);
+                if (s < t) up.v[t] = s; else up.v[s] = t;     /* the first run of a bud stays its root */
+            }
+            x = b;
+        }
+    }
+    BudParts out = {0};
+    int *number = NEW(int, run.n + 1);
+    for (int i = 0; i < run.n; i++) {
+        const Run *r = &run.v[i];
+        int root = root_of(up.v, i), len = r->b - r->a;
+        if (root == i) { BudPart q = { .cell = MAX(r->cell, 0), .y0 = h, .x0 = w }; number[i] = out.n; PUSH(out, q); }
+        BudPart *q = &out.v[number[root]];
+        q->y += (double)r->y * len; q->x += (double)(r->a + r->b - 1) * len / 2; q->n += len;
+        q->y0 = MIN(q->y0, r->y); q->x0 = MIN(q->x0, r->a); q->y1 = MAX(q->y1, r->y + 1); q->x1 = MAX(q->x1, r->b);
+    }
+    mem_free(number); mem_free(run.v); mem_free(up.v);
+    return out;
+}
 /* Redraw the links from the current cell and bud masks: a red line + dot from each mother to its bud, a white
    circle around a bud without a mother. */
 static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
@@ -144,7 +184,6 @@ static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
     if (orphans_out) *orphans_out = 0;
     if (!cells || !buds || cl->data.h != bl->data.h || cl->data.w != bl->data.w) return;
     int h = cl->data.h, w = cl->data.w;
-    size_t n = (size_t)h * (size_t)w;
     Layer *links = viewer_find(v, LINKS);
     if (!links) {
         links = viewer_add_shapes(v, LINKS);
@@ -158,41 +197,22 @@ static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
     VShape *old = NEW(VShape, n_old + 1);
     if (n_old) memcpy(old, links->shapes.v, sizeof(VShape) * (size_t)n_old);
     viewer_shapes_clear(links);
-    i32 top = max_label(cells, n);
-    double *my = NEW(double, (size_t)top + 1), *mx = NEW(double, (size_t)top + 1);
-    int *mn = NEW(int, (size_t)top + 1);
-    i32 *key = NEW_RAW(i32, n), *cc = NEW(i32, n);
-    for (size_t i = 0; i < n; i++) {
-        bool bud = buds[i] == BUD;
-        key[i] = bud ? cells[i] + 1 : 0;
-        if (!bud && cells[i] > 0) { my[cells[i]] += (double)(i / (size_t)w); mx[cells[i]] += (double)(i % (size_t)w); mn[cells[i]]++; }
-    }
-    int count = label_parts(key, 1, h, w, false, cc);
-    typedef struct { double y, x; int n, y0, x0, y1, x1; Tallies under; } Bud;
-    Bud *b = NEW(Bud, (size_t)count + 1);
-    for (int k = 0; k <= count; k++) { b[k].y0 = h; b[k].x0 = w; }
-    for (size_t i = 0; i < n; i++) {
-        if (!cc[i]) continue;
-        Bud *q = &b[cc[i]];
-        int y = (int)(i / (size_t)w), x = (int)(i % (size_t)w);
-        q->y += y; q->x += x; q->n++;
-        q->y0 = MIN(q->y0, y); q->x0 = MIN(q->x0, x); q->y1 = MAX(q->y1, y + 1); q->x1 = MAX(q->x1, x + 1);
-        if (cells[i] > 0) tally(&q->under, cells[i]);
-    }
-    for (int k = 1; k <= count; k++) {
-        Bud *q = &b[k];
-        i32 mother = most(&q->under);
+    const Cells *cs = cells_of_view(v);
+    BudParts parts = bud_parts(cells, buds, h, w);
+    for (int k = 0; k < parts.n; k++) {
+        BudPart *q = &parts.v[k];
+        const Cell *mother = cell_find(cs, q->cell);
         double by = q->y / q->n, bx = q->x / q->n;
-        if (mother && mn[mother]) {
-            viewer_shape(links, SHAPE_LINE, my[mother] / mn[mother], mx[mother] / mn[mother], by, bx, 0xffff0000, 0, 2);
+        if (mother && mother->area > mother->bud_area) {
+            viewer_shape(links, SHAPE_LINE, mother->cy, mother->cx, by, bx, 0xffff0000, 0, 2);
             viewer_shape(links, SHAPE_ELLIPSE, by - 3, bx - 3, by + 3, bx + 3, 0xffff0000, 0xffff0000, 2);
             pairs++;
         } else {
             viewer_shape(links, SHAPE_ELLIPSE, q->y0 - 4, q->x0 - 4, q->y1 + 4, q->x1 + 4, 0xffffffff, 0, 2);
             orphans++;
         }
-        mem_free(q->under.v);
     }
+    mem_free(parts.v);
     for (int i = 0; i < links->shapes.n; i++) {
         VShape *s = &links->shapes.v[i];
         bool there = false;
@@ -200,9 +220,16 @@ static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
         if (!there) s->born = now();
     }
     mem_free(old);
-    mem_free(my); mem_free(mx); mem_free(mn); mem_free(key); mem_free(cc); mem_free(b);
     if (pairs_out) *pairs_out = pairs;
     if (orphans_out) *orphans_out = orphans;
+}
+
+/* an undo or redo gave the cells back: the links follow */
+static void undone(void) {
+    if (!viewer_find(A.viewer, LINKS)) return;
+    int pairs, orphans;
+    update_links(A.viewer, &pairs, &orphans);
+    snprintf(R.bud_status, sizeof R.bud_status, "%d bud(s) linked to a mother, %d without mother.", pairs, orphans);
 }
 
 /* the yellow boxes around small cells are suggestions; redrawn only when that layer is there */
@@ -1024,6 +1051,76 @@ static void buds_tab(Rect r) {
     ui_scroll_end(col);
 }
 
+/* ---- Cells: all cells of the image; a click brings the view to the cell ---- */
+static i32 cells_scrolled;                                    /* the chosen cell the list has shown already */
+static void cells_tab(Rect r) {
+    Viewer *v = A.viewer;
+    const Cells *cs = cells_of_view(v);
+    Rect col = r;
+    if (!cs || !cs->n) { app_note(&col, "The cells of the open image are listed here.", false); return; }
+    static bool flagged_only;
+    char t[160];
+    int budded = 0;
+    for (int i = 0; i < cs->n; i++) budded += cs->v[i].bud_area > 0;
+    snprintf(t, sizeof t, "%d cells, %d with a bud, %d to check", cs->n, budded, cs->flagged);
+    draw_text_in(cut_top(&col, S(22)), t, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_LEFT);
+    Rect row = cut_top(&col, ROW);
+    ui_check(row, "only the cells to check", &flagged_only, cs->flagged ? 0 : UI_DISABLED);
+    ui_tooltip(row, "The cells the bud model was unsure about, and cells without a bud that have many ASH1/CLB2 spots");
+    bool only = flagged_only && cs->flagged;
+    cut_top(&col, S(4));
+    Rect foot = cut_bottom(&col, S(40));
+    ui_wrap(&foot, "Click a cell: the view glides to it. With the move tool a click on a cell in the image chooses it here.", T.text_dim);
+    /* columns: number, phase, spots per channel, why to check */
+    Rect head = cut_top(&col, S(22));
+    int nch = cs->channels, cw = nch ? MIN(S(68), (col.w - S(180)) / nch) : 0, numw = S(50), phw = S(38);
+    Rect h = rect_inset(head, S(3));
+    draw_text_in(cut_left(&h, numw), "cell", FONT_SMALL, T.text_off, ALIGN_LEFT);
+    draw_text_in(cut_left(&h, phw), "phase", FONT_SMALL, T.text_off, ALIGN_LEFT);
+    for (int k = 0; k < nch; k++) {
+        Rect c = cut_left(&h, cw);
+        draw_text_in(rect(c.x, c.y, c.w - S(6), c.h), cs->channel[k].name, FONT_SMALL, color_mix(cs->channel[k].color, T.text, 0.35), ALIGN_RIGHT);
+        ui_tooltip(c, "Detected spots on the cell (\"spots\" in the csv file of the channel)");
+    }
+    draw_round(col, S(4), T.field);
+    Rect area = rect_inset(col, S(3));
+    i32 chosen = cells_chosen();
+    int rh = S(23), at = -1, rows = 0;
+    for (int i = 0; i < cs->n; i++) { if (only && !cs->v[i].flag) continue; if (cs->v[i].label == chosen) at = rows; rows++; }
+    if (chosen != cells_scrolled) { cells_scrolled = chosen; if (at >= 0) ui_scroll_show("cell list", area.h, at * rh, rh); }
+    Rect list = ui_scroll_begin("cell list", area), clip = clip_now();
+    for (int i = 0; i < cs->n; i++) {
+        const Cell *c = &cs->v[i];
+        if (only && !c->flag) continue;
+        Rect item = cut_top(&list, rh);
+        if (item.y + item.h < clip.y || item.y > clip.y + clip.h) continue;
+        ui_push_id("cell", c->label);
+        if (ui_selectable(item, "row", c->label == chosen)) {
+            cells_scrolled = c->label == chosen ? 0 : c->label;
+            cells_choose(v, cells_scrolled, true);              /* the chosen one again: no cell is chosen */
+        }
+        ui_pop_id();
+        if (ui_hovered(item)) cells_hover(c->label);
+        cut_left(&item, S(4));
+        snprintf(t, sizeof t, "%d", c->label);
+        draw_text_in(cut_left(&item, numw - S(4)), t, FONT_NORMAL, T.text, ALIGN_LEFT);
+        draw_text_in(cut_left(&item, phw), c->phase ? c->phase : c->bud_area ? "bud" : "", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
+        for (int k = 0; k < nch; k++) {
+            Rect n = cut_left(&item, cw);
+            snprintf(t, sizeof t, "%d", c->spots[k]);
+            draw_text_in(rect(n.x, n.y, n.w - S(6), n.h), t, FONT_NORMAL, c->spots[k] ? T.text : T.text_off, ALIGN_RIGHT);
+        }
+        if (c->flag) {
+            cut_left(&item, S(6));
+            draw_disc(item.x + S(4), item.y + item.h / 2.0, 3 * ui_scale, c->flag_color);
+            snprintf(t, sizeof t, "%.*s", c->flag_len, c->flag);
+            draw_text_in(rect(item.x + S(12), item.y, item.w - S(12), item.h), t, FONT_SMALL, T.text_dim, ALIGN_LEFT);
+            ui_tooltip(item, c->flag);
+        }
+    }
+    ui_scroll_end(list);
+}
+
 static void folder_picked(const char *path, void *ctx) { (void)ctx; review_open_folder(path); }
 static void review_pick_folder(void) { dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", R.folder[0] ? R.folder : A.outputdir, NULL, folder_picked, NULL); }
 
@@ -1044,12 +1141,13 @@ void review_panel(Rect r) {
             else reopen_now(NULL);
         }
     }
-    static const char *const tabs[] = { "Images", "Buds" };
-    if (A.sub[2] > 1) A.sub[2] = 0;
+    static const char *const tabs[] = { "Images", "Buds", "Cells" };
+    viewer_undone = undone;
+    if (A.sub[2] > 2) A.sub[2] = 0;
     viewer_group_shown = list_group_shown; viewer_group_show = list_group_show;
-    ui_tabs(cut_top(&r, S(28)), tabs, 2, &A.sub[2]);
+    ui_tabs(cut_top(&r, S(28)), tabs, 3, &A.sub[2]);
     cut_top(&r, S(8));
     Rect p = app_page_begin("review page", A.sub[2], r);
-    if (A.sub[2] == 0) images_tab(p); else buds_tab(p);
+    if (A.sub[2] == 0) images_tab(p); else if (A.sub[2] == 1) buds_tab(p); else cells_tab(p);
     app_page_end(r);
 }
