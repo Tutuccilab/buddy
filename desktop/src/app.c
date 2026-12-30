@@ -322,7 +322,7 @@ int app_main(int argc, char **argv) {
             setenv("BUDDY_SCALE", argv[++i], 1);
 #endif
         } else if (str_eq(argv[i], "--help") || str_eq(argv[i], "-h")) {
-            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|none]\n");
+            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|none]\n");
             return 0;
         } else if (argv[i][0] != '-' || !argv[i][1]) open = argv[i];
     }
