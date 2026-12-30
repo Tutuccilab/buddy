@@ -42,7 +42,7 @@ static struct {
         int n, current, result, first;
         double opened;
     } pop;
-    struct { char text[600], want[600]; bool seen, shown; double since, born; } tip;
+    struct { char text[1200], want[1200]; bool seen, shown; double since, born; } tip;
     PlatCursor cursor;
     /* movement */
     double time;

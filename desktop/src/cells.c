@@ -394,7 +394,7 @@ static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int pa
         draw_text_in(rect(row.x + S(14), row.y, row.w - S(14), row.h), cs->channel[i].name, FONT_NORMAL, color_alpha(T.text_dim, a), ALIGN_LEFT);
         draw_text_in(row, t, FONT_NORMAL, color_alpha(T.text, a), ALIGN_RIGHT);
     }
-    if (*flag) draw_text_in(cut_top(&in, lh), flag, FONT_NORMAL, color_alpha(T.warn, a), ALIGN_LEFT);
+    if (*flag) draw_text_in(cut_top(&in, lh), flag, FONT_NORMAL, color_alpha(c->flag_color, a), ALIGN_LEFT);
 }
 
 void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {

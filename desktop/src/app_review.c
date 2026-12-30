@@ -8,6 +8,7 @@
 #include "app.h"
 #include "imgproc.h"
 #include "cells.h"
+#include "marks.h"
 
 #define CELLS "DIC masks"
 #define BUDS "bud masks"
@@ -597,14 +598,7 @@ static void add_spots(Load *L, const char *file, const char *name, const char *c
     }
     mem_free(t.v);
 }
-static Color flag_colour(const char *flag) {
-    static const struct { const char *flag; Color c; } known[] = {
-        { "close call", 0xffff0000 }, { "bud without mother", 0xffffa500 }, { "weak pair", 0xffffff00 }, { "possible missed bud", 0xffffff00 },
-        { "late-M pair?", 0xffff00ff }, { "high ASH1/CLB2, no bud", 0xff00ff00 } };
-    for (int i = 0; i < COUNT(known); i++) if (str_eq(flag, known[i].flag)) return known[i].c;
-    return 0xffffffff;
-}
-/* "3 close call, 1 weak pair": how often each flag occurs, the most frequent first */
+/* "3 possibly missed bud, 1 uncertain bud": how often each flag occurs, the most frequent first */
 static void flag_counts(Buf *b, const Csv *c) {
     int col = csv_col(c, "flag");
     struct { const char *flag; int n; } seen[32];
@@ -619,7 +613,8 @@ static void flag_counts(Buf *b, const Csv *c) {
         int best = -1;
         for (int k = 0; k < kinds; k++) if (seen[k].n > 0 && (best < 0 || seen[k].n > seen[best].n)) best = k;
         if (best < 0) break;
-        buf_fmt(b, "%s%d %s", done ? ", " : "", seen[best].n, seen[best].flag);
+        const Mark *m = mark_of(seen[best].flag);
+        buf_fmt(b, "%s%d %s", done ? ", " : "", seen[best].n, m ? m->name : seen[best].flag);
         seen[best].n = -1;
     }
     if (!kinds) buf_str(b, "none");
@@ -734,8 +729,9 @@ static void load_image(void *ctx) {
         for (int r = 0; r < c.rows; r++) {
             if (!boxes) { boxes = viewer_add_points(nv, "check these buds", SYM_SQUARE); snprintf(boxes->group, sizeof boxes->group, "masks"); }
             double ya = csv_num(&c, r, y0, 0), xa = csv_num(&c, r, x0, 0), yb = csv_num(&c, r, y1, 0), xb = csv_num(&c, r, x1, 0);
-            char *tip = str_fmt("%s\n%s%s%s", c.cell[r][cf], cr >= 0 ? c.cell[r][cr] : "", cl >= 0 ? "\ncell " : "", cl >= 0 ? c.cell[r][cl] : "");
-            viewer_point(boxes, 0, (ya + yb) / 2, (xa + xb) / 2, MAX(yb - ya, xb - xa) + 10, flag_colour(c.cell[r][cf]), tip, NULL);
+            char *tip = mark_tip(c.cell[r][cf], cr >= 0 ? c.cell[r][cr] : "", cl >= 0 ? c.cell[r][cl] : "");
+            const Mark *m = mark_of(c.cell[r][cf]);
+            viewer_point(boxes, 0, (ya + yb) / 2, (xa + xb) / 2, MAX(yb - ya, xb - xa) + 10, m ? m->color : 0xffffffff, tip, c.cell[r][cf]);
         }
     }
     if (!(buds && bud_flags)) {
@@ -756,15 +752,15 @@ static void load_image(void *ctx) {
             if (small.n) {
                 Layer *l = viewer_add_shapes(nv, "potential buds");
                 snprintf(l->group, sizeof l->group, "masks");
-                for (int i = 0; i < small.n; i++) viewer_shape(l, SHAPE_BOX, small.v[i].y0, small.v[i].x0, small.v[i].y1, small.v[i].x1, 0xffffff00, 0, 2);
+                for (int i = 0; i < small.n; i++) viewer_shape(l, SHAPE_BOX, small.v[i].y0, small.v[i].x0, small.v[i].y1, small.v[i].x1, mark_of("potential buds")->color, 0, 2);
             }
             if (odd.n) {
                 Layer *l = viewer_add_shapes(nv, "potentially budded");
                 snprintf(l->group, sizeof l->group, "masks");
-                for (int i = 0; i < odd.n; i++) viewer_shape(l, SHAPE_ELLIPSE, odd.v[i].y0, odd.v[i].x0, odd.v[i].y1, odd.v[i].x1, 0xff00ffff, 0, 2);
+                for (int i = 0; i < odd.n; i++) viewer_shape(l, SHAPE_ELLIPSE, odd.v[i].y0, odd.v[i].x0, odd.v[i].y1, odd.v[i].x1, mark_of("potentially budded")->color, 0, 2);
             }
-            buf_fmt(&summary, "NO BUD MODEL OUTPUT (step 3 has not run for this image): %d small cell(s) pre-marked as bud by the old size rule (yellow, not a prediction), "
-                    "%d non-round cell(s) circled (cyan)", small.n, odd.n);
+            buf_fmt(&summary, "NO BUD MODEL OUTPUT (step 3 has not run for this image): %d small cell(s) pre-marked as bud by the old size rule (boxes, not a prediction), "
+                    "%d non-round cell(s) circled", small.n, odd.n);
         } else buf_str(&summary, "No cell masks yet (step 2 has not run for this image): nothing to correct.");
     }
     if (high.v) buf_str(&summary, high.v);

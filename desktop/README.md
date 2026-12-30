@@ -30,6 +30,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   picture go to the others; each is read when it is shown. A next step never waits for that.
 - With several images a row of small pictures below the view shows them all: a bar with one piece per step says how far each one is
   (red: it failed), with its number of cells below it. After the run a click opens that image; the wheel moves the row.
+- Boxes around cells ("check these buds") are cells worth a look. The mouse on a box says what it is, why, and what to do. Their colours
+  are light tints, so that they do not look like a channel. The names in `bud_flags.csv` and `cell_flags.csv` are the same as before.
 - Files of the input folder that cannot be used (damaged, or without a DIC image) are named in the log and in a message; the others are run.
 - Images open as maximum projections. Unticking "max projection" reads the z-stacks of the layers that are shown in the background;
   after that both are there and switching takes no time.

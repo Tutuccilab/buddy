@@ -10,7 +10,7 @@
 typedef struct { char name[160]; u32 *pic; int size, done, cells; bool failed; char counts[400]; double born; } Tile;       /* done: steps of this run */
 static struct {
     Tile *v;
-    int n, steps, step, at;        /* step: the running one, counted from 0; at: the image it works on, -1: none */
+    int n, steps, step, first, at;        /* step: the running one, counted from 0; at: the image it works on, -1: none */
     bool running, by_hand;
     double from;                   /* first pixel of the row that is shown, when the wheel was used */
 } K = { .at = -1 };
@@ -22,7 +22,7 @@ void reel_clear(void) {
     memset(&K, 0, sizeof K);
     K.at = -1;
 }
-void reel_step(int step, int steps, int images) {
+void reel_step(int step, int steps, int images, int engine_step) {
     if (step == 0 || steps != K.steps) reel_clear();
     if (images > K.n) {                                    /* (a later step can have more to do than the first) */
         Tile *v = realloc(K.v, sizeof *v * (size_t)images);
@@ -31,7 +31,7 @@ void reel_step(int step, int steps, int images) {
         for (int i = K.n; i < images; i++) v[i].cells = -1;
         K.v = v; K.n = images;
     }
-    K.steps = steps; K.step = step; K.at = -1; K.running = true; K.by_hand = false;
+    K.steps = steps; K.step = step; K.first = engine_step - step; K.at = -1; K.running = true; K.by_hand = false;
 }
 void reel_image(const char *name) {
     if (!K.running || (K.at >= 0 && str_eq(K.v[K.at].name, name))) return;
@@ -116,7 +116,13 @@ void reel_draw(Rect r) {
         if (t->cells >= 0) snprintf(text, sizeof text, "%d cells", t->cells); else text[0] = 0;
         draw_text_in(rect(at.x - S(3), at.y + side + S(10), side + S(6), S(16)), text, FONT_SMALL, i == shown || busy ? T.text : T.text_dim, ALIGN_CENTER);
         if (over && t->name[0]) {
-            snprintf(text, sizeof text, "%s%s%s%s%s", t->name, t->failed ? " (a step failed, see the log)" : "", t->counts[0] ? ": " : "", t->counts, can && i != shown ? "\nclick to show it" : "");
+            int at_text = snprintf(text, sizeof text, "%s%s%s", t->name, t->counts[0] ? ": " : "", t->counts);
+            for (int s = 0; s < K.steps && at_text < (int)sizeof text - 120; s++) {          /* what each piece of the bar says */
+                static const char *const names[] = { "Read images", "Segment cells + nuclei", "Spots + buds + counts", "Reassign spots" };
+                at_text += snprintf(text + at_text, sizeof text - (size_t)at_text, "\n%s: %s", names[CLAMP(K.first + s, 0, COUNT(names) - 1)],
+                                    t->failed && s == t->done ? "failed, see the log (red)" : s < t->done ? "done (green)" : busy && s == K.step ? "working on it now (blue)" : "still to do (gray)");
+            }
+            if (can && i != shown) snprintf(text + at_text, sizeof text - (size_t)at_text, "\nClick to show it");
             ui_tooltip_now(text);
             if (can && i != shown) { ui_cursor(CUR_HAND); if (ui_mouse_pressed(0)) review_go(t->name); }
         }

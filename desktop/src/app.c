@@ -507,7 +507,7 @@ static bool auto_step(void) {                              /* true: it did somet
         if (c && c->n && auto_run.cell < 12) { cells_choose(A.viewer, c->v[(auto_run.cell++ * 7) % c->n].label, true); auto_run.since = now(); }
         else { auto_run.stage = 4; auto_run.since = now(); view3d_toggle(A.viewer); }
     } else if (auto_run.stage == 4 && (view3d_open() || t > 30)) { auto_run.stage = 5; auto_run.since = now(); auto_run.last = 0; view3d_swing(true); }
-    if ((auto_run.stage == 5 && t > (view3d_open() ? 7 : 0)) || (auto_run.stage == 2 && t > 60)) {
+    if ((stage == 5 && t > (view3d_open() ? 7 : 0)) || (stage == 2 && t > 60)) {      /* stage, not auto_run.stage: t belongs to it */
         Buf b = {0};
         buf_fmt(&b, "window %d x %d, movement %s\nrun of steps 1-3: %.2f s\n", win_w, win_h, ui_motion ? "on" : "off", auto_run.run);
         auto_line(&b, "during the run: time to draw a picture", auto_run.draw[0].v, auto_run.draw[0].n);
@@ -610,6 +610,7 @@ int app_main(int argc, char **argv) {
             }
             ui_event(&e);
         }
+        read_inbox();                                        /* also when the wake-up itself went missing */
         if (pipeline_running()) pipeline_tick();
         resize();
         if (intro_active() && dialog_open()) intro_stop();       /* there is something to read or answer */

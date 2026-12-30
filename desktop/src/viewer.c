@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "viewer.h"
+#include "marks.h"
 #include "cells.h"
 #include "json.h"
 #include "view3d.h"
@@ -803,6 +804,8 @@ static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh)
     return true;
 }
 static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
+    const char *box = NULL;
+    double box_size = 0;
     const char *tip = NULL;
     int mx = ui_mouse_x(), my = ui_mouse_y();
     double thin = MAX(1.5 * ui_scale, 1.0);
@@ -852,6 +855,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 bool inside = false;
                 switch (l->symbol) {
                 case SYM_SQUARE:
+                    draw_box(x - half, y - half, x + half, y + half, MAX(2.5 * ui_scale, 2) + 2 * ui_scale, color_alpha(0xff000000, alpha * 0.45));
                     draw_box(x - half, y - half, x + half, y + half, MAX(2.5 * ui_scale, 2), c);
                     inside = fabs(mx - x) <= half + 2 && fabs(my - y) <= half + 2;
                     break;
@@ -888,11 +892,16 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                     inside = hypot(mx - x, my - y) <= rad + 1;
                 }
                 }
-                if (hover && inside && p->tip) tip = p->tip;
+                if (hover && inside && p->tip) {
+                    /* of boxes in each other the smallest is meant; a phase written in a box is said below it */
+                    if (l->symbol == SYM_SQUARE) { if (!box || p->size < box_size) { box = p->tip; box_size = p->size; } }
+                    else tip = p->tip;
+                }
             }
         }
     }
-    return tip;
+    if (box && tip) { static char both[1200]; snprintf(both, sizeof both, "%s\n\n%s", box, tip); return both; }
+    return box ? box : tip;
 }
 
 static bool can_edit(const Viewer *v) {
@@ -1322,7 +1331,9 @@ static void layer_row(Viewer *v, Rect *col, int i, int indent) {
     kind_icon(icon, l);
     cut_left(&rest, S(4));
     draw_text_in(rest, l->name, FONT_NORMAL, l->visible ? T.text : T.text_off, ALIGN_LEFT);
-    if (text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, l->name);
+    char *about = ui_hovered(rest) ? marks_about(l) : NULL;
+    if (about || text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, about ? about : l->name);
+    mem_free(about);
 }
 void viewer_layer_list(Viewer *v, Rect r) {
     draw_round(r, S(4), T.field);

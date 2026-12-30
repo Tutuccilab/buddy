@@ -194,7 +194,7 @@ static void start_now(void *ctx) {
     P.end = expected(step) > 0 ? P.started + expected(step) * todo : 0;
     P.failed[step] = false;
     live_start();
-    reel_step(P.steps - 1 - P.chained, P.steps, todo);
+    reel_step(P.steps - 1 - P.chained, P.steps, todo, step);
     P.done = 0; P.total = 1;
     set_status(false, "%s: %d image(s)", STEP_NAME[step], todo);
 }
