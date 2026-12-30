@@ -75,24 +75,9 @@ void figure_scale_bar(const Viewer *v, Rect r, const char *more) {
     snprintf(t + strlen(t), sizeof t - strlen(t), "%s", more);
     viewer_text(x, y - S(17), t, 0xffe8eaee);
 }
-/* the names in the colours of their channels at the top left, the scale bar at the bottom right */
+/* the scale bar at the bottom right; no names of channels on the picture, they distract */
 static void annotate(const Viewer *v, Rect r) {
-    int style = FONT_BIG | FONT_BOLD, lh = line_height(style) + S(2), y = r.y + S(12);
-    const char *said[32];
-    int n = 0;
-    for (int pass = 0; pass < 2; pass++) for (int i = v->layers.n - 1; i >= 0; i--) {      /* images first; then channels of which only spots are shown */
-        const Layer *l = v->layers.v[i];
-        if (!l->visible || l->opacity <= 0 || (pass ? l->kind != LAYER_POINTS || !*l->channel || !l->points.n : l->kind != LAYER_IMAGE)) continue;
-        const char *name = *l->channel ? l->channel : l->name;
-        bool there = false;
-        for (int q = 0; q < n && !there; q++) there = str_eq(said[q], name);
-        if (there || n == COUNT(said)) continue;
-        said[n++] = name;
-        Color c = l->kind == LAYER_IMAGE ? viewer_colormap_color(l->cmap) : l->points.v[0].color;
-        double light = 0.3 * (c >> 16 & 255) + 0.59 * (c >> 8 & 255) + 0.11 * (c & 255);      /* pure blue is hard to read */
-        outlined(r.x + S(14), y, name, style, color_mix(c | 0xff000000u, 0xffffffff, light > 90 ? 0.2 : 0.42));
-        y += lh;
-    }
+    int style = FONT_BIG | FONT_BOLD, lh = line_height(style) + S(2);
     if (v->voxel_xy <= 0) return;
     char t[80];
     double len = bar_length(v, r.w * 0.25, t, sizeof t);
@@ -121,7 +106,7 @@ static void ask(void) {
 }
 void figure_button(Viewer *v, Rect r) {
     if (ui_button(r, "Figure", v->w > 0 ? 0 : UI_DISABLED)) ask();
-    ui_tooltip(r, "Save this view as a clean picture (PNG) for a slide or a paper, with a scale bar and the names of the channels. It shows what you see now, without the boxes around cells to check.");
+    ui_tooltip(r, "Save this view as a clean picture (PNG) for a slide or a paper, with a scale bar. It shows what you see now, without the boxes around cells to check.");
 }
 static void write_out(const u32 *px, int w, int h) {
     Guard g;
@@ -151,7 +136,7 @@ void figure_before_frame(Viewer *v) {
     u32 *px = NEW(u32, (size_t)w * (size_t)h);
     if (deep) view3d_draw_large(v, px, k); else viewer_draw_large(v, px, part, k);
     double scale = ui_scale, zoom = v->zoom;
-    ui_scale *= k; v->zoom *= k;                               /* the names and the bar are as large as everything else */
+    ui_scale *= k; v->zoom *= k;                               /* the bar is as large as everything else */
     annotate(v, rect(0, 0, w, h));
     ui_scale = scale; v->zoom = zoom;
     write_out(px, w, h);

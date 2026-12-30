@@ -38,8 +38,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   badges with a tint of their own.
 - The layer list has one row per channel, with its number of spots; a click folds out its layers (spots, filtered, raw). The buttons
   above the list show or hide the spots, the filtered or the raw images of all channels. Both choices stay for the next images.
-- "Figure", below the image, saves the view as it is (also the 3D view) as a PNG of about 2000 pixels, with a scale bar and the names
-  of the shown channels in their colours; the boxes around cells to check are left out. Code: `src/figure.c`.
+- "Figure", below the image, saves the view as it is (also the 3D view) as a PNG of about 2000 pixels, with a scale bar;
+  the boxes around cells to check are left out. Code: `src/figure.c`.
 - The log is one line with the newest message; a click opens it in place. It opens by itself when something fails or a file is left out.
 - Files of the input folder that cannot be used (damaged, or without a DIC image) are named in the log and in a message; the others are run.
 - Images open as maximum projections. Unticking "max projection" reads the z-stacks of the layers that are shown in the background;

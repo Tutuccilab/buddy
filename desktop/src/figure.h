@@ -1,4 +1,4 @@
-/* figure.h - "Figure": the view as it is, saved as a clean picture (PNG) with a scale bar and the names of the channels. */
+/* figure.h - "Figure": the view as it is, saved as a clean picture (PNG) with a scale bar. */
 #ifndef FIGURE_H
 #define FIGURE_H
 #include "viewer.h"
