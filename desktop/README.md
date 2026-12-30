@@ -10,12 +10,12 @@ Keep the `models` folder next to the program.
 - Correct images: choose the output folder and press "Open images".
 
 ## The start-up animation
-One of five short films of 2 seconds plays when the program starts (never the same one twice in a row): a dive into a field of yeast, a
-fish made of FISH spots, mRNAs that run through the maze of the logo, a colony that grows from one cell, and a stack of focal planes that
-is scanned and projected. The cells, nuclei and spots are those of the
+One of seven short films of 2 seconds plays when the program starts (never the same one twice in a row): a dive into a field of yeast, a
+fish made of FISH spots, mRNAs that run through the maze of the logo, a colony that grows from one cell, a stack of focal planes that is
+scanned and projected, a look through the microscope, and a cell that divides. The cells, nuclei and spots are those of the
 example image field_A. Any key or click skips it. To turn it off: the check box in the middle of the empty window
 (`"start_animation": false` in `.buddy-desktop/settings.json` in your home folder). `buddy --animation fish` plays a
-chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `none`). Code: `src/intro.c`; `tests/check_intro.c` draws single frames and times them.
+chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division`, `none`). Code: `src/intro.c`; `tests/check_intro.c` draws single frames and times them.
 
 ## Command line (no window)
     buddy.exe --run config.json --step all --outputdir D:\test_out

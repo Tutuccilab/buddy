@@ -14,7 +14,7 @@
 typedef float V4 __attribute__((vector_size(16), aligned(16)));
 typedef struct { float x, y; } Pt;
 typedef struct { float r, g, b; } Rgb;
-const char *const intro_names[INTRO_KINDS] = { "dive", "fish", "escape", "colony", "stack" };
+const char *const intro_names[INTRO_KINDS] = { "dive", "fish", "escape", "colony", "stack", "microscope", "division" };
 
 /* ================================================================================================= the data */
 enum { PLANES = 5, MIPS = 4, MAX_LISTS = 64 };
@@ -195,7 +195,7 @@ static void unpack(void) {
 }
 
 /* ================================================================================================= the renderer */
-typedef enum { OP_GLOW, OP_CELL, OP_LINES, OP_TRAIL, OP_RING, OP_DISC, OP_PIE, OP_CORNER, OP_BODY, OP_SHEET } OpKind;
+typedef enum { OP_GLOW, OP_CELL, OP_LINES, OP_TRAIL, OP_RING, OP_DISC, OP_PIE, OP_CORNER, OP_BODY, OP_SHEET, OP_MASK } OpKind;
 typedef struct { float x0, y0, x1, y1, strength, half; } Seg;
 typedef struct {
     OpKind kind;
@@ -368,7 +368,10 @@ static void band_job(void *ctx, int band) {
             }
             case OP_CELL: draw_cell(o, row, y, bx0, bx1); break;
             case OP_DISC:
-                for (int x = bx0; x < bx1; x++) { float dx = (float)x + .5f - o->x, a = unit(o->r + .5f - sqrtf(dx * dx + dy * dy)) * o->a; if (a > 0) paint(&row[x], c, a, false); }
+                for (int x = bx0; x < bx1; x++) { float dx = (float)x + .5f - o->x, a = unit(o->r + .5f - sqrtf(dx * dx + dy * dy)) * o->a; if (a > 0) paint(&row[x], c, a, o->add); }
+                break;
+            case OP_MASK:                                  /* everything outside the circle */
+                for (int x = bx0; x < bx1; x++) { float dx = (float)x + .5f - o->x, a = unit(sqrtf(dx * dx + dy * dy) - o->r + .5f); if (a > 0) paint(&row[x], c, a, false); }
                 break;
             case OP_PIE:                                   /* a disc without a wedge; p, q: where the mouth points, s: half its angle */
                 for (int x = bx0; x < bx1; x++) {
@@ -473,10 +476,11 @@ static void cell(int i, double x, double y, double k, double turn, double f, dou
     double z = k * (1 << m), e = hypot(MAX(p / 2 - b[0], b[2] - p / 2) + 1, MAX(p / 2 - b[1], b[3] - p / 2) + 1) * z;
     if (b[2] < b[0] || x + e <= 0 || y + e <= 0 || x - e >= R.w || y - e >= R.h) return;
     Mixed q = { i, m, (float)MIN(f, 1), (float)MIN(d, 1), (float)MIN(c, 1), R.texels };
-    R.texels += (size_t)(p * p);
+    const Mixed *was = R.mixed.n ? &R.mixed.v[R.mixed.n - 1] : NULL;
+    bool again = was && was->cell == i && was->mip == m && was->f == q.f && was->d == q.d && was->c == q.c;                  /* the same picture once more */
     Op o = op_round(OP_CELL, x, y, e, 1, (Rgb){ 0, 0, 0 });
-    o.first = R.mixed.n; o.mip = m; o.cell = i; o.p = (float)(cos(turn) / z); o.q = (float)(sin(turn) / z);
-    PUSH(R.mixed, q);
+    o.first = R.mixed.n - again; o.mip = m; o.cell = i; o.p = (float)(cos(turn) / z); o.q = (float)(sin(turn) / z);
+    if (!again) { R.texels += (size_t)(p * p); PUSH(R.mixed, q); }
     op_add(o);
 }
 static void nucleus(double x, double y, double k, double a, double turn) {          /* of the chosen cell, on its own centre */
@@ -837,7 +841,7 @@ static void escape(double t) {
     word();
 }
 
-/* ================================================================================================= the two later films
+/* ================================================================================================= the four later films
    u: seconds on the screen; t: the clock of the eaters in the logo, that runs on at the pace of the first films */
 static void finish(double u, double at, double t) {        /* the logo builds up from the moment at, in half a second */
     if (u < at) return;
@@ -852,11 +856,12 @@ static void finish(double u, double at, double t) {        /* the logo builds up
 /* 4. one cell becomes two, four, eight ... until the colony has the shape of the logo */
 typedef struct { double x, y, r, k, turn, t0; int cell, from; } Member;
 enum { MEMBERS = 128 };
-static struct { Member m[MEMBERS]; int n; } colony_plan;
+static struct { Member m[MEMBERS]; int n, good[64], goods; } colony_plan;                    /* good: whole cells with a nucleus */
 static void plan_colony(void) {
     const double STEP = 148;
     double reach[64], sorted[64];
-    int cells = intro_header.cells, good[64], goods = 0, n = 0, born[MEMBERS];
+    int cells = intro_header.cells, n = 0, born[MEMBERS];
+    int *good = colony_plan.good, goods = 0;
     Member *m = colony_plan.m;
     for (int i = 0; i < cells; i++) {                      /* how large each cell is, so that all fit next to each other */
         const float *q = X.picture[0] + (size_t)i * CELL_P * CELL_P * PLANES;
@@ -889,7 +894,7 @@ static void plan_colony(void) {
         for (int k = 0; k < i; k++) if (born[k] < round) { double d = hypot(m[k].x - m[i].x, m[k].y - m[i].y); if (d < near - 1e-6) { near = d; m[i].from = k; } }
         m[i].t0 = i ? .02 + .125 * (round - 1) + .05 * chance(i + 44) : -1;
     }
-    colony_plan.n = n;
+    colony_plan.n = n; colony_plan.goods = goods;
 }
 static void colony(double u, double t) {
     if (!colony_plan.n) plan_colony();
@@ -953,6 +958,123 @@ static void stack(double u, double t) {
     finish(u, 1.02, t);
 }
 
+/* 6. at the microscope: find the focus, then one filter after the other, then a stronger objective */
+static Pt in_hero(const Spot *p, double k) {               /* where a spot of the chosen cell is, when that cell has the size of the logo */
+    double x = p->x - intro_header.hero[0], y = p->y - intro_header.hero[1], c = cos(intro_header.rot), q = sin(intro_header.rot);
+    return (Pt){ (float)(lx(LMX) + (x * c - y * q) * k), (float)(ly(LMY) + (x * q + y * c) * k) };
+}
+static bool in_bud(const Spot *p) {
+    const IntroHeader *h = &intro_header;
+    return hypot(p->x - h->bud[0], p->y - h->bud[1]) < hypot(p->x - h->hero[0], p->y - h->hero[1]) - 8;
+}
+static void scope(double u, double t) {
+    static const double CLICK[4] = { .38, .50, .60, .70 };
+    static const Rgb TINT[4] = { { .275f, .510f, 1 }, { .235f, 1, .471f }, { 1, .769f, .157f }, { 1, .275f, .922f } };
+    const IntroHeader *h = &intro_header;
+    double W = R.w, H = R.h, s = R.s, go = smooth(part(u, .8, 1.06)), wide = .455 * MIN(W, H), rim = mix(wide, RM * s, go), cx = mix(W / 2, lx(LMX), go), cy = mix(H / 2, ly(LMY), go), kk = RM / 33.5 * s;
+    double z = exp(mix(log(wide / 236), log(kk), go)), aim = smooth(part(u, .78, .98)), tx = mix(256, h->hero[0], aim), ty = mix(256, h->hero[1], aim), roll = mix(h->rot - .7, h->rot, smooth(part(u, .74, 1.06))), c = cos(roll), q = sin(roll);
+    double focus = u < .2 ? 30 * (1 - smooth(u / .2)) : u < .27 ? -8 * smooth((u - .2) / .07) : -8 * (1 - smooth(part(u, .27, .36))), soft = fabs(focus) * z;       /* a little too far, then back */
+    double out = 1 - smooth(part(u, 1.04, 1.22)), dic = mix(1, .3, part(u, .37, .43)), lamp = part(u, 0, .1) * (1 - part(u, .36, .42)) * 62 / 255, flash[4];
+    Op o = op_round(OP_DISC, cx, cy, rim, out, (Rgb){ (float)(lamp * .8), (float)(lamp * .95), (float)lamp });
+    o.add = true;
+    if (lamp > 0) op_add(o);
+    for (int i = 0; i < 4; i++) {
+        flash[i] = part(u, CLICK[i], CLICK[i] + .02) * (1 - part(u, CLICK[i] + .02, CLICK[i] + .16));
+        o.colour = TINT[i]; o.a = (float)(.2 * flash[i]);
+        if (o.a > 0) op_add(o);
+    }
+    double dapi = part(u, .38, .41);
+    int copies = soft < .8 ? 1 : (int)MIN(22, 5 + soft * 800 / MIN(W, H));                       /* out of focus: many faint pictures next to each other */
+    for (int n = 0; n < h->cells; n++) {
+        const Cell *e = &X.cell[n];
+        double a = e->x - tx, b = e->y - ty, x = cx + (a * c - b * q) * z, y = cy + (a * q + b * c) * z;
+        if ((n == X.hero_bud && u > .97) || hypot(x - cx, y - cy) > rim + 50 * z) continue;
+        if (dapi > 0 && e->nucleus) glow(x + (e->nx * c - e->ny * q) * z, y + (e->nx * q + e->ny * c) * z, z * 24 * (1 + flash[0]), BLUE, dapi * out * (.4 + .5 * flash[0]));
+        if (copies == 1) cell(n, x, y, z, roll, out * .75 * part(u, .5, .76), dapi * out, dic * out);
+        else for (int i = 0; i < copies; i++) { double r = soft * sqrt(i / (copies - 1.0)); cell(n, x + r * cos(i * 2.4), y + r * sin(i * 2.4), z, roll, 0, 0, dic * out * 1.25 / copies); }
+    }
+    double pop = bounce(part(u, .97, 1.14));
+    for (int own = 0; own < 2; own++) {
+        if (own) {                                         /* nothing to see outside the eyepiece, until the bud comes out of it */
+            Op m = op_round(OP_MASK, cx, cy, rim, 1, (Rgb){ 3 / 255.0f, 4 / 255.0f, 8 / 255.0f });
+            m.x0 = m.y0 = 0; m.x1 = (float)W; m.y1 = (float)H;
+            op_add(m);
+            if (pop > 0) cell(X.hero_bud, mix(lx(1290), lx(LBX), pop), mix(ly(521), ly(LBY), pop), kk * pop, h->rot, out * .75, out, out * .3);
+        }
+        for (int i = 0; i < h->spots; i++) {
+            const Spot *p = &X.spot[i];
+            double t0 = CLICK[p->channel + 1] + .05 * chance(i), on = part(u, t0, t0 + .02), late = .06 * chance(i);
+            if (p->own != (own == 1) || on <= 0 || (own && in_bud(p) && u <= 1.03)) continue;
+            double a = p->x - tx, b = p->y - ty, x = cx + (a * c - b * q) * z, y = cy + (a * q + b * c) * z, go_home = own ? smooth(part(u, 1.02 + late, 1.18 + late)) : 0;
+            if (!own && hypot(x - cx, y - cy) > rim) continue;
+            glow(mix(x, lx(p->to.x), go_home), mix(y, ly(p->to.y), go_home), CLAMP(z * 3.4, 4 * R.dpr, 34 * R.dpr) * (1 + 1.3 * (1 - part(u, t0, t0 + .13))), p->channel, on * .9 * (own ? 1 - part(u, 1.14, 1.26) : out));
+        }
+    }
+    double ring = part(u, 0, .08) * (1 - part(u, 1.02, 1.12)), ticks = ring * (1 - part(u, .8, .92));
+    if (ring > 0) {
+        Op e = op_round(OP_RING, cx, cy, rim + 6 * R.dpr, 1, NEON);
+        e.r = 0; e.clip_r = (float)rim; e.add = true;
+        e.half[0] = (float)(4.5 * R.dpr); e.alpha[0] = (float)(.10 * ring); e.half[1] = (float)(.9 * R.dpr); e.alpha[1] = (float)(.75 * ring);
+        op_add(e);
+    }
+    if (ticks > 0) {                                       /* the scale around it turns with the focus */
+        int first = R.seg.n;
+        for (int i = 0; i < 90; i++) {
+            double a = i * TAU / 90 + focus * .018, r1 = rim + 7 * R.dpr, r2 = r1 + (i % 5 ? 6 : 13) * R.dpr;
+            seg(cx + r1 * cos(a), cy + r1 * sin(a), cx + r2 * cos(a), cy + r2 * sin(a), 1, 0);
+        }
+        Op l = lines_from(first, NEON, true);
+        l.half[0] = (float)(.7 * R.dpr); l.alpha[0] = (float)(.6 * ticks);
+        lines_add(l);
+    }
+    finish(u, 1.04, t);
+}
+
+/* 7. a cell divides: the bud grows, the nucleus stretches through the neck and one half stays on each side */
+static void division(double u, double t) {
+    if (!colony_plan.n) plan_colony();
+    const IntroHeader *h = &intro_header;
+    double W = R.w, H = R.h, s0 = R.s, ox0 = R.ox, oy0 = R.oy, out = 1 - smooth(part(u, 1.04, 1.24)), view = smooth(part(u, .1, .9)), hx = mix(W / 2, lx(LMX), view), hy = mix(H / 2, ly(LMY), view);
+    double s = R.s = s0 * mix(1.75, 1, view);
+    R.ox = hx - LMX * s; R.oy = hy - LMY * s;
+    double kk = RM / 33.5 * s, D = hypot(LBX - LMX, LBY - LMY), ux = (LBX - LMX) / D, uy = (LBY - LMY) / D, far = part(u, 0, .12) * (1 - part(u, .85, 1.05));
+    for (int i = 0; i < 26 && colony_plan.goods; i++) {    /* its neighbours, out of focus; none where the bud will be */
+        double a = i * 2.4 + .4, r = .40 + .42 * i / 26, away = mix(1.25, 1, view), dx = r * cos(a) * MAX(W, H * .8), dy = r * sin(a) * MAX(H, W * .6) * 1.12;
+        if (hypot(W / 2 + dx - (ox0 + LBX * s0), H / 2 + dy - (oy0 + LBY * s0)) < 720 * s0) continue;
+        cell(colony_plan.good[(int)(chance(i + 71) * colony_plan.goods)], W / 2 + dx * away, H / 2 + dy * away, kk * (.3 + .14 * chance(i + 5)), a, far * .3, far * .5, far * .22);
+    }
+    double grown = smooth(part(u, .06, .7)), size = mix(.10, 1, grown) * (1 + .05 * sin(u * 30) * (1 - part(u, .6, .9))), on = part(u, 0, .12) * out, place = mix(RM * .86, D, grown);
+    cell(X.hero_bud, lx(LMX + ux * place), ly(LMY + uy * place), kk * size, h->rot, on * .75 * part(u, .2, .6), 0, on * .5 * part(u, .04, .1));
+    cell(X.hero, lx(LMX), ly(LMY), kk * (1 + .012 * sin(u * 14)), h->rot, on * .6, 0, on * .5);
+    /* the nucleus goes to the neck, stretches and divides: a and b are the places of its halves on the line from mother to bud */
+    double near = smooth(part(u, .3, .56)) * RM * .62, sep = smooth(part(u, .54, .9)), a = near * (1 - sep), b = mix(near, D, sep), pull = sin(PI * part(u, .5, .86)), nr = kk * mix(1.15, .92, sep), bright = on * (1 + .3 * pull);
+    if (pull > 0) for (int i = 0; i <= 30; i++) {
+        double f = i / 30.0, w = 2 * f - 1, d = mix(a, b, f);
+        glow(lx(LMX + ux * d), ly(LMY + uy * d), kk * mix(3.4 + 7 * (1 - sep), 13, w * w), BLUE, on * .34 * pull);
+    }
+    for (int i = 0; i < (sep > 0 ? 2 : 1); i++) {
+        double d = i ? b : a, k = i ? mix(1, .82, sep) : 1, x = lx(LMX + ux * d), y = ly(LMY + uy * d);
+        glow(x, y, nr * 25 * k, BLUE, bright * .42);
+        nucleus(x, y, nr * k, bright * (sep > 0 ? mix(.36, .72, part(sep, 0, .4)) : .72), h->rot + d / RM);
+    }
+    for (int i = 0; i < h->spots; i++) {                   /* mRNAs: made in the mother; some travel through the neck into the bud */
+        const Spot *p = &X.spot[i];
+        double t0 = .06 + .34 * chance(i + 2), born = part(u, t0, t0 + .03), late = .06 * chance(i), q = smooth(part(u, 1.0 + late, 1.16 + late));
+        if (!p->own || born <= 0) continue;
+        Pt e = in_hero(p, kk);
+        double x = e.x, y = e.y;
+        if (in_bud(p)) {
+            double v0 = .3 * chance(i + 6), v = smooth(part(u, .34 + v0, .62 + v0)), r = 330 * sqrt(chance(i + 31)), w = chance(i + 32) * TAU, k0 = (1 - v) * (1 - v), k1 = 2 * v * (1 - v);
+            x = k0 * lx(LMX + r * cos(w)) + k1 * lx(LMX + ux * RM * .97) + v * v * x;
+            y = k0 * ly(LMY + r * sin(w)) + k1 * ly(LMY + uy * RM * .97) + v * v * y;
+        }
+        x += sin(u * 23 + i * 1.7) * 9 * s; y += cos(u * 19 + i * 2.9) * 9 * s;
+        glow(mix(x, lx(p->to.x), q), mix(y, ly(p->to.y), q), 12 * R.dpr * mix(1.3, 1, view) * (1 + 1.4 * (1 - part(u, t0, t0 + .15))), p->channel, born * (1 - part(u, 1.12, 1.24)));
+    }
+    R.s = s0; R.ox = ox0; R.oy = oy0;
+    finish(u, 1.0, t);
+}
+
 /* ================================================================================================= playing it */
 /* The first three films were made at their own pace, of 5 to 7 seconds. They are shown in under two: each row says which moment of the
    film comes at which moment on the screen. The slow openings are left out, the parts worth seeing get the most time. */
@@ -993,7 +1115,9 @@ void intro_render(int kind, double x, u32 *pixels, int w, int h, double scale) {
     case INTRO_FISH: fish(t); break;
     case INTRO_ESCAPE: escape(t); break;
     case INTRO_COLONY: colony(x, t); word(); break;
-    default: stack(x, t); word(); break;
+    case INTRO_STACK: stack(x, t); word(); break;
+    case INTRO_SCOPE: scope(x, t); word(); break;
+    default: division(x, t); word(); break;
     }
     if (R.texels > R.texel_cap) { mem_free(R.texel); R.texel_cap = R.texels + R.texels / 2; R.texel = NEW_RAW(V4, R.texel_cap); }
     parallel_for(R.mixed.n, mix_job, NULL);
