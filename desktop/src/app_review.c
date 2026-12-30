@@ -12,6 +12,7 @@
 #define CELLS "DIC masks"
 #define BUDS "bud masks"
 #define LINKS "bud \xe2\x86\x92 mother links"
+#define LINK_RED 0xffff5348                                  /* the red of the buds, a little lighter: a fine line that still reads on DIC */
 #define DRAWN "draw bud \xe2\x86\x94 mother lines"
 static const char *const GROUPS[] = { "images", "raw", "filtered", "spots", "masks", "cellcycle" };
 
@@ -209,8 +210,8 @@ static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
         const Cell *mother = cell_find(cs, q->cell);
         double by = q->y / q->n, bx = q->x / q->n;
         if (mother && mother->area > mother->bud_area) {
-            viewer_shape(links, SHAPE_LINE, mother->cy, mother->cx, by, bx, 0xffff0000, 0, 2);
-            viewer_shape(links, SHAPE_ELLIPSE, by - 3, bx - 3, by + 3, bx + 3, 0xffff0000, 0xffff0000, 2);
+            viewer_shape(links, SHAPE_LINE, mother->cy, mother->cx, by, bx, LINK_RED, 0, 1);
+            viewer_shape(links, SHAPE_ELLIPSE, by - 2, bx - 2, by + 2, bx + 2, LINK_RED, LINK_RED, 1);
             pairs++;
         } else {
             viewer_shape(links, SHAPE_ELLIPSE, q->y0 - 4, q->x0 - 4, q->y1 + 4, q->x1 + 4, 0xffffffff, 0, 2);
@@ -577,7 +578,7 @@ static Layer *add_labels(Load *L, Arr data, const char *name, LabelColors colors
     return l;
 }
 /* in_cell / outside: the two shades of the channel's colour; without cells every spot gets in_cell */
-static void add_spots(Load *L, const char *file, const char *name, const char *channel, const Layer *cells, Symbol symbol, Color in_cell, Color outside) {
+static void add_spots(Load *L, const char *file, const char *name, const char *channel, const Layer *cells, Symbol symbol, Color in_cell, Color outside, bool quiet) {
     if (!file_exists(file)) return;
     still_wanted(L);
     Table t = npy_read(file);
@@ -586,6 +587,7 @@ static void add_spots(Load *L, const char *file, const char *name, const char *c
     snprintf(l->group, sizeof l->group, "spots");
     snprintf(l->channel, sizeof l->channel, "%s", channel);
     l->opacity = symbol == SYM_DOT ? 0.95 : 0.55;              /* the counted spots clear, the rings of the detection quieter */
+    l->quiet = quiet;
     l->has_z = true;
     for (int i = 0; i < t.n; i++) {
         const i64 *row = t.v + (size_t)i * (size_t)t.cols;
@@ -699,19 +701,20 @@ static void load_image(void *ctx) {
         }
         path = str_fmt("%s/%s_spots.npy", folder, ch);
         int cm = viewer_colormap(colour[i]);
-        add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, SYM_DISC, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
-        path = str_fmt("%s/%s_decomposed_spots.npy", folder, ch);
+        /* with the counted spots as dots on the same places, the rings of the detection wait until one zooms in */
+        char *dpath = str_fmt("%s/%s_decomposed_spots.npy", folder, ch);
+        add_spots(L, path, name.v, ch, cell_mask.p ? &probe : NULL, SYM_DISC, viewer_marker_color(cm, true), viewer_marker_color(cm, false), file_exists(dpath));
         char *dname = str_fmt("%s decomposed spots", ch);
-        add_spots(L, path, dname, ch, cell_mask.p ? &probe : NULL, SYM_DOT, viewer_marker_color(cm, true), viewer_marker_color(cm, false));
+        add_spots(L, dpath, dname, ch, cell_mask.p ? &probe : NULL, SYM_DOT, viewer_marker_color(cm, true), viewer_marker_color(cm, false), false);
     }
     Layer *cells = NULL;
-    if (cell_mask.p) { cells = add_labels(L, cell_mask, CELLS, COLORS_RANDOM, true, 0.2, BLEND_ADDITIVE); cells->file_type = cell_type; }
+    if (cell_mask.p) { cells = add_labels(L, cell_mask, CELLS, COLORS_RANDOM, true, 0.08, BLEND_ADDITIVE); cells->file_type = cell_type; }
     prefer(folder, dapi_files, 2, &path);
     if (file_exists(path)) add_labels(L, tiff_read(path), "DAPI masks", COLORS_RANDOM, false, 0.2, BLEND_ADDITIVE);
     /* buds: the masks, and boxes around the cells the bud model was unsure about / the unbudded cells with high ASH1/CLB2 */
     char *bud_file = in_folder(folder, "corrected/bud_corrected_masks.tif");
     Layer *buds = NULL;
-    if (file_exists(bud_file)) buds = add_labels(L, tiff_read(bud_file), BUDS, COLORS_BUDS, true, 0.5, BLEND_TRANSLUCENT);
+    if (file_exists(bud_file)) buds = add_labels(L, tiff_read(bud_file), BUDS, COLORS_BUDS, true, 0.34, BLEND_TRANSLUCENT);
     static const char *const flag_files[] = { "bud_flags.csv", "cell_flags.csv" };
     Layer *boxes = NULL;
     Buf summary = {0}, high = {0};
@@ -745,7 +748,7 @@ static void load_image(void *ctx) {
             engine_seed_buds(cells->data.p, h, w, earlier, seed.p, &small, &odd);
             PType was = buds ? buds->file_type : U8;
             if (buds) viewer_remove(nv, buds);
-            buds = add_labels(L, seed, BUDS, COLORS_BUDS, true, 0.5, BLEND_TRANSLUCENT);
+            buds = add_labels(L, seed, BUDS, COLORS_BUDS, true, 0.34, BLEND_TRANSLUCENT);
             buds->file_type = was;
             if (boxes) viewer_move_after(nv, boxes, buds);
             if (small.n) {

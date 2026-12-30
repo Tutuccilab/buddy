@@ -419,7 +419,55 @@ static void make_lut(Layer *l) {
     for (int i = 0; i < n; i++) { double t = (i - l->lo) / span; l->lut[i] = (u8)(CLAMP(t, 0, 1) * 255 + 0.5); }
     l->lut_lo = l->lo; l->lut_hi = l->hi;
 }
-typedef struct { Viewer *v; const void *plane[64]; Layer *layer[64]; int n, x0, y0, x1, y1, rows; } CompJob;
+typedef struct { Viewer *v; const void *plane[64]; Layer *layer[64]; int n, x0, y0, x1, y1, rows; int mix[64]; Color color[64]; const u8 *curve[64]; } CompJob;
+/* ---- the channels balanced for what is shown together (display only) ----
+   A gray picture (DIC) under coloured channels is dimmed, the more the more channels lie on it, so that their colours
+   are not washed out to white. A dark colour (blue most of all, the usual one for DAPI) is drawn a little lighter, in
+   the same hue, so that it can be told from black. A layer whose opacity, contrast, colour or blending was set by hand
+   is left exactly as set, whatever is switched on or off, until "auto" is pressed for it. The contrast limits are never
+   touched. "balance_channels": false in the settings turns it off. */
+static Color clear_color(Color c) {
+    int r = (int)(c >> 16 & 255), g = (int)(c >> 8 & 255), b = (int)(c & 255);
+    double light = 0.2126 * r + 0.7152 * g + 0.0722 * b, wanted = 70;
+    if (light >= wanted || !(r | g | b)) return c;
+    double room = 0.2126 * (255 - r) + 0.7152 * (255 - g) + 0.0722 * (255 - b);
+    double f = room > 0 ? (wanted - light) / room : 0;       /* the same share of the way to white for the three */
+    r += (int)((255 - r) * f + 0.5); g += (int)((255 - g) * f + 0.5); b += (int)((255 - b) * f + 0.5);
+    return 0xff000000u | (u32)r << 16 | (u32)g << 8 | (u32)b;
+}
+static void balance(CompJob *j) {
+    bool on = json_true(viewer_setting("balance_channels"), true);
+    int coloured = 0;
+    for (int k = 0; k < j->n; k++) if (j->layer[k]->kind == LAYER_IMAGE && j->layer[k]->cmap != 0) coloured++;
+    /* outlines of cells and spots drawn over the picture: the gray picture steps back a little more, so that they read */
+    bool marked = false;
+    for (int i = 0; i < j->v->layers.n; i++) {
+        const Layer *o = j->v->layers.v[i];
+        if (o->visible && o->opacity > 0 && (o->kind == LAYER_LABELS || (o->kind == LAYER_POINTS && o->points.n > 0))) marked = true;
+    }
+    static const int gray_share[] = { 256, 216, 192, 172, 156 };              /* of 256, under 0, 1, 2, 3, 4 or more coloured channels */
+    /* with several coloured channels the faint glow of each is held back a little (a curve between its two limits,
+       which stay where they are), so that the glows of the cells do not add up to white and the spots stand out */
+    static const double bend[] = { 1, 1, 1.15, 1.3, 1.4 };
+    static u8 curves[5][256];
+    static bool made;
+    if (!made) {
+        for (int c = 0; c < 5; c++) for (int i = 0; i < 256; i++) curves[c][i] = (u8)(pow(i / 255.0, bend[c]) * 255 + 0.5);
+        made = true;
+    }
+    for (int k = 0; k < j->n; k++) {
+        Layer *l = j->layer[k];
+        j->mix[k] = 256; j->color[k] = l->kind == LAYER_IMAGE ? cmap_colors[l->cmap] : 0;
+        j->curve[k] = NULL;
+        if (!on || l->kind != LAYER_IMAGE || l->by_hand) continue;
+        if (l->cmap == 0) { if (l->blend == BLEND_ADDITIVE) j->mix[k] = gray_share[MIN(coloured, 4)] * (marked && coloured ? 200 : 256) >> 8; }
+        else {
+            j->color[k] = clear_color(j->color[k]);
+            bool automatic = l->lo == l->auto_lo && l->hi == l->auto_hi;      /* limits set by hand are shown as set */
+            if (automatic && coloured >= 2 && l->blend == BLEND_ADDITIVE) j->curve[k] = curves[MIN(coloured, 4)];
+        }
+    }
+}
 static void comp_rows(void *ctx, int band) {
     CompJob *j = ctx;
     Viewer *v = j->v;
@@ -433,17 +481,19 @@ static void comp_rows(void *ctx, int band) {
             Layer *l = j->layer[k];
             if (y >= l->data.h) continue;
             int lw = l->data.w, xe = MIN(j->x1, lw);
-            int op = (int)(l->opacity * 256 + 0.5);
+            int op = (int)(l->opacity * 256 + 0.5) * j->mix[k] >> 8;
             if (l->kind == LAYER_IMAGE) {
-                Color c = cmap_colors[l->cmap];
+                Color c = j->color[k];
                 int cr = (int)(c >> 16 & 255) * op >> 8, cg = (int)(c >> 8 & 255) * op >> 8, cb = (int)(c & 255) * op >> 8;
                 double span = l->hi > l->lo ? l->hi - l->lo : 1;
+                const u8 *bent = j->curve[k];
                 for (int x = j->x0; x < xe; x++) {
                     int t;
                     size_t i = (size_t)y * (size_t)lw + (size_t)x;
                     if (l->data.type == U16) t = l->lut[((const u16 *)j->plane[k])[i]];
                     else if (l->data.type == U8) t = l->lut[((const u8 *)j->plane[k])[i]];
                     else { double f = (((const float *)j->plane[k])[i] - l->lo) / span; t = (int)(CLAMP(f, 0, 1) * 255 + 0.5); }
+                    if (bent) t = bent[t];
                     int *a = acc + 3 * (x - j->x0);
                     if (l->blend == BLEND_ADDITIVE) { a[0] += t * cr >> 8; a[1] += t * cg >> 8; a[2] += t * cb >> 8; }
                     else {
@@ -510,6 +560,7 @@ static void composite(Viewer *v) {
         j.plane[j.n] = shown_plane(v, l);
         j.layer[j.n++] = l;
     }
+    balance(&j);
     v->dx0 = v->dy0 = v->dx1 = v->dy1 = 0;
     if (j.x1 <= j.x0 || j.y1 <= j.y0) return;
     int rows = j.y1 - j.y0;
@@ -625,6 +676,7 @@ typedef struct {
     Stamp stamp[STAMP_SIZES][16];
     bool by_z, fresh;
     double rim;                                              /* strength of the dark rim */
+    double strength;                                         /* see ring_strength */
 } StampJob;
 static double ring_cover(double d, double radius, double width) {
     double out = radius + width / 2, in = radius - width / 2, c = CLAMP(out - d + 0.5, 0, 1);
@@ -635,7 +687,7 @@ static void stamp_make(StampJob *j, double half) {
     const Layer *l = j->l;
     for (int s = 0; s < STAMP_SIZES; s++) {
         double h = half * s / (STAMP_SIZES - 1), rad, ring;
-        if (l->symbol == SYM_DOT) { rad = CLAMP(h * 0.32, 1.8 * ui_scale, 3.5 * ui_scale); ring = 0; }
+        if (l->symbol == SYM_DOT) { rad = CLAMP(h * 0.32, 1.35 * ui_scale, 3.5 * ui_scale); ring = 0; }
         else {
             rad = l->symbol == SYM_RING ? MAX(h, 4.5 * ui_scale) : CLAMP(h, 4 * ui_scale, 11 * ui_scale);
             ring = l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : MAX(1.3 * ui_scale, 1);
@@ -650,7 +702,7 @@ static void stamp_make(StampJob *j, double half) {
             double cx = r + (q % 4 + 0.5) / 4, cy = r + (q / 4 + 0.5) / 4;
             for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
                 double d = hypot(x + 0.5 - cx, y + 0.5 - cy);
-                double a = l->symbol == SYM_DOT ? CLAMP(rad + ui_scale - d + 0.5, 0, 1) : ring_cover(d, rad, ring + 1.4 * ui_scale);
+                double a = l->symbol == SYM_DOT ? CLAMP(rad + 0.8 * ui_scale - d + 0.5, 0, 1) : ring_cover(d, rad, ring + 1.4 * ui_scale);
                 double b = l->symbol == SYM_DOT ? CLAMP(rad - d + 0.5, 0, 1) : ring_cover(d, rad, ring);
                 t->dark[y * side + x] = (u8)(a * 255 + 0.5); t->light[y * side + x] = (u8)(b * 255 + 0.5);
             }
@@ -666,7 +718,7 @@ static void stamp_band(void *ctx, int band) {
     double t0 = ui_time() - l->born;
     for (int k = 0; k < l->points.n; k++) {
         const VPoint *p = &l->points.v[k];
-        double y = sy_of(v, p->y + 0.5), x = sx_of(v, p->x + 0.5), alpha = l->opacity;
+        double y = sy_of(v, p->y + 0.5), x = sx_of(v, p->x + 0.5), alpha = l->opacity * j->strength;
         if (y < ya - 80 || y > yb + 80 || x < xa - 80 || x > xb + 80) continue;
         if (j->by_z) {
             double dz = fabs(p->z - v->z);
@@ -697,13 +749,20 @@ static void stamp_band(void *ctx, int band) {
         }
     }
 }
+/* Rings of a quiet layer: not there while the whole image is in view (the dots say where the spots are), coming up
+   while zooming in, and always there for the layer that is selected in the list. */
+static double ring_strength(const Viewer *v, const Layer *l) {
+    if (!l->quiet || l == v->selected || !l->points.n) return 1;
+    double half = l->points.v[0].size * v->zoom / 2;
+    return ui_smooth(CLAMP((half - 8 * ui_scale) / (5 * ui_scale), 0, 1));
+}
 static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh) {
     if (l->points.n < 400 || (l->symbol != SYM_DOT && l->symbol != SYM_DISC && l->symbol != SYM_RING) || l->points.v[0].tip) return false;
     float size = l->points.v[0].size;
     for (int k = 1; k < l->points.n; k++) if (l->points.v[k].size != size) return false;
     double half = size * v->zoom / 2;
     if (l->symbol == SYM_RING && half > 40 * ui_scale) return false;
-    StampJob j = { .v = v, .l = l, .cl = clip_now(), .by_z = by_z, .fresh = fresh, .rim = l->symbol == SYM_DOT ? 0.45 : 0.3, .bands = MIN(cpu_count(), 16) };
+    StampJob j = { .v = v, .l = l, .cl = clip_now(), .by_z = by_z, .fresh = fresh, .rim = l->symbol == SYM_DOT ? 0.45 : 0.3, .strength = ring_strength(v, l), .bands = MIN(cpu_count(), 16) };
     j.px = ui_pixels(&j.pw);
     if (j.cl.w <= 0 || j.cl.h <= 0) return true;
     stamp_make(&j, half);
@@ -734,10 +793,12 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
             }
         } else if (l->kind == LAYER_POINTS) {
             bool by_z = l->has_z && !v->max_proj && v->nz > 1, fresh = ui_since(l->born, 0.95) < 1;
+            double strength = ring_strength(v, l);
+            if (strength <= 0) continue;
             if (draw_stamped(v, l, by_z, fresh)) continue;
             for (int k = 0; k < l->points.n; k++) {
                 VPoint *p = &l->points.v[k];
-                double alpha = l->opacity;
+                double alpha = l->opacity * strength;
                 if (by_z) {
                     double dz = fabs(p->z - v->z);
                     if (dz > l->z_range + 0.01) continue;
@@ -764,8 +825,8 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                     break;
                 case SYM_TEXT:
                     if (p->text) {
-                        int tw = text_width(p->text, FONT_NORMAL | FONT_BOLD), th = line_height(FONT_NORMAL);
-                        text_outlined((int)(x - tw / 2.0), (int)(y - th / 2.0), p->text, FONT_NORMAL | FONT_BOLD, c);
+                        int tw = text_width(p->text, FONT_SMALL | FONT_BOLD), th = line_height(FONT_SMALL);
+                        text_outlined((int)(x - tw / 2.0), (int)(y - th / 2.0), p->text, FONT_SMALL | FONT_BOLD, c);
                         inside = fabs(mx - x) <= tw / 2.0 + 3 && fabs(my - y) <= th / 2.0 + 2;
                     }
                     break;
@@ -781,8 +842,8 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 }
                 case SYM_DOT: {
                     /* a small dot with a dark rim: reads on bright signal and stays out of the way */
-                    double rad = CLAMP(half * 0.32, 1.8 * ui_scale, 3.5 * ui_scale);
-                    draw_disc(x, y, rad + 1.0 * ui_scale, color_alpha(0xff000000, alpha * 0.45));
+                    double rad = CLAMP(half * 0.32, 1.35 * ui_scale, 3.5 * ui_scale);
+                    draw_disc(x, y, rad + 0.8 * ui_scale, color_alpha(0xff000000, alpha * 0.45));
                     draw_disc(x, y, rad, c);
                     inside = hypot(mx - x, my - y) <= rad + 3;
                     break;
@@ -880,6 +941,7 @@ static void contrast_recall(Viewer *v) {
         }
         if (!(hi > lo) || hi <= l->range_lo || lo >= l->range_hi) continue;      /* does not fit this image: automatic */
         l->lo = MAX(lo, l->range_lo); l->hi = MIN(hi, l->range_hi);
+        l->by_hand = true;                                     /* limits somebody chose: the balance leaves the channel alone */
         viewer_changed(v);
     }
     if (settings_dirty && now() - settings_changed_at > 1) viewer_settings_save();
@@ -1282,38 +1344,58 @@ void viewer_layer_controls(Viewer *v, Rect *col) {
     cut_top(col, S(4));
     row = cut_top(col, ROW);
     ui_label(cut_left(&row, lw), "opacity", T.text_dim);
-    if (ui_slider(row, "opacity", &l->opacity, 0, 1, 0)) viewer_changed(v);
+    if (ui_slider(row, "opacity", &l->opacity, 0, 1, 0)) { l->by_hand = true; viewer_changed(v); }
+    if (l->kind == LAYER_IMAGE && l->cmap == 0 && !l->by_hand)
+        ui_tooltip(row, "A gray picture is dimmed by itself while coloured channels are shown on it. Move the slider to set it yourself.");
     cut_top(col, S(4));
     if (l->kind == LAYER_IMAGE) {
         row = cut_top(col, ROW);
         ui_label(cut_left(&row, lw), "contrast", T.text_dim);
-        if (ui_range(row, "contrast", &l->lo, &l->hi, l->range_lo, l->range_hi, 0)) { contrast_remember(l); viewer_changed(v); }
+        if (ui_range(row, "contrast", &l->lo, &l->hi, l->range_lo, l->range_hi, 0)) { l->by_hand = true; contrast_remember(l); viewer_changed(v); }
         cut_top(col, S(4));
         row = cut_top(col, ROW);
         cut_left(&row, lw);
         int dec = l->data.type == F32 && l->range_hi - l->range_lo < 100 ? 3 : 0;
         int half = (row.w - S(4)) / 2;
-        if (ui_number(cut_left(&row, half), "contrast low", &l->lo, l->range_lo, l->hi, 0, dec, 0)) { contrast_remember(l); viewer_changed(v); }
+        if (ui_number(cut_left(&row, half), "contrast low", &l->lo, l->range_lo, l->hi, 0, dec, 0)) { l->by_hand = true; contrast_remember(l); viewer_changed(v); }
         cut_left(&row, S(4));
-        if (ui_number(row, "contrast high", &l->hi, l->lo, l->range_hi, 0, dec, 0)) { contrast_remember(l); viewer_changed(v); }
+        if (ui_number(row, "contrast high", &l->hi, l->lo, l->range_hi, 0, dec, 0)) { l->by_hand = true; contrast_remember(l); viewer_changed(v); }
         cut_top(col, S(4));
         row = cut_top(col, ROW);
         cut_left(&row, lw);
         Rect b = cut_left(&row, half);
-        if (ui_button(b, "auto", 0)) { l->lo = l->auto_lo; l->hi = l->auto_hi; contrast_forget(l); viewer_changed(v); }
-        ui_tooltip(b, "Automatic limits for this image; also forgets the limits remembered for this channel");
+        if (ui_button(b, "auto", 0)) { l->lo = l->auto_lo; l->hi = l->auto_hi; l->opacity = 1; l->by_hand = false; contrast_forget(l); viewer_changed(v); }
+        ui_tooltip(b, "Back to automatic for this channel: its contrast limits, full opacity and its place in the balance of the shown channels. Also forgets the limits remembered for it");
         cut_left(&row, S(4));
-        if (ui_button(row, "full", 0)) { l->lo = l->range_lo; l->hi = l->range_hi; contrast_remember(l); viewer_changed(v); }
+        if (ui_button(row, "full", 0)) { l->lo = l->range_lo; l->hi = l->range_hi; l->by_hand = true; contrast_remember(l); viewer_changed(v); }
         ui_tooltip(row, "The whole range of the data");
         cut_top(col, S(4));
         row = cut_top(col, ROW);
         ui_label(cut_left(&row, lw), "colour", T.text_dim);
         int half2 = (row.w - GAP) / 2;
-        if (ui_combo(cut_left(&row, half2), "colormap", viewer_colormaps, viewer_colormap_count, &l->cmap, 0)) viewer_changed(v);
+        if (ui_combo(cut_left(&row, half2), "colormap", viewer_colormaps, viewer_colormap_count, &l->cmap, 0)) { l->by_hand = true; viewer_changed(v); }
         cut_left(&row, GAP);
         static const char *const blends[] = { "additive", "translucent" };
         int blend = l->blend;
-        if (ui_combo(row, "blending", blends, 2, &blend, 0)) { l->blend = (Blend)blend; viewer_changed(v); }
+        if (ui_combo(row, "blending", blends, 2, &blend, 0)) { l->blend = (Blend)blend; l->by_hand = true; viewer_changed(v); }
+        cut_top(col, S(4));
+        row = cut_top(col, ROW);
+        cut_left(&row, lw);
+        int by_hand = 0;
+        for (int i = 0; i < v->layers.n; i++) by_hand += v->layers.v[i]->kind == LAYER_IMAGE && v->layers.v[i]->by_hand;
+        if (ui_button(row, "all channels automatic", by_hand ? 0 : UI_DISABLED)) {
+            for (int i = 0; i < v->layers.n; i++) {
+                Layer *o = v->layers.v[i];
+                if (o->kind != LAYER_IMAGE || !o->by_hand) continue;
+                if (o->auto_hi > o->auto_lo) { o->lo = o->auto_lo; o->hi = o->auto_hi; }
+                o->opacity = 1; o->by_hand = false;
+                contrast_forget(o);
+            }
+            viewer_changed(v);
+        }
+        ui_tooltip(row, by_hand ? "Every channel set by hand goes back to automatic contrast, full opacity and the automatic balance. Colours stay as chosen."
+                                : "Nothing is set by hand: the shown channels are balanced automatically. A channel you change yourself is left exactly as you set it.");
+
     } else if (l->kind == LAYER_LABELS) {
         row = cut_top(col, ROW);
         cut_left(&row, lw);

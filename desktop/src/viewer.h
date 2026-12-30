@@ -21,6 +21,8 @@ typedef struct Layer {
     LayerKind kind;
     bool visible;
     double opacity;
+    bool quiet;                    /* points: the rings come up only when zoomed in or when the layer is selected (the dots of another layer mark the same places) */
+    bool by_hand;                  /* opacity, contrast, colour or blending was set by hand: the automatic balance of the channels leaves this layer alone */
     Blend blend;
     char group[16], channel[48];   /* for the layer groups of the Correct images panel */
     double born, lit;              /* when it came into view: its points pop up (born), its row in the list lights up (lit). 0: long ago */
