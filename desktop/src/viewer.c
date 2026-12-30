@@ -870,35 +870,13 @@ static bool cells_mark_wanted(Viewer *v, const VPoint *p) {
     const Mark *m = mark_of(p->text);
     return !c || !c->flag || !m || str_eq(c->flag, m->name);
 }
-/* Shapes that are drawn in another way than they are kept. The link from a mother to her bud: a fine line that comes up out of the
-   mother and ends in a small dot. Suggestions made without the bud model: a soft line around the cell. */
-static bool link_shape(Viewer *v, const Layer *l, const VShape *s) {
-    const Mark *m = s->kind == SHAPE_LINE ? NULL : mark_of(l->name);
-    if (m) {
-        if (for_figure) return true;
-        const Layer *cells = viewer_find(v, "DIC masks");
-        i32 on = cells && cells->kind == LAYER_LABELS ? viewer_label_at(cells, 0, (int)((s->y0 + s->y1) / 2), (int)((s->x0 + s->x1) / 2)) : 0;
-        return on && cells_mark(v, on, 0, s->edge, l->opacity);
-    }
-    if (l == v->lines || !str_eq(l->name, "bud \xe2\x86\x92 mother links")) return false;
-    double t = s->born ? ui_since(s->born, 0.45) : 1, g = ui_smooth(t);
-    double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
-    if (s->kind == SHAPE_ELLIPSE && !(s->face >> 24)) {        /* a bud without a mother */
-        draw_ellipse((x0 + x1) / 2, (y0 + y1) / 2, fabs(x1 - x0) / 2, fabs(y1 - y0) / 2, 1.2 * ui_scale, color_alpha(s->edge, l->opacity * g * 0.8), 0);
-        return true;
-    }
-    if (s->kind == SHAPE_ELLIPSE) {
-        double x = (x0 + x1) / 2, y = (y0 + y1) / 2, rad = CLAMP(1.6 * v->zoom, 1.5, 2.6) * ui_scale;
-        draw_disc(x, y, rad + ui_scale, color_alpha(0xff000000, 0.3 * l->opacity * g));
-        draw_disc(x, y, rad, color_alpha(0xffffd9d4, l->opacity * g));
-        return true;
-    }
-    int n = CLAMP((int)(hypot(x1 - x0, y1 - y0) / (3 * ui_scale)), 4, 24);
-    for (int i = 0; i < n * g; i++) {
-        double a = (double)i / n, b = (i + 1.0) / n;
-        draw_line(x0 + (x1 - x0) * a, y0 + (y1 - y0) * a, x0 + (x1 - x0) * b, y0 + (y1 - y0) * b, 1.3 * ui_scale, color_alpha(0xffffb3ab, l->opacity * ui_smooth(b) * 0.9));
-    }
-    return true;
+/* Suggestions made without the bud model are kept as boxes and circles, and drawn as the line around the cell. */
+static bool suggestion(Viewer *v, const Layer *l, const VShape *s) {
+    if (s->kind == SHAPE_LINE || !mark_of(l->name)) return false;
+    if (for_figure) return true;
+    const Layer *cells = viewer_find(v, "DIC masks");
+    i32 on = cells && cells->kind == LAYER_LABELS ? viewer_label_at(cells, 0, (int)((s->y0 + s->y1) / 2), (int)((s->x0 + s->x1) / 2)) : 0;
+    return on && cells_mark(v, on, 0, s->edge, l->opacity);
 }
 static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
     static const char *box_was;                              /* the box under the mouse in the last picture; only compared */
@@ -913,7 +891,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
         if (l->kind == LAYER_SHAPES) {
             for (int k = 0; k < l->shapes.n; k++) {
                 VShape *s = &l->shapes.v[k];
-                if (link_shape(v, l, s)) continue;
+                if (suggestion(v, l, s)) continue;
                 if (for_figure && s->kind == SHAPE_BOX) continue;
                 double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
                 if (MAX(x0, x1) < r.x - 50 || MIN(x0, x1) > r.x + r.w + 50 || MAX(y0, y1) < r.y - 50 || MIN(y0, y1) > r.y + r.h + 50) continue;
@@ -1368,6 +1346,7 @@ void viewer_dims(Viewer *v, Rect r) {
     figure_button(v, cut_right(&r, S(62)));
     cut_right(&r, S(10));
     if (v->three) { view3d_controls(v, r); return; }
+    if (r.w > S(330) && cells_to_check(v)) { cells_check_button(v, cut_right(&r, S(128))); cut_right(&r, S(10)); }
     Rect box = cut_right(&r, S(138));
     /* the box changes at once. An image of the pipeline is opened as projections (fast); its stacks are read in the
        background when they are wanted, and from then on both are there */
@@ -1400,7 +1379,7 @@ static void kind_icon(Rect r, const Layer *l) {
         draw_disc(cx + s * 0.45, cy + s * 0.35, s * 0.55, b);
     } else if (l->kind == LAYER_POINTS) {
         Color c = l->points.n ? l->points.v[0].color : 0xffffffff;
-        if (l->symbol == SYM_SQUARE) { draw_ring(cx, cy, s * 0.62, 3.6 * ui_scale, color_alpha(0xffffffff, 0.22)); draw_ring(cx, cy, s * 0.62, 1.2 * ui_scale, 0xfff1ece2); }
+        if (l->symbol == SYM_SQUARE) { draw_ring(cx, cy, s * 0.62, 4 * ui_scale, color_alpha(CHECK_COLOR, 0.3)); draw_ring(cx, cy, s * 0.62, 1.8 * ui_scale, CHECK_COLOR); }
         else if (l->symbol == SYM_TEXT) viewer_phase(cx, cy, "S", 1);
         else if (l->symbol == SYM_DOT) draw_disc(cx, cy, s * 0.38, c);
         else draw_ring(cx, cy, s * 0.7, 1.5 * ui_scale, c);
@@ -1737,6 +1716,7 @@ void viewer_keys(Viewer *v) {
     if (ok && ui_key('4', 0)) v->tool = TOOL_FILL;
     if (ok && ui_key('5', 0)) v->tool = TOOL_PICK;
     if (ui_key('6', 0)) v->tool = TOOL_PAN;
+    if (ui_key('N', 0)) cells_check_next(v);
     if (cells_chosen() && ui_key(KEY_ESCAPE, 0)) cells_choose(v, 0, false);
     if (l && l->kind == LAYER_LABELS && l->editable) {
         if (ui_key('[', 0)) l->brush = MAX(l->brush - (l->brush > 10 ? 2 : 1), 1);

@@ -239,9 +239,58 @@ static Contour *contour_of(Viewer *v, i32 label) {
 }
 /* at: how far from the outline the line runs, outside; reach: the light beyond it; near..: only around this place; gap..: not here */
 typedef struct { double at, line, reach, glow, alpha; Color c; double nx, ny, near, gx, gy, gap; } Look;
+typedef struct { const Viewer *v; const Layer *cl; Contour *const *cs; int n; const Look *k; Rect b; u16 *map; const float *seg; int segs; double R; float light[1024]; u32 *px; int pw; } ContourJob;
+enum { CONTOUR_ROWS = 24 };
+static void contour_rows(void *ctx, int band) {
+    const ContourJob *j = ctx;
+    const Look *k = j->k;
+    Rect b = j->b;
+    int from = band * CONTOUR_ROWS, to = MIN(from + CONTOUR_ROWS, b.h);
+    double R = j->R, z = j->v->zoom, all = k->alpha * (k->c >> 24) / 255.0;
+    float R2 = (float)(R * R), unit = (float)(65535 / R);
+    for (int s = 0; s < j->segs; s++) {
+        const float *q = j->seg + 4 * s;
+        float px = q[0], py = q[1], dx = q[2] - px, dy = q[3] - py, len2 = dx * dx + dy * dy, inv = len2 > 0 ? 1 / len2 : 0;
+        int ay = MAX((int)floor(MIN(py, q[3]) - R), from), by = MIN((int)ceil(MAX(py, q[3]) + R), to - 1);
+        if (ay > by) continue;
+        int ax = MAX((int)floor(MIN(px, q[2]) - R), 0), bx = MIN((int)ceil(MAX(px, q[2]) + R), b.w - 1);
+        for (int yy = ay; yy <= by; yy++) {
+            u16 *g = j->map + (size_t)yy * (size_t)b.w;
+            float fy = yy + 0.5f - py;
+            for (int xx = ax; xx <= bx; xx++) {
+                float fx = xx + 0.5f - px, t = CLAMP((fx * dx + fy * dy) * inv, 0.f, 1.f), ex = fx - t * dx, ey = fy - t * dy, d2 = ex * ex + ey * ey;
+                if (d2 >= R2) continue;
+                u16 near = (u16)(65535 - sqrtf(d2) * unit);
+                if (near > g[xx]) g[xx] = near;
+            }
+        }
+    }
+    u32 crb = k->c & 0xff00ff, cg = k->c & 0x00ff00;
+    for (int y = from; y < to; y++) {
+        const u16 *g = j->map + (size_t)y * (size_t)b.w;
+        u32 *p = j->px + (size_t)(b.y + y) * (size_t)j->pw + b.x;
+        for (int x = 0; x < b.w; x++) {
+            if (!g[x]) continue;
+            float a = j->light[g[x] >> 6];
+            if (a <= 0.004) continue;
+            double X = b.x + x + 0.5, Y = b.y + y + 0.5;
+            if (k->at > 0) {                                   /* only outside of the cells */
+                i32 in = viewer_label_at(j->cl, 0, (int)floor(j->v->oy + (Y - j->v->canvas.y) / z), (int)floor(j->v->ox + (X - j->v->canvas.x) / z));
+                bool own = false;
+                for (int i = 0; i < j->n; i++) own |= in == j->cs[i]->label;
+                if (own) continue;
+            }
+            if (k->near > 0) a *= (float)ui_smooth(1 - MIN(hypot(X - k->nx, Y - k->ny) / k->near, 1));
+            if (k->gap > 0 && fabs(X - k->gx) < 2 * k->gap && fabs(Y - k->gy) < 2 * k->gap) a *= (float)ui_smooth(CLAMP((hypot(X - k->gx, Y - k->gy) - k->gap) / (0.6 * k->gap), 0, 1));
+            u32 m = (u32)(CLAMP(a * all, 0, 1) * 256), w = 256 - m;
+            p[x] = ((crb * m + (p[x] & 0xff00ff) * w) >> 8 & 0xff00ff) | ((cg * m + (p[x] & 0x00ff00) * w) >> 8 & 0x00ff00);
+        }
+    }
+}
 static void contour_draw(const Viewer *v, const Layer *cl, Contour *const *cs, int n, const Look *k) {
     Rect cl_r = clip_now();
     double R = k->at + k->line / 2 + k->reach + 1, z = v->zoom, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    int most = 0;
     for (int i = 0; i < n; i++) for (int q = 0; q < cs[i]->o.n; q++) {
         double x = v->canvas.x + (cs[i]->o.xy[2 * q] - v->ox) * z, y = v->canvas.y + (cs[i]->o.xy[2 * q + 1] - v->oy) * z;
         x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y);
@@ -249,8 +298,9 @@ static void contour_draw(const Viewer *v, const Layer *cl, Contour *const *cs, i
     if (k->near > 0) { x0 = MAX(x0, k->nx - k->near); x1 = MIN(x1, k->nx + k->near); y0 = MAX(y0, k->ny - k->near); y1 = MIN(y1, k->ny + k->near); }
     Rect b = rect_and(cl_r, rect((int)floor(x0 - R), (int)floor(y0 - R), (int)ceil(x1 - x0 + 2 * R) + 1, (int)ceil(y1 - y0 + 2 * R) + 1));
     if (b.w <= 0 || b.h <= 0) return;
-    u16 *map = NEW(u16, (size_t)b.w * (size_t)b.h);            /* how near the outline is: 0 = R or further */
-    float R2 = (float)(R * R), unit = (float)(65535 / R);
+    for (int i = 0; i < n; i++) most += cs[i]->o.n + cs[i]->o.loops;
+    float *seg = NEW_RAW(float, (size_t)most * 4);
+    ContourJob j = { .v = v, .cl = cl, .cs = cs, .n = n, .k = k, .b = b, .seg = seg, .R = R };
     for (int i = 0; i < n; i++) {
         const Outline *o = &cs[i]->o;
         for (int loop = 0, from = 0; loop < o->loops; from = o->end[loop++]) {
@@ -261,54 +311,26 @@ static void contour_draw(const Viewer *v, const Layer *cl, Contour *const *cs, i
                 double x = v->canvas.x + (w[0] - v->ox) * z - b.x, y = v->canvas.y + (w[1] - v->oy) * z - b.y;
                 if (!q) { px = x; py = y; continue; }
                 if (q < m && fabs(x - px) + fabs(y - py) < 5 * ui_scale) continue;
-                int ax = MAX((int)floor(MIN(px, x) - R), 0), bx = MIN((int)ceil(MAX(px, x) + R), b.w - 1);
-                int ay = MAX((int)floor(MIN(py, y) - R), 0), by = MIN((int)ceil(MAX(py, y) + R), b.h - 1);
-                float dx = (float)(x - px), dy = (float)(y - py), len2 = dx * dx + dy * dy, inv = len2 > 0 ? 1 / len2 : 0;
-                for (int yy = ay; yy <= by; yy++) {
-                    u16 *g = map + (size_t)yy * (size_t)b.w;
-                    float fy = yy + 0.5f - (float)py;
-                    for (int xx = ax; xx <= bx; xx++) {
-                        float fx = xx + 0.5f - (float)px, t = CLAMP((fx * dx + fy * dy) * inv, 0.f, 1.f), ex = fx - t * dx, ey = fy - t * dy, d2 = ex * ex + ey * ey;
-                        if (d2 >= R2) continue;
-                        u16 near = (u16)(65535 - sqrtf(d2) * unit);
-                        if (near > g[xx]) g[xx] = near;
-                    }
+                if (MAX(x, px) > -R && MIN(x, px) < b.w + R && MAX(y, py) > -R && MIN(y, py) < b.h + R) {
+                    float *s = seg + 4 * j.segs++;
+                    s[0] = (float)px; s[1] = (float)py; s[2] = (float)x; s[3] = (float)y;
                 }
                 px = x; py = y;
             }
         }
     }
-    int pw;
-    u32 *px = ui_pixels(&pw), crb = k->c & 0xff00ff, cg = k->c & 0x00ff00;
-    double all = k->alpha * (k->c >> 24) / 255.0;
-    float light[1024];                                         /* by distance */
-    for (int i = 0; i < 1024; i++) {
-        double d = (65535 - i * 64 - 32) / (double)unit, off = d - k->at, a = CLAMP(k->line / 2 + 0.5 - fabs(off), 0, 1);
+    double unit = 65535 / R;
+    for (int i = 0; i < 1024; i++) {                           /* the light by distance */
+        double d = (65535 - i * 64 - 32) / unit, off = d - k->at, a = CLAMP(k->line / 2 + 0.5 - fabs(off), 0, 1);
         if (off > 0 && k->reach > 0) { double f = 1 - MIN(off / k->reach, 1); a = MAX(a, k->glow * f * f); }
         else if (k->at > 0) a = MAX(a, k->glow * 0.7 * (d / k->at) * (d / k->at));
-        light[i] = (float)a;
+        j.light[i] = (float)a;
     }
-    for (int y = 0; y < b.h; y++) {
-        const u16 *g = map + (size_t)y * (size_t)b.w;
-        u32 *p = px + (size_t)(b.y + y) * (size_t)pw + b.x;
-        for (int x = 0; x < b.w; x++) {
-            if (!g[x]) continue;
-            float a = light[g[x] >> 6];
-            if (a <= 0.004) continue;
-            double X = b.x + x + 0.5, Y = b.y + y + 0.5;
-            if (k->at > 0) {                                   /* only outside of the cells */
-                i32 in = viewer_label_at(cl, 0, (int)floor(v->oy + (Y - v->canvas.y) / z), (int)floor(v->ox + (X - v->canvas.x) / z));
-                bool own = false;
-                for (int i = 0; i < n; i++) own |= in == cs[i]->label;
-                if (own) continue;
-            }
-            if (k->near > 0) a *= (float)ui_smooth(1 - MIN(hypot(X - k->nx, Y - k->ny) / k->near, 1));
-            if (k->gap > 0 && fabs(X - k->gx) < 2 * k->gap && fabs(Y - k->gy) < 2 * k->gap) a *= (float)ui_smooth(CLAMP((hypot(X - k->gx, Y - k->gy) - k->gap) / (0.6 * k->gap), 0, 1));
-            u32 m = (u32)(CLAMP(a * all, 0, 1) * 256), w = 256 - m;
-            p[x] = ((crb * m + (p[x] & 0xff00ff) * w) >> 8 & 0xff00ff) | ((cg * m + (p[x] & 0x00ff00) * w) >> 8 & 0x00ff00);
-        }
-    }
-    mem_free(map);
+    j.map = NEW(u16, (size_t)b.w * (size_t)b.h);               /* how near the outline is: 0 = R or further */
+    j.px = ui_pixels(&j.pw);
+    if (j.segs) parallel_draw((b.h + CONTOUR_ROWS - 1) / CONTOUR_ROWS, contour_rows, &j);
+    mem_free(j.map);
+    mem_free(seg);
 }
 static void phase_place(const Viewer *v, const Contour *c, double *x, double *y) {
     double away = 9 * ui_scale;
@@ -382,6 +404,7 @@ static void glow_draw(const Viewer *v, const Outline *o, double alpha, double wi
     glow_level(v, o, alpha, wide, c, 1);
 }
 
+static double marks_since;                                    /* when the marks of this image came up */
 static i32 lit_mark(const i32 *l, int n) { for (int i = 0; i < n; i++) if (l[i] && l[i] == hovered) return l[i]; return 0; }
 bool cells_mark(Viewer *v, i32 label, i32 other, Color c, double alpha) {
     const Cells *cs = cells_of_view(v);
@@ -400,8 +423,11 @@ bool cells_mark(Viewer *v, i32 label, i32 other, Color c, double alpha) {
     int n = 0;
     for (int i = 0; i < 2; i++) if (both[i] && (q[n] = contour_of(v, both[i]))) n++;
     if (!n) return true;
-    Look k = { .at = CLAMP(4 * v->zoom, 2.2, 4.5) * ui_scale, .line = (1.15 + 0.35 * near) * ui_scale, .reach = CLAMP(9 * v->zoom, 5, 8.5) * ui_scale,
-               .glow = 0.34 + 0.2 * near, .alpha = alpha * (0.85 + 0.15 * near), .c = c };
+    /* seen at a glance, also on a whole field, where a cell is as small as a letter. When an image opens they breathe twice */
+    if (!marks_since) marks_since = now();
+    double t = ui_motion ? ui_since(marks_since + 0.4, 2.6) : 1, breath = t > 0 && t < 1 ? sin(t * 6.2831853) * sin(t * 6.2831853) : 0;
+    Look k = { .at = CLAMP(4 * v->zoom, 2.2, 4.5) * ui_scale, .line = (2.1 + 0.4 * near) * ui_scale, .reach = (CLAMP(14 * v->zoom, 8, 12) + 5 * breath) * ui_scale,
+               .glow = 0.55 + 0.15 * near + 0.25 * breath, .alpha = alpha, .c = c };
     for (int i = 0; i < n && phases && phases->visible && phases->opacity > 0; i++) {
         const Cell *x = cell_find(cs, q[i]->label);
         if (x && x->phase) { phase_place(v, q[i], &k.gx, &k.gy); k.gap = 7 * ui_scale; }
@@ -473,10 +499,70 @@ void cells_choose(Viewer *v, i32 label, bool go) {
     if (c && go) viewer_go_to(v, c->y0, c->x0, c->y1, c->x1);
     ui_refresh();
 }
+/* ---- from one cell to check to the next, in the order of their numbers ---- */
+static bool to_check(Viewer *v, const Cells *cs, i32 label) {
+    const Cell *c = cell_find(cs, label);
+    if (!c) return false;
+    for (int i = 0; i < v->layers.n; i++) {
+        const Layer *l = v->layers.v[i];
+        if (l->kind == LAYER_POINTS && l->symbol == SYM_SQUARE) {      /* two cells of one question count once */
+            for (int k = 0; k < l->points.n; k++) if (l->points.v[k].other == label && cell_find(cs, l->points.v[k].cell)) return false;
+            for (int k = 0; k < l->points.n; k++) if (l->points.v[k].cell == label) return true;
+        } else if (l->kind == LAYER_SHAPES && mark_of(l->name)) {
+            for (int k = 0; k < l->shapes.n; k++) {
+                const VShape *s = &l->shapes.v[k];
+                if (viewer_label_at(mask(v, CELLS, I32), 0, (int)((s->y0 + s->y1) / 2), (int)((s->x0 + s->x1) / 2)) == label) return true;
+            }
+        }
+    }
+    return false;
+}
+static int check_place(Viewer *v, i32 *next, int *at) {        /* how many there are; next: the one after the chosen cell; at: which one that is chosen, 0: none */
+    const Cells *cs = cells_of_view(v);
+    static i32 last;                                           /* goes on from there when no cell is chosen any more */
+    if (chosen) last = chosen;
+    i32 first = 0;
+    int n = 0;
+    *next = 0; *at = 0;
+    for (int i = 0; cs && i < cs->n; i++) {
+        i32 label = cs->v[i].label;
+        if (!to_check(v, cs, label)) continue;
+        n++;
+        if (!first) first = label;
+        if (!*next && label > last) *next = label;
+        if (label == chosen) *at = n;
+    }
+    if (!*next) *next = first;
+    return n;
+}
+int cells_to_check(Viewer *v) { i32 next; int at; return check_place(v, &next, &at); }
+void cells_check_next(Viewer *v) {
+    i32 next; int at;
+    if (!check_place(v, &next, &at)) return;
+    for (int i = 0; i < v->layers.n; i++) {                    /* hidden marks come back: they are asked for */
+        Layer *l = v->layers.v[i];
+        if (((l->kind == LAYER_POINTS && l->symbol == SYM_SQUARE) || (l->kind == LAYER_SHAPES && mark_of(l->name))) && !l->visible) { l->visible = true; l->wanted = -1; viewer_changed(v); }
+    }
+    cells_choose(v, next, false);
+    /* with what is around it: a tiny bud must not fill the view, and the next cell comes at the same size */
+    const Cell *c = cell_find(cells_of_view(v), next);
+    int pad = MAX((150 - MAX(c->y1 - c->y0, c->x1 - c->x0)) / 2, 0);
+    viewer_go_to(v, c->y0 - pad, c->x0 - pad, c->y1 + pad, c->x1 + pad);
+}
+void cells_check_button(Viewer *v, Rect r) {
+    i32 next; int at, n = check_place(v, &next, &at);
+    if (!n) return;
+    char t[48];
+    if (at) snprintf(t, sizeof t, "   %d of %d to check", at, n); else snprintf(t, sizeof t, "   %d to check", n);
+    if (ui_button(r, t, 0)) cells_check_next(v);
+    draw_ring(r.x + S(12), r.y + r.h / 2.0, 3.6 * ui_scale, 1.8 * ui_scale, CHECK_COLOR);
+    ui_tooltip(r, "Go to the next cell to check (key N).");
+}
 void cells_forget(void) {
     for (int i = 0; i < COUNT(light); i++) { outline_free(&light[i].o); memset(&light[i], 0, sizeof light[i]); }
     for (int i = 0; i < COUNT(flash); i++) { outline_free(&flash[i].o); flash[i].since = 0; }
     contours_free(); contours.cells = NULL;
+    marks_since = 0;
     chosen = asked = card_label = hovered = focus.label = 0; focus.a = 0;
     I.ok = false;
 }

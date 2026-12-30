@@ -27,6 +27,9 @@ const Cell *cell_find(const Cells *c, i32 label);
    cell cycle at the edge of their cells (SYM_TEXT). y, x: the pixel under the mouse. False: no cell there, draw it in another way */
 bool cells_mark(Viewer *v, i32 label, i32 other, Color c, double alpha);
 bool cells_phase(Viewer *v, i32 label, const char *phase, double alpha, Rect *place);
+void cells_check_button(Viewer *v, Rect r);                 /* "3 of 12 to check": how many there are, and a click (or N) goes to the next one */
+int cells_to_check(Viewer *v);
+void cells_check_next(Viewer *v);
 void cells_hover(i32 label);                               /* light this cell in this frame (a row of the list is under the mouse) */
 void cells_choose(Viewer *v, i32 label, bool go);          /* the chosen cell; go: the view glides to it. One soft pulse */
 i32 cells_chosen(void);

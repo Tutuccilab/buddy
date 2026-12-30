@@ -30,9 +30,11 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   picture go to the others; each is read when it is shown. A next step never waits for that.
 - With several images a row of small pictures below the view shows them all: a bar with one piece per step says how far each one is
   (red: it failed), with its number of cells below it. After the run a click opens that image; the wheel moves the row.
-- Cells worth a look (layer "check these buds") have a soft line around their outline; two cells that may belong together have one line
+- Cells worth a look (layer "check these buds") have a bright cyan line around their outline, the same colour
+  for every kind; two cells that may belong together have one line
   around both. The mouse on such a cell says in two short lines what it is and what to check; the reason with its numbers is in
-  `bud_flags.csv` and `cell_flags.csv`. The colours are light tints, so that they do not look like a channel.
+  `bud_flags.csv` and `cell_flags.csv`. The button "to check" below the image
+  says how many there are; a click or the key N goes to the next one.
 - With the move tool a click on a cell brings it to the front: the other cells step back into the dark and its number, phase and spots stay
   beside it. Esc or a click beside the cell shows all of them again; taking a brush does too.
 - The dots of the spots are small and a little see-through while the whole image is in view, and crisp once zoomed in. S, G2 and M stand
