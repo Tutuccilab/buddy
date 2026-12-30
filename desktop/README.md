@@ -32,6 +32,15 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   (red: it failed), with its number of cells below it. After the run a click opens that image; the wheel moves the row.
 - Boxes around cells ("check these buds") are cells worth a look. The mouse on a box says what it is, why, and what to do. Their colours
   are light tints, so that they do not look like a channel. The names in `bud_flags.csv` and `cell_flags.csv` are the same as before.
+- With the move tool a click on a cell brings it to the front: the other cells step back into the dark and its number, phase and spots stay
+  beside it. Esc or a click beside the cell shows all of them again; taking a brush does too.
+- The dots of the spots are small and a little see-through while the whole image is in view, and crisp once zoomed in. S, G2 and M are small
+  badges with a tint of their own.
+- The layer list has one row per channel, with its number of spots; a click folds out its layers (spots, filtered, raw). The buttons
+  above the list show or hide the spots, the filtered or the raw images of all channels. Both choices stay for the next images.
+- "Figure", below the image, saves the view as it is (also the 3D view) as a PNG of about 2000 pixels, with a scale bar and the names
+  of the shown channels in their colours; the boxes around cells to check are left out. Code: `src/figure.c`.
+- The log is one line with the newest message; a click opens it in place. It opens by itself when something fails or a file is left out.
 - Files of the input folder that cannot be used (damaged, or without a DIC image) are named in the log and in a message; the others are run.
 - Images open as maximum projections. Unticking "max projection" reads the z-stacks of the layers that are shown in the background;
   after that both are there and switching takes no time.

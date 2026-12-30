@@ -99,28 +99,47 @@ static void list_group_show(int g, bool on) {
     if (g < 0 || g >= 5) return;
     for (int k = 0; k < 2; k++) if (LIST_TO_TYPE[g][k] >= 0) { R.type_on[LIST_TO_TYPE[g][k]] = on; group_toggled(false, LIST_TO_TYPE[g][k], on); }
 }
-/* One button per fluorescence channel above the layer list: off hides every layer of that channel (raw, filtered, spots),
-   also in the images opened after this one. */
+/* the rows of the channels in the list: off hides every layer of that channel, also in the images opened after this one */
+static int channel_named(const char *name) { for (int i = 0; i < R.channels; i++) if (str_eq(R.channel[i].name, name)) return i; return -1; }
+static bool list_channel_shown(const char *name) { int c = channel_named(name); return c < 0 || R.channel[c].on; }
+static void list_channel_show(const char *name, bool on) {
+    int c = channel_named(name);
+    if (c < 0 && R.channels < COUNT(R.channel)) { c = R.channels++; snprintf(R.channel[c].name, sizeof R.channel[0].name, "%s", name); }
+    if (c < 0) return;
+    R.channel[c].on = on;
+    group_toggled(true, c, on);
+}
+/* What to see of all channels together, one button each above the list: their spots, the filtered and the raw images. */
 void review_channel_buttons(Rect *col) {
+    static const struct { const char *label, *tip; int type; } what[3] = {
+        { "spots", "Show or hide the spots of all channels", 3 }, { "filtered", "Show or hide the filtered images (background removed) of all channels", 2 },
+        { "raw", "Show or hide the raw images of all channels", 1 } };
     Viewer *v = A.viewer;
-    int n = 0, at[COUNT(R.channel)];
-    for (int c = 0; c < R.channels; c++) {
-        bool here = false;
-        for (int i = 0; i < v->layers.n && !here; i++) here = channel_index(v->layers.v[i]) == c;
-        if (here) at[n++] = c;
+    bool here[3] = {0};
+    int n = 0;
+    for (int k = 0; k < 3; k++) {
+        for (int i = 0; i < v->layers.n && !here[k]; i++) here[k] = channel_index(v->layers.v[i]) >= 0 && group_index(v->layers.v[i]) == what[k].type;
+        n += here[k];
     }
-    if (!n || A.panel != 2) return;
+    if (n < 2 || A.panel != 2) return;
     Rect row = cut_top(col, S(24));
     cut_top(col, S(6));
     int gap = S(4), w = (row.w - gap * (n - 1)) / n;
-    for (int k = 0; k < n; k++) {
-        int c = at[k];
+    for (int k = 0; k < 3; k++) {
+        if (!here[k]) continue;
         Rect b = cut_left(&row, w);
         cut_left(&row, gap);
-        ui_push_id("channel button", c);
-        if (ui_button(b, R.channel[c].name, R.channel[c].on ? UI_ON : 0)) { R.channel[c].on = !R.channel[c].on; group_toggled(true, c, R.channel[c].on); }
-        ui_tooltip(b, "Show or hide every layer of this channel. Off stays off for the next images.");
-        ui_pop_id();
+        int t = what[k].type;
+        if (ui_button(b, what[k].label, R.type_on[t] ? UI_ON : 0)) {
+            R.type_on[t] = !R.type_on[t];
+            group_toggled(false, t, R.type_on[t]);
+            /* switching on shows all of them, also those that were hidden one by one */
+            for (int i = 0; R.type_on[t] && i < v->layers.n; i++) {
+                Layer *l = v->layers.v[i];
+                if (group_index(l) == t && group_visible(l)) { l->visible = true; l->wanted = -1; }
+            }
+        }
+        ui_tooltip(b, what[k].tip);
     }
 }
 
@@ -1267,7 +1286,9 @@ static void cells_tab(Rect r) {
         cut_left(&item, S(4));
         snprintf(t, sizeof t, "%d", c->label);
         draw_text_in(cut_left(&item, numw - S(4)), t, FONT_NORMAL, T.text, ALIGN_LEFT);
-        draw_text_in(cut_left(&item, phw), c->phase ? c->phase : c->bud_area ? "bud" : "", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
+        Rect ph = cut_left(&item, phw);
+        if (c->phase) viewer_badge(ph.x + S(12), ph.y + ph.h / 2.0, c->phase, 1);
+        else draw_text_in(ph, c->bud_area ? "bud" : "", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
         for (int k = 0; k < nch; k++) {
             Rect n = cut_left(&item, cw);
             snprintf(t, sizeof t, "%d", c->spots[k]);
@@ -1361,6 +1382,7 @@ void review_result_browse(Rect *line) {
     draw_text_in(cut_right(line, w), t, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_RIGHT);
     cut_right(line, S(12));
 }
+const char *review_open_name(void) { return R.current >= 0 || R.showing || R.folder[0] ? R.stem : ""; }
 /* step 4 starts at the first image, or at the one the user went to; when that one is in view it is not read again */
 void review_check(void) {
     if (R.loading) { R.check = true; return; }
@@ -1387,6 +1409,7 @@ void review_panel(Rect r) {
     static const char *const tabs[] = { "Images", "Buds", "Cells" };
     viewer_undone = undone;
     if (A.sub[2] > 2) A.sub[2] = 0;
+    viewer_channel_shown = list_channel_shown; viewer_channel_show = list_channel_show;
     viewer_group_shown = list_group_shown; viewer_group_show = list_group_show;
     ui_tabs(cut_top(&r, S(28)), tabs, 3, &A.sub[2]);
     cut_top(&r, S(8));

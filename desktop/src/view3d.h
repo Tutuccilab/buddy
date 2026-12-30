@@ -19,4 +19,5 @@ void view3d_swing(bool on);
 void view3d_report(Buf *b);                                /* for --test-run: what draws it, how sharp it was while it moved */
 /* without a window: the flat view, turned; for tests/check_view3d.c */
 bool view3d_picture(Viewer *v, int w, int h, double yaw, double tilt, u32 *out, bool card, double *seconds);
+void view3d_draw_large(Viewer *v, u32 *px, int k);         /* the view as it is, k times as large as the canvas */
 #endif

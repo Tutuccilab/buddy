@@ -27,6 +27,8 @@ const Cell *cell_find(const Cells *c, i32 label);
 void cells_hover(i32 label);                               /* light this cell in this frame (a row of the list is under the mouse) */
 void cells_choose(Viewer *v, i32 label, bool go);          /* the chosen cell; go: the view glides to it. One soft pulse */
 i32 cells_chosen(void);
+void cells_dim(Viewer *v, Rect r);                          /* everything but the chosen cell steps back, as far as the focus is there */
+void cells_outline_chosen(Viewer *v);                        /* its line of light once more, for a picture of the view */
 void cells_forget(void);                                   /* another image */
 void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x);     /* drawn over the layers; beside: with the card; y, x: the pixel under the mouse */
 /* the same over the 3D view: at(x, y, level) gives the place in the window, level 0 = the floor, 1 = the upper edge of the walls */

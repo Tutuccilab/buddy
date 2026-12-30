@@ -4,6 +4,7 @@
 #include <math.h>
 #include <time.h>
 #include "app.h"
+#include "figure.h"
 #include "cells.h"
 #include "intro.h"
 #include "view3d.h"
@@ -381,6 +382,7 @@ static void open_folder_picked(const char *path, void *ctx) { (void)ctx; review_
 
 static void frame(void) {
     models_watch();
+    figure_before_frame(A.viewer);
     ui_begin(pixels, win_w, win_h);
     Rect win = rect(0, 0, win_w, win_h);
     ui_block(dialog_open());                /* the four parts below cover the whole window; the canvas still holds the last picture, see viewer.c */

@@ -12,6 +12,7 @@
 #include "gl3d.h"
 #include "stage.h"
 #include "view3d.h"
+#include "figure.h"
 
 #define PI 3.14159265358979
 enum { VOLUMES = 16, COARSE_SIDE = 1400 };
@@ -745,21 +746,30 @@ static void frame_draw(const Viewer *v, const Cam *c) {
     }
 }
 static bool inside(const Cam *c, double x, double y) { return x >= c->x0 && x <= c->x1 && y >= c->y0 && y <= c->y1; }
+static void corners(const Cam *c, double x0, double y0, double x1, double y1, double z, double width, Color e) {
+    double len = MIN(x1 - x0, y1 - y0) * 0.24;
+    for (int q = 0; q < 4; q++) {
+        double x = q & 1 ? x1 : x0, y = q & 2 ? y1 : y0;
+        edge_line(c, x, y, z, x + (q & 1 ? -len : len), y, z, width, e);
+        edge_line(c, x, y, z, x, y + (q & 2 ? -len : len), z, width, e);
+    }
+}
 /* links, boxes and phases have no depth: the lines lie on the floor, with the picture of the cells, the letters stand on the walls */
+static bool no_boxes;                                       /* a figure goes without the boxes around cells to check */
 static const char *flat_marks(Viewer *v, const Cam *c, bool hover) {
     const char *tip = NULL;
     double thin = MAX(1.5 * ui_scale, 1), z = 0;
     int mx = ui_mouse_x(), my = ui_mouse_y();
     for (int i = 0; i < v->layers.n; i++) {
         Layer *l = v->layers.v[i];
-        if (!l->visible || l->opacity <= 0) continue;
+        if (!l->visible || l->opacity <= 0 || (no_boxes && l->kind == LAYER_POINTS && l->symbol == SYM_SQUARE)) continue;
         if (l->kind == LAYER_SHAPES) for (int k = 0; k < l->shapes.n; k++) {
             const VShape *s = &l->shapes.v[k];
             double x0 = s->x0 + 0.5, y0 = s->y0 + 0.5, x1 = s->x1 + 0.5, y1 = s->y1 + 0.5, width = MIN(MAX(s->width * v->zoom * 0.6, thin), 4 * ui_scale);
             Color e = color_alpha(s->edge, l->opacity);
             if (!inside(c, x0, y0) || !inside(c, x1, y1)) continue;
             if (s->kind == SHAPE_LINE) edge_line(c, x0, y0, z, x1, y1, z, width, e);
-            else if (s->kind == SHAPE_BOX) { edge_line(c, x0, y0, z, x1, y0, z, width, e); edge_line(c, x1, y0, z, x1, y1, z, width, e); edge_line(c, x1, y1, z, x0, y1, z, width, e); edge_line(c, x0, y1, z, x0, y0, z, width, e); }
+            else if (s->kind == SHAPE_BOX) corners(c, x0, y0, x1, y1, z, thin, e);
             else for (int q = 0; q < 32; q++) {
                 double a = q * PI / 16, b = (q + 1) * PI / 16, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
                 edge_line(c, cx + rx * cos(a), cy + ry * sin(a), z, cx + rx * cos(b), cy + ry * sin(b), z, width, (e >> 24) ? e : color_alpha(s->face, l->opacity));
@@ -772,32 +782,16 @@ static const char *flat_marks(Viewer *v, const Cam *c, bool hover) {
             place(c, x, y, l->symbol == SYM_TEXT ? c->top : 0, &sx, &sy, NULL);
             bool under = false;
             if (l->symbol == SYM_SQUARE) {
-                edge_line(c, x - h, y - h, z, x + h, y - h, z, 2 * ui_scale, e); edge_line(c, x + h, y - h, z, x + h, y + h, z, 2 * ui_scale, e);
-                edge_line(c, x + h, y + h, z, x - h, y + h, z, 2 * ui_scale, e); edge_line(c, x - h, y + h, z, x - h, y - h, z, 2 * ui_scale, e);
+                corners(c, x - h, y - h, x + h, y + h, z, 1.8 * ui_scale, e);
                 under = hypot(mx - sx, my - sy) < h * v->zoom * 0.5;
             } else if (l->symbol == SYM_TEXT && p->text) {
-                int tw = text_width(p->text, FONT_SMALL | FONT_BOLD), th = line_height(FONT_SMALL);
-                viewer_text((int)(sx - tw / 2.0), (int)(sy - th / 2.0), p->text, e);
-                under = fabs(mx - sx) <= tw / 2.0 + 3 && fabs(my - sy) <= th / 2.0 + 2;
+                Rect b = viewer_badge(sx, sy, p->text, l->opacity);
+                under = mx >= b.x - 2 && mx < b.x + b.w + 2 && my >= b.y - 2 && my < b.y + b.h + 2;
             } else draw_ring(sx, sy, MAX(h * v->zoom, 4 * ui_scale), thin, e);
             if (hover && under && p->tip) tip = p->tip;
         }
     }
     return tip;
-}
-static void scale_bar(const Viewer *v, Rect r) {
-    if (v->voxel_xy <= 0) return;
-    static const double steps[] = { 0.5, 1, 2, 5, 10, 20, 50 };
-    double um = v->voxel_xy / 1000, len = 0;               /* per pixel of the image */
-    int k = 0;
-    while (k < COUNT(steps) - 1 && steps[k + 1] / um * v->zoom < r.w * 0.2) k++;
-    len = steps[k] / um * v->zoom;
-    int x = r.x + S(16), y = r.y + r.h - S(18);
-    draw_line(x, y + ui_scale, x + len, y + ui_scale, 3.4 * ui_scale, 0x90000000);
-    draw_line(x, y, x + len, y, 2 * ui_scale, 0xffe8eaee);
-    char t[80];
-    snprintf(t, sizeof t, V.height > 1.01 ? "%g \xc2\xb5m   height \xc3\x97%.1f" : "%g \xc2\xb5m", steps[k], V.height);
-    viewer_text(x, y - S(17), t, 0xffe8eaee);
 }
 static void hint(Rect r) {
     double t = now() - V.hint_since;
@@ -1006,7 +1000,9 @@ bool view3d_canvas(Viewer *v, Rect r) {
     }
     if (was_down && !V.dragging && !V.panning && !V.moved && hover) { int x, y; cells_choose(v, cell_under(v, &cam, &x, &y), false); }
     cells_canvas_3d(v, r, free_hand && cell, !tip, py0, px0, place_level);
-    scale_bar(v, r);
+    char height[40] = "";
+    if (V.height > 1.01) snprintf(height, sizeof height, "   height \xc3\x97%.1f", V.height);
+    figure_scale_bar(v, r, height);
     hint(r);
     clip_pop();
     if (hover) ui_cursor(V.panning || V.dragging ? CUR_MOVE : CUR_ARROW);
@@ -1015,6 +1011,26 @@ bool view3d_canvas(Viewer *v, Rect r) {
     return true;
 }
 
+/* the same view once more, k times as large, in px: for a figure */
+void view3d_draw_large(Viewer *v, u32 *px, int k) {
+    Rect was = v->canvas, r = rect(0, 0, was.w * k, was.h * k);
+    Cam seen = cam;
+    double zoom = v->zoom, scale = ui_scale;
+    v->zoom *= k; ui_scale *= k; v->canvas = r;
+    StackLook look[SCENE_CHANNELS];
+    int n = stacks_and_floor(v, look);
+    cam = camera(v, r, V.yaw + swing_now(), V.tilt);
+    Scene s = scene_of(v, &cam, r.w, r.h, look, n);
+    scene_draw(&s, 1, px);
+    draw_target(px, r.w, r.h);
+    frame_draw(v, &cam);
+    balls_draw(v, &cam, r, false);
+    no_boxes = true;
+    flat_marks(v, &cam, false);
+    no_boxes = false;
+    cam = seen;
+    v->zoom = zoom; ui_scale = scale; v->canvas = was;
+}
 /* ================================================================================== the controls */
 bool view3d_open(void) { return V.in && !V.since; }
 void view3d_swing(bool on) {

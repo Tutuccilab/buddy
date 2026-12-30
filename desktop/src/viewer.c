@@ -11,6 +11,7 @@
 #include "cells.h"
 #include "json.h"
 #include "view3d.h"
+#include "figure.h"
 
 const char *const viewer_colormaps[] = { "gray", "red", "green", "blue", "magenta", "cyan", "yellow", "gold", "lime", "orange" };
 const int viewer_colormap_count = COUNT(viewer_colormaps);
@@ -714,12 +715,17 @@ static double ring_cover(double d, double radius, double width) {
     double out = radius + width / 2, in = radius - width / 2, c = CLAMP(out - d + 0.5, 0, 1);
     return in > 0 ? c - CLAMP(in - d + 0.5, 0, 1) : c;
 }
+/* A dot: seen from afar small and a little see-through, so that thousands of them do not hide the cells; crisp once zoomed in. */
+static double dot_radius(double half) { return CLAMP(half * 0.32, 1.15 * ui_scale, 3.5 * ui_scale); }
+static double dot_near(double half) { return ui_smooth(CLAMP((half / ui_scale - 2.5) / 6, 0, 1)); }
+static double dot_strength(double half) { return 0.66 + 0.34 * dot_near(half); }
+static double dot_rim(double half) { return 0.2 + 0.25 * dot_near(half); }
 static void stamp_make(StampJob *j, double half) {
     double thin = MAX(1.5 * ui_scale, 1.0);
     const Layer *l = j->l;
     for (int s = 0; s < STAMP_SIZES; s++) {
         double h = half * s / (STAMP_SIZES - 1), rad, ring;
-        if (l->symbol == SYM_DOT) { rad = CLAMP(h * 0.32, 1.35 * ui_scale, 3.5 * ui_scale); ring = 0; }
+        if (l->symbol == SYM_DOT) { rad = dot_radius(h); ring = 0; }
         else {
             rad = l->symbol == SYM_RING ? MAX(h, 4.5 * ui_scale) : CLAMP(h, 4 * ui_scale, 11 * ui_scale);
             ring = l->symbol == SYM_RING ? MAX(thin, rad * 0.22) : MAX(1.3 * ui_scale, 1);
@@ -788,6 +794,34 @@ static double ring_strength(const Viewer *v, const Layer *l) {
     double half = l->points.v[0].size * v->zoom / 2;
     return ui_smooth(CLAMP((half - 8 * ui_scale) / (5 * ui_scale), 0, 1));
 }
+/* The corners of a box, as the focus frame of a camera: they say where to look and leave the cell itself free.
+   near 0..1: the mouse is on it, the corners reach for each other */
+void viewer_corners(double x0, double y0, double x1, double y1, Color c, double near) {
+    double side = MIN(x1 - x0, y1 - y0), len = CLAMP(side * 0.2, 4 * ui_scale, 13 * ui_scale), width = MAX((1.5 + 0.5 * near) * ui_scale, 1.2), out = 2 * ui_scale;
+    len = MIN(len + side * 0.08 * near, side / 2);
+    x0 -= out; y0 -= out; x1 += out; y1 += out;
+    for (int pass = 0; pass < 2; pass++) {
+        double w = pass ? width : width + 1.6 * ui_scale, e = w / 2;
+        Color k = pass ? c : color_alpha(0xff000000, (c >> 24) / 255.0 * 0.4);
+        for (int q = 0; q < 4; q++) {
+            double x = q & 1 ? x1 : x0, y = q & 2 ? y1 : y0, dx = q & 1 ? -1 : 1, dy = q & 2 ? -1 : 1;
+            /* the second leg starts beside the first: where both lie a see-through colour would be twice as strong */
+            draw_line(x - dx * e, y, x + dx * len, y, w, k);
+            draw_line(x, y + dy * e, x, y + dy * len, w, k);
+        }
+    }
+}
+/* the phase of a cell in a small round badge of its own tint */
+Color viewer_phase_color(const char *phase) { return str_eq(phase, "S") ? 0xff86dcc8 : str_eq(phase, "G2") ? 0xffc6b0f7 : str_eq(phase, "M") ? 0xfff7b491 : 0xffc9ced6; }
+Rect viewer_badge(double x, double y, const char *phase, double alpha) {
+    int h = S(15), w = MAX(h, text_width(phase, FONT_SMALL | FONT_BOLD) + S(8));
+    Rect b = rect((int)floor(x - w / 2.0 + 0.5), (int)floor(y - h / 2.0 + 0.5), w, h);
+    int e = MAX(S(1), 1);
+    draw_round(rect(b.x - e, b.y - e, b.w + 2 * e, b.h + 2 * e), h / 2 + e, color_alpha(0xff000000, alpha * 0.4));
+    draw_round(b, h / 2, color_alpha(viewer_phase_color(phase), alpha));
+    draw_text_in(b, phase, FONT_SMALL | FONT_BOLD, color_alpha(0xff20242b, alpha), ALIGN_CENTER);
+    return b;
+}
 void viewer_text(int x, int y, const char *s, Color c) { text_outlined(x, y, s, FONT_SMALL | FONT_BOLD, c); }
 static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh) {
     if (l->points.n < 400 || (l->symbol != SYM_DOT && l->symbol != SYM_DISC && l->symbol != SYM_RING) || l->points.v[0].tip) return false;
@@ -795,7 +829,7 @@ static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh)
     for (int k = 1; k < l->points.n; k++) if (l->points.v[k].size != size) return false;
     double half = size * v->zoom / 2;
     if (l->symbol == SYM_RING && half > 40 * ui_scale) return false;
-    StampJob j = { .v = v, .l = l, .cl = clip_now(), .by_z = by_z, .fresh = fresh, .rim = l->symbol == SYM_DOT ? 0.45 : 0.3, .strength = ring_strength(v, l), .bands = MIN(cpu_count(), 16) };
+    StampJob j = { .v = v, .l = l, .cl = clip_now(), .by_z = by_z, .fresh = fresh, .rim = l->symbol == SYM_DOT ? dot_rim(half) : 0.3, .strength = ring_strength(v, l) * (l->symbol == SYM_DOT ? dot_strength(half) : 1), .bands = MIN(cpu_count(), 16) };
     j.px = ui_pixels(&j.pw);
     if (j.cl.w <= 0 || j.cl.h <= 0) return true;
     stamp_make(&j, half);
@@ -803,7 +837,29 @@ static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh)
     for (int s = 0; s < STAMP_SIZES; s++) for (int q = 0; q < 16; q++) mem_free(j.stamp[s][q].dark);
     return true;
 }
+/* the layers with a picture, in the part cl of the canvas r */
+static void draw_picture(Viewer *v, Rect r, Rect cl) {
+    composite(v);
+    int level = v->zoom <= 0.125 ? 3 : v->zoom <= 0.25 ? 2 : v->zoom <= 0.5 ? 1 : 0;
+    if (level && v->mips_old) make_mips(v);
+    BlitJob j = { .v = v, .r = cl, .src = level ? v->mip[level - 1] : v->comp };
+    j.sw = v->comp_w; j.sh = v->comp_h;
+    for (int m = 0; m < level; m++) { j.sw = MAX(j.sw / 2, 1); j.sh = MAX(j.sh / 2, 1); }
+    double k = 1.0 / (1 << level);
+    j.zoom = v->zoom / k;
+    j.ox = (v->ox + (cl.x - r.x) / v->zoom) * k; j.oy = (v->oy + (cl.y - r.y) / v->zoom) * k;
+    j.xmap = malloc(sizeof(int) * (size_t)cl.w);
+    j.px = ui_pixels(&j.pw);
+    if (j.xmap && j.px) {
+        for (int x = 0; x < cl.w; x++) { int sx = (int)floor(j.ox + (x + 0.5) / j.zoom); j.xmap[x] = sx < 0 || sx >= j.sw ? -1 : sx; }
+        j.rows = MAX(cl.h / (cpu_count() * 2) + 1, 32);
+        parallel_draw((cl.h + j.rows - 1) / j.rows, blit_rows, &j);
+    }
+    free(j.xmap);
+}
+static bool for_figure;                                    /* boxes around cells to check are notes for the one who corrects: not in a figure */
 static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
+    static const char *box_was;                              /* the box under the mouse in the last picture; only compared */
     const char *box = NULL;
     double box_size = 0;
     const char *tip = NULL;
@@ -815,6 +871,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
         if (l->kind == LAYER_SHAPES) {
             for (int k = 0; k < l->shapes.n; k++) {
                 VShape *s = &l->shapes.v[k];
+                if (for_figure && s->kind == SHAPE_BOX) continue;
                 double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
                 if (MAX(x0, x1) < r.x - 50 || MIN(x0, x1) > r.x + r.w + 50 || MAX(y0, y1) < r.y - 50 || MIN(y0, y1) > r.y + r.h + 50) continue;
                 double width = MAX(s->width * v->zoom, thin);
@@ -824,9 +881,10 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 if (s->kind == SHAPE_LINE) { x1 = x0 + (x1 - x0) * g; y1 = y0 + (y1 - y0) * g; }
                 if (s->kind == SHAPE_LINE) draw_line(x0, y0, x1, y1, width, edge);
                 else if (s->kind == SHAPE_ELLIPSE) draw_ellipse((x0 + x1) / 2, (y0 + y1) / 2, fabs(x1 - x0) / 2, fabs(y1 - y0) / 2, width, edge, face);
-                else draw_box(MIN(x0, x1), MIN(y0, y1), MAX(x0, x1), MAX(y0, y1), width, edge);
+                else viewer_corners(MIN(x0, x1), MIN(y0, y1), MAX(x0, x1), MAX(y0, y1), edge, 0);
             }
         } else if (l->kind == LAYER_POINTS) {
+            if (for_figure && l->symbol == SYM_SQUARE) continue;
             bool by_z = l->has_z && !v->max_proj && v->nz > 1, fresh = ui_since(l->born, 0.95) < 1;
             double strength = ring_strength(v, l);
             if (strength <= 0) continue;
@@ -855,15 +913,13 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 bool inside = false;
                 switch (l->symbol) {
                 case SYM_SQUARE:
-                    draw_box(x - half, y - half, x + half, y + half, MAX(2.5 * ui_scale, 2) + 2 * ui_scale, color_alpha(0xff000000, alpha * 0.45));
-                    draw_box(x - half, y - half, x + half, y + half, MAX(2.5 * ui_scale, 2), c);
+                    viewer_corners(x - half, y - half, x + half, y + half, c, p->tip && hover ? ui_ease(ui_id(l->name) ^ (Id)(k + 1) * 2654435761u, p->tip == box_was, 0.14) : 0);
                     inside = fabs(mx - x) <= half + 2 && fabs(my - y) <= half + 2;
                     break;
                 case SYM_TEXT:
                     if (p->text) {
-                        int tw = text_width(p->text, FONT_SMALL | FONT_BOLD), th = line_height(FONT_SMALL);
-                        text_outlined((int)(x - tw / 2.0), (int)(y - th / 2.0), p->text, FONT_SMALL | FONT_BOLD, c);
-                        inside = fabs(mx - x) <= tw / 2.0 + 3 && fabs(my - y) <= th / 2.0 + 2;
+                        Rect b = viewer_badge(x, y, p->text, alpha);
+                        inside = mx >= b.x - 2 && mx < b.x + b.w + 2 && my >= b.y - 2 && my < b.y + b.h + 2;
                     }
                     break;
                 case SYM_CROSS: {
@@ -878,9 +934,9 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 }
                 case SYM_DOT: {
                     /* a small dot with a dark rim: reads on bright signal and stays out of the way */
-                    double rad = CLAMP(half * 0.32, 1.35 * ui_scale, 3.5 * ui_scale);
-                    draw_disc(x, y, rad + 0.8 * ui_scale, color_alpha(0xff000000, alpha * 0.45));
-                    draw_disc(x, y, rad, c);
+                    double rad = dot_radius(half), full = p->size * v->zoom / 2;
+                    draw_disc(x, y, rad + 0.8 * ui_scale, color_alpha(0xff000000, alpha * dot_strength(full) * dot_rim(full)));
+                    draw_disc(x, y, rad, color_alpha(c, dot_strength(full)));
                     inside = hypot(mx - x, my - y) <= rad + 3;
                     break;
                 }
@@ -900,8 +956,31 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
             }
         }
     }
+    if (box != box_was) { box_was = box; ui_moving(); }
     if (box && tip) { static char both[1200]; snprintf(both, sizeof both, "%s\n\n%s", box, tip); return both; }
     return box ? box : tip;
+}
+
+/* The part of the canvas that shows the image, drawn again k times as large in px (w x h, black before), for figure.c. */
+Rect viewer_image_part(const Viewer *v) {
+    Rect c = v->canvas;
+    int x0 = MAX((int)ceil(sx_of(v, 0)), c.x), y0 = MAX((int)ceil(sy_of(v, 0)), c.y);
+    int x1 = MIN((int)floor(sx_of(v, v->w)), c.x + c.w), y1 = MIN((int)floor(sy_of(v, v->h)), c.y + c.h);
+    return rect(x0, y0, MAX(x1 - x0, 0), MAX(y1 - y0, 0));
+}
+void viewer_draw_large(Viewer *v, u32 *px, Rect part, int k) {
+    Rect was = v->canvas, r = rect(0, 0, part.w * k, part.h * k);
+    double ox = v->ox, oy = v->oy, zoom = v->zoom, scale = ui_scale;
+    v->ox += (part.x - was.x) / zoom; v->oy += (part.y - was.y) / zoom;
+    v->zoom *= k; ui_scale *= k; v->canvas = r;
+    draw_target(px, r.w, r.h);
+    draw_picture(v, r, r);
+    for_figure = true;
+    draw_overlays(v, r, false);
+    for_figure = false;
+    cells_dim(v, r);
+    cells_outline_chosen(v);
+    v->ox = ox; v->oy = oy; v->zoom = zoom; v->canvas = was; ui_scale = scale;
 }
 
 static bool can_edit(const Viewer *v) {
@@ -1163,23 +1242,7 @@ void viewer_canvas(Viewer *v, Rect r) {
     clip_push(r);
     Rect cl = clip_now();
     if (v->w > 0 && v->h > 0 && cl.w > 0 && cl.h > 0) {
-        composite(v);
-        int level = v->zoom <= 0.125 ? 3 : v->zoom <= 0.25 ? 2 : v->zoom <= 0.5 ? 1 : 0;
-        if (level && v->mips_old) make_mips(v);
-        BlitJob j = { .v = v, .r = cl, .src = level ? v->mip[level - 1] : v->comp };
-        j.sw = v->comp_w; j.sh = v->comp_h;
-        for (int m = 0; m < level; m++) { j.sw = MAX(j.sw / 2, 1); j.sh = MAX(j.sh / 2, 1); }
-        double k = 1.0 / (1 << level);
-        j.zoom = v->zoom / k;
-        j.ox = (v->ox + (cl.x - r.x) / v->zoom) * k; j.oy = (v->oy + (cl.y - r.y) / v->zoom) * k;
-        j.xmap = malloc(sizeof(int) * (size_t)cl.w);
-        j.px = ui_pixels(&j.pw);
-        if (j.xmap && j.px) {
-            for (int x = 0; x < cl.w; x++) { int sx = (int)floor(j.ox + (x + 0.5) / j.zoom); j.xmap[x] = sx < 0 || sx >= j.sw ? -1 : sx; }
-            j.rows = MAX(cl.h / (cpu_count() * 2) + 1, 32);
-            parallel_draw((cl.h + j.rows - 1) / j.rows, blit_rows, &j);
-        }
-        free(j.xmap);
+        draw_picture(v, r, cl);
         /* a thin frame around the image, so its edge shows on the black canvas */
         draw_box(floor(sx_of(v, 0)) - 0.5, floor(sy_of(v, 0)) - 0.5, ceil(sx_of(v, v->w)) + 0.5, ceil(sy_of(v, v->h)) + 0.5, 1, 0xff30333a);
     } else if (viewer_empty && viewer_empty(r)) {
@@ -1256,6 +1319,8 @@ void viewer_canvas(Viewer *v, Rect r) {
 void viewer_dims(Viewer *v, Rect r) {
     bool stack = v->nz > 1;
     view3d_button(v, cut_right(&r, S(46)));
+    cut_right(&r, S(6));
+    figure_button(v, cut_right(&r, S(62)));
     cut_right(&r, S(10));
     if (v->three) { view3d_controls(v, r); return; }
     Rect box = cut_right(&r, S(138));
@@ -1290,8 +1355,8 @@ static void kind_icon(Rect r, const Layer *l) {
         draw_disc(cx + s * 0.45, cy + s * 0.35, s * 0.55, b);
     } else if (l->kind == LAYER_POINTS) {
         Color c = l->points.n ? l->points.v[0].color : 0xffffffff;
-        if (l->symbol == SYM_SQUARE) draw_box(cx - s + 1, cy - s + 1, cx + s - 1, cy + s - 1, 1.5 * ui_scale, c);
-        else if (l->symbol == SYM_TEXT) draw_text_in(r, "S", FONT_NORMAL | FONT_BOLD, 0xffffffff, ALIGN_CENTER);
+        if (l->symbol == SYM_SQUARE) viewer_corners(cx - s + 2, cy - s + 2, cx + s - 2, cy + s - 2, c, 0);
+        else if (l->symbol == SYM_TEXT) viewer_badge(cx, cy, "S", 1);
         else if (l->symbol == SYM_DOT) draw_disc(cx, cy, s * 0.38, c);
         else draw_ring(cx, cy, s * 0.7, 1.5 * ui_scale, c);
     } else {
@@ -1308,8 +1373,22 @@ static const struct { const char *title, *a, *b; } LIST_GROUPS[] = {
     { "Raw channels", "raw", NULL }, { "Images", "images", NULL }, { "Other", NULL, NULL } };
 bool (*viewer_group_shown)(int list_group);
 void (*viewer_group_show)(int list_group, bool on);
+bool (*viewer_channel_shown)(const char *channel);
+void (*viewer_channel_show)(const char *channel, bool on);
 static bool list_folded[COUNT(LIST_GROUPS)] = { false, false, false, true, false, false };
+/* a spot channel (raw, filtered, spots) has one row of its own, which folds out to its layers */
+typedef struct { char name[48]; bool open; } ListChannel;
+static ListChannel list_channels[24];
+static int list_channel_count;
+static int list_channel(const Layer *l) {
+    if (!*l->channel || (str_eq(l->channel, "DAPI") && !str_eq(l->group, "raw") && !str_eq(l->group, "filtered")) || (l->kind != LAYER_IMAGE && l->kind != LAYER_POINTS && !(l->kind == LAYER_LABELS && str_eq(l->group, "spots")))) return -1;
+    for (int i = 0; i < list_channel_count; i++) if (str_eq(list_channels[i].name, l->channel)) return i;
+    if (list_channel_count == COUNT(list_channels)) return -1;
+    snprintf(list_channels[list_channel_count].name, sizeof list_channels[0].name, "%s", l->channel);
+    return list_channel_count++;
+}
 static int list_group(const Layer *l) {
+    if (list_channel(l) >= 0) return -1;
     for (int g = 0; g < COUNT(LIST_GROUPS) - 1; g++)
         if (str_eq(l->group, LIST_GROUPS[g].a) || (LIST_GROUPS[g].b && str_eq(l->group, LIST_GROUPS[g].b))) return g;
     return COUNT(LIST_GROUPS) - 1;
@@ -1335,13 +1414,89 @@ static void layer_row(Viewer *v, Rect *col, int i, int indent) {
     if (about || text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, about ? about : l->name);
     mem_free(about);
 }
+/* a small arrow: down when open, right when folded */
+void viewer_fold_arrow(double x, double y, Id id, bool folded) {
+    double k = 3.5 * ui_scale, turn = -1.5707963 * ui_ease(id, folded, 0.16), co = cos(turn), si = sin(turn);
+    double px[3] = { -k, 0, k }, py[3] = { -k / 2, k / 2, -k / 2 }, qx[3], qy[3];
+    for (int i = 0; i < 3; i++) { qx[i] = x + px[i] * co - py[i] * si; qy[i] = y + px[i] * si + py[i] * co; }
+    for (int i = 0; i < 2; i++) draw_line(qx[i], qy[i], qx[i + 1], qy[i + 1], 1.5 * ui_scale, T.text_dim);
+}
+static void thousands(char *out, int cap, int n) {
+    if (n >= 1000) snprintf(out, (size_t)cap, "%d,%03d", n / 1000, n % 1000); else snprintf(out, (size_t)cap, "%d", n);
+}
+/* one channel: shown or not, its colour, its name, its number of spots; a click folds its layers out below it */
+static void channel_row(Viewer *v, Rect *col, int c) {
+    ListChannel *lc = &list_channels[c];
+    int count = 0, shown = 0, spots = -1;
+    double lit = 0;
+    const Layer *image = NULL;
+    bool dots = false;
+    for (int i = 0; i < v->layers.n; i++) {
+        const Layer *l = v->layers.v[i];
+        if (list_channel(l) != c) continue;
+        count++; shown += l->visible;
+        lit = MAX(lit, l->lit);
+        if (l->kind == LAYER_IMAGE && (!image || l->visible)) image = l;
+        /* the single spots, not the clusters they were found in */
+        if (l->kind == LAYER_POINTS && l->symbol != SYM_CROSS && (!dots || l->symbol == SYM_DOT)) { spots = l->points.n; dots |= l->symbol == SYM_DOT; }
+    }
+    if (!count) return;
+    Rect head = cut_top(col, S(28));
+    ui_push_id("list channel", c);
+    Rect box = rect(head.x + S(4), head.y, S(22), head.h), title = rect(head.x + S(26), head.y, head.w - S(26), head.h);
+    draw_round(rect(head.x, head.y + S(1), head.w, head.h - S(2)), S(3), T.panel_alt);
+    double fresh = 1 - ui_smooth(ui_since(lit, 1.4));
+    if (fresh > 0) draw_round(rect(head.x, head.y + S(1), head.w, head.h - S(2)), S(3), color_alpha(T.accent, 0.45 * fresh));
+    bool on = shown > 0 && (!viewer_channel_shown || viewer_channel_shown(lc->name));
+    if (ui_check(box, "##channel visible", &on, 0)) {
+        if (viewer_channel_show) viewer_channel_show(lc->name, on);
+        int left = 0;
+        for (int i = 0; i < v->layers.n; i++) if (list_channel(v->layers.v[i]) == c) {
+            Layer *l = v->layers.v[i];
+            if (!viewer_channel_show) { l->visible = on; l->wanted = -1; }
+            left += l->visible;
+        }
+        /* ticked while each of its layers was hidden by itself: the one on top comes back */
+        for (int i = v->layers.n - 1; on && !left && i >= 0; i--) if (list_channel(v->layers.v[i]) == c) { v->layers.v[i]->visible = true; v->layers.v[i]->wanted = -1; left = 1; }
+        viewer_changed(v);
+    }
+    ui_tooltip(box, "Show or hide everything of this channel. Off stays off for the next images.");
+    if (ui_selectable(title, "fold", false)) lc->open = !lc->open;
+    viewer_fold_arrow(title.x + S(8), title.y + title.h / 2.0, ui_id("arrow"), !lc->open);
+    ui_pop_id();
+    Color tint = image ? cmap_colors[image->cmap] : 0xffffffff;
+    draw_disc(title.x + S(26), title.y + title.h / 2.0, 5 * ui_scale, color_alpha(color_mix(0xff000000, tint, 0.9), on ? 1 : 0.35));
+    char t[48] = "", n[24];
+    if (spots >= 0) { thousands(n, sizeof n, spots); snprintf(t, sizeof t, "%s spot%s", n, spots == 1 ? "" : "s"); }
+    else if (count > 1) snprintf(t, sizeof t, "%d of %d", shown, count);
+    int tw = text_width(t, FONT_SMALL);
+    draw_text_in(rect(title.x, title.y, title.w - S(8), title.h), t, FONT_SMALL, T.text_off, ALIGN_RIGHT);
+    draw_text_in(rect(title.x + S(38), title.y, title.w - S(38) - tw - S(14), title.h), lc->name, FONT_NORMAL | FONT_BOLD, on ? T.text : T.text_off, ALIGN_LEFT);
+    /* the selected layer stays in sight even when its channel is folded */
+    for (int i = v->layers.n - 1; i >= 0; i--) if (list_channel(v->layers.v[i]) == c && (lc->open || v->layers.v[i] == v->selected)) layer_row(v, col, i, S(12));
+    cut_top(col, S(2));
+}
 void viewer_layer_list(Viewer *v, Rect r) {
     draw_round(r, S(4), T.field);
     Rect col = ui_scroll_begin("layer list", rect_inset(r, S(3)));
     if (!v->layers.n) draw_text_in(cut_top(&col, S(36)), "  no layers", FONT_NORMAL, T.text_off, ALIGN_LEFT);
     int count[COUNT(LIST_GROUPS)] = {0}, shown[COUNT(LIST_GROUPS)] = {0}, groups = 0;
-    for (int i = 0; i < v->layers.n; i++) { int g = list_group(v->layers.v[i]); if (!count[g]++) groups++; shown[g] += v->layers.v[i]->visible; }
+    bool channel[COUNT(list_channels)] = {0};
+    for (int i = 0; i < v->layers.n; i++) {
+        int g = list_group(v->layers.v[i]);
+        if (g < 0) { channel[list_channel(v->layers.v[i])] = true; continue; }
+        if (!count[g]++) groups++;
+        shown[g] += v->layers.v[i]->visible;
+    }
+    for (int c = 0; c < list_channel_count; c++) groups += channel[c];
     for (int g = 0; g < COUNT(LIST_GROUPS); g++) {
+        if (g == 1) {                                          /* the channels come after the masks, the top one first as in the picture */
+            bool done[COUNT(list_channels)] = {0};
+            for (int i = v->layers.n - 1; i >= 0; i--) {
+                int c = list_channel(v->layers.v[i]);
+                if (c >= 0 && !done[c]) { done[c] = true; channel_row(v, &col, c); }
+            }
+        }
         if (!count[g]) continue;
         if (groups > 1) {
             Rect head = cut_top(&col, S(26));
@@ -1358,15 +1513,8 @@ void viewer_layer_list(Viewer *v, Rect r) {
             ui_tooltip(box, "Show or hide all layers of this group");
             if (ui_selectable(title, "fold", false)) list_folded[g] = !list_folded[g];
             ui_pop_id();
-            /* a small arrow: down when open, right when folded */
-            double ax = title.x + S(8), ay = title.y + title.h / 2.0, k = 3.5 * ui_scale;
-            double turn = -1.5707963 * ui_ease(ui_id(LIST_GROUPS[g].title), list_folded[g], 0.16), co = cos(turn), si = sin(turn);
-            double px[3] = { -k, 0, k }, py[3] = { -k / 2, k / 2, -k / 2 }, qx[3], qy[3];
-            for (int i = 0; i < 3; i++) { qx[i] = ax + px[i] * co - py[i] * si; qy[i] = ay + px[i] * si + py[i] * co; }
-            for (int i = 0; i < 2; i++) draw_line(qx[i], qy[i], qx[i + 1], qy[i + 1], 1.5 * ui_scale, T.text_dim);
-            char label[64];
-            snprintf(label, sizeof label, "%s", LIST_GROUPS[g].title);
-            draw_text_in(rect(title.x + S(20), title.y, title.w - S(60), title.h), label, FONT_SMALL | FONT_BOLD, T.text_dim, ALIGN_LEFT);
+            viewer_fold_arrow(title.x + S(8), title.y + title.h / 2.0, ui_id(LIST_GROUPS[g].title), list_folded[g]);
+            draw_text_in(rect(title.x + S(20), title.y, title.w - S(60), title.h), LIST_GROUPS[g].title, FONT_SMALL | FONT_BOLD, T.text_dim, ALIGN_LEFT);
             char n[24];
             snprintf(n, sizeof n, shown[g] == count[g] ? "%d" : "%d of %d", shown[g], count[g]);
             draw_text_in(rect(title.x, title.y, title.w - S(8), title.h), n, FONT_SMALL, T.text_off, ALIGN_RIGHT);
@@ -1544,6 +1692,7 @@ void viewer_keys(Viewer *v) {
     if (ok && ui_key('4', 0)) v->tool = TOOL_FILL;
     if (ok && ui_key('5', 0)) v->tool = TOOL_PICK;
     if (ui_key('6', 0)) v->tool = TOOL_PAN;
+    if (cells_chosen() && ui_key(KEY_ESCAPE, 0)) cells_choose(v, 0, false);
     if (l && l->kind == LAYER_LABELS && l->editable) {
         if (ui_key('[', 0)) l->brush = MAX(l->brush - (l->brush > 10 ? 2 : 1), 1);
         if (ui_key(']', 0)) l->brush = MIN(l->brush + (l->brush >= 10 ? 2 : 1), 200);

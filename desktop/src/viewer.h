@@ -105,6 +105,12 @@ void viewer_settings_save(void);                           /* writes the remembe
    so that the choice can be remembered for the next image. Without them the box just shows or hides the layers. */
 extern bool (*viewer_group_shown)(int list_group);
 extern void (*viewer_group_show)(int list_group, bool on);
+/* the same for the row of a spot channel */
+extern bool (*viewer_channel_shown)(const char *channel);
+extern void (*viewer_channel_show)(const char *channel, bool on);
+void viewer_fold_arrow(double x, double y, Id id, bool folded);
+Rect viewer_image_part(const Viewer *v);                   /* the part of the canvas that shows the image */
+void viewer_draw_large(Viewer *v, u32 *px, Rect part, int k);      /* that part once more, k times as large (flat view) */
 void viewer_distinct_colormaps(const char *const *wanted, int n, const char **out);   /* a colour of its own for every channel */
 Color viewer_label_color(i32 label);
 
@@ -151,6 +157,9 @@ void viewer_canvas(Viewer *v, Rect r);
 typedef struct { Layer *layer; double lo, hi, bend, opacity; Color color; bool over; } StackLook;
 int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most);
 bool viewer_stack_missing(const Viewer *v);                /* a shown layer has a z-stack that is not read yet */
+void viewer_corners(double x0, double y0, double x1, double y1, Color c, double near);     /* a box, only its corners */
+Color viewer_phase_color(const char *phase);
+Rect viewer_badge(double x, double y, const char *phase, double alpha);      /* a cell cycle phase, its middle there; returns its place */
 void viewer_text(int x, int y, const char *s, Color c);    /* small, with a dark outline */
 void viewer_dims(Viewer *v, Rect r);                       /* the z slider and "max projection" */
 void viewer_layer_list(Viewer *v, Rect r);

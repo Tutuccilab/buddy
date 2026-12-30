@@ -411,19 +411,44 @@ static void pipeline_tab(Rect r) {
     cut_top(&col, GAP);
     if (!P.status[0] && !busy) set_status(false, "%s", file_exists(A.cfg_file) && !dir_exists(A.cfg_file) ? "Ready." : "Choose a config file.");
     app_note(&col, P.status, P.status_bad);
-    /* the log */
-    Rect head = cut_top(&col, S(24));
-    Rect copy = cut_right(&head, S(56));
-    draw_text_in(head, "Log", FONT_NORMAL | FONT_BOLD, T.text, ALIGN_LEFT);
-    if (ui_button(copy, "Copy", P.log.n ? UI_FLAT : UI_FLAT | UI_DISABLED)) {
-        Buf b = {0};
-        for (int i = 0; i < P.log.n; i++) { buf_str(&b, P.log.v[i]); buf_str(&b, "\n"); }
-        plat_clipboard_set(b.v ? b.v : "");
-        mem_free(b.v);
+    /* The log: one line with the newest message while all goes well; a click opens it in place, and it opens by itself
+       when something went wrong. */
+    static bool open, by_itself, known;
+    static int had;
+    if (!known) { known = true; open = json_true(viewer_setting("log_open"), false); }
+    int trouble = P.status_bad + (P.left_out > 0);
+    for (int i = 0; i < STEP_COUNT; i++) trouble += P.failed[i];
+    if (!P.log.n) trouble = 0;
+    if (trouble > had && !open) open = by_itself = true;
+    if (!trouble && by_itself) open = by_itself = false;             /* the next run goes well again */
+    had = trouble;
+    Rect head = cut_top(&col, S(26));
+    double wide = ui_ease(ui_id("log open"), open, 0.18);
+    if (open) {
+        Rect copy = cut_right(&head, S(56));
+        if (ui_button(copy, "Copy", P.log.n ? UI_FLAT : UI_FLAT | UI_DISABLED)) {
+            Buf b = {0};
+            for (int i = 0; i < P.log.n; i++) { buf_str(&b, P.log.v[i]); buf_str(&b, "\n"); }
+            plat_clipboard_set(b.v ? b.v : "");
+            mem_free(b.v);
+        }
     }
+    draw_round(head, S(4), T.field);
+    if (ui_selectable(head, "log line", false)) { open = !open; by_itself = false; viewer_setting_set("log_open", json_bool(open)); }
+    ui_tooltip(head, open ? "Fold the log to one line" : "Show the whole log here");
+    viewer_fold_arrow(head.x + S(12), head.y + head.h / 2.0, ui_id("log arrow"), !open);
+    draw_text_in(rect(head.x + S(24), head.y, S(30), head.h), "Log", FONT_NORMAL | FONT_BOLD, T.text, ALIGN_LEFT);
+    if (wide < 1) {
+        double new_line = 1 - ui_smooth(ui_since(P.line_time, 1.6));
+        const char *last = P.log.n ? P.log.v[P.log.n - 1] : "what the steps report appears here";
+        while (*last == ' ') last++;
+        draw_text_in(rect(head.x + S(58), head.y, head.w - S(66), head.h), last, FONT_SMALL,
+                     color_alpha(!P.log.n ? T.text_off : strstr(last, "WARNING") ? T.warn : color_mix(T.text_dim, T.text, new_line), 1 - wide), ALIGN_LEFT);
+    }
+    if (wide <= 0) { ui_scroll_end(col); return; }
     cut_top(&col, S(4));
     int space = r.y + r.h - col.y - S(4);
-    Rect box = cut_top(&col, MAX(space, S(150)));
+    Rect box = cut_top(&col, (int)(MAX(space, S(150)) * ui_smooth(wide)));
     draw_round(box, S(4), T.field);
     Rect lines = ui_scroll_begin("pipeline log", rect_inset(box, S(4)));
     Rect clip = clip_now();

@@ -272,6 +272,7 @@ static Light light[16];
 static struct { Outline o; double since; Color c; } flash[6];
 static i32 asked, chosen;                                     /* asked: by the list, for this frame */
 static double chosen_since, lights_t;
+static struct { i32 label; double a, t; } focus;                /* the chosen cell stays bright, the rest is dimmed: a = how far */
 static i32 card_label;
 static double card_since, card_seen;
 
@@ -316,7 +317,7 @@ void cells_choose(Viewer *v, i32 label, bool go) {
 void cells_forget(void) {
     for (int i = 0; i < COUNT(light); i++) { outline_free(&light[i].o); memset(&light[i], 0, sizeof light[i]); }
     for (int i = 0; i < COUNT(flash); i++) { outline_free(&flash[i].o); flash[i].since = 0; }
-    chosen = asked = card_label = 0;
+    chosen = asked = card_label = focus.label = 0; focus.a = 0;
     I.ok = false;
 }
 static int flash_slot(void) {
@@ -352,6 +353,71 @@ void cells_flash_line(const VShape *s, Color c) {
     flash[k].c = c;
 }
 
+/* ---- the focus: everything but the chosen cell steps back softly. Worked out on a coarse grid of the window (every 4th
+   pixel), blurred, so that the light has no edge ---- */
+typedef struct { Rect r; const u8 *map; int mw; u32 *px; int pw, rows; double a; } DimJob;
+static void dim_rows(void *ctx, int band) {
+    const DimJob *j = ctx;
+    int from = band * j->rows, to = MIN(from + j->rows, j->r.h);
+    for (int y = from; y < to; y++) {
+        const u8 *m0 = j->map + (size_t)(y >> 2) * (size_t)j->mw, *m1 = m0 + j->mw;
+        int fy = y & 3;
+        u32 *p = j->px + (size_t)(j->r.y + y) * (size_t)j->pw + j->r.x;
+        for (int x = 0; x < j->r.w; x++) {
+            int q = x >> 2, fx = x & 3;
+            int light = ((m0[q] * (4 - fx) + m0[q + 1] * fx) * (4 - fy) + (m1[q] * (4 - fx) + m1[q + 1] * fx) * fy) >> 4;
+            if (light >= 255) continue;
+            u32 k = (u32)(256 - (255 - light) * j->a), c = p[x];
+            p[x] = ((c & 0xff00ff) * k >> 8 & 0xff00ff) | ((c & 0x00ff00) * k >> 8 & 0x00ff00);
+        }
+    }
+}
+void cells_dim(Viewer *v, Rect r) {
+    Layer *cl = mask(v, CELLS, I32);
+    if (place || !cl || !focus.label || focus.a <= 0) return;
+    r = rect_and(r, clip_now());
+    if (r.w <= 0 || r.h <= 0) return;
+    int mw = r.w / 4 + 2, mh = r.h / 4 + 2, reach = MAX((int)(1.5 * ui_scale + 0.5), 1), n = 2 * reach + 1;
+    u8 *map = NEW(u8, 2 * (size_t)mw * (size_t)mh), *tmp = map + (size_t)mw * (size_t)mh;
+    for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) {
+        int iy = (int)floor(v->oy + (r.y + 4 * y - v->canvas.y) / v->zoom), ix = (int)floor(v->ox + (r.x + 4 * x - v->canvas.x) / v->zoom);
+        map[(size_t)y * (size_t)mw + (size_t)x] = viewer_label_at(cl, 0, iy, ix) == focus.label ? 255 : 0;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) {
+            int sum = 0;
+            for (int k = -reach; k <= reach; k++) sum += map[(size_t)y * (size_t)mw + (size_t)CLAMP(x + k, 0, mw - 1)];
+            tmp[(size_t)y * (size_t)mw + (size_t)x] = (u8)(sum / n);
+        }
+        for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) {
+            int sum = 0;
+            for (int k = -reach; k <= reach; k++) sum += tmp[(size_t)CLAMP(y + k, 0, mh - 1) * (size_t)mw + (size_t)x];
+            map[(size_t)y * (size_t)mw + (size_t)x] = (u8)(sum / n);
+        }
+    }
+    /* the cell itself and a little around it are fully bright */
+    for (int i = 0; i < mw * mh; i++) map[i] = (u8)MIN(map[i] * 3, 255);
+    DimJob j = { .r = r, .map = map, .mw = mw, .a = 0.6 * ui_smooth(focus.a) * 256 / 255 };
+    j.px = ui_pixels(&j.pw);
+    j.rows = MAX(r.h / (cpu_count() * 2) + 1, 32);
+    parallel_draw((r.h + j.rows - 1) / j.rows, dim_rows, &j);
+    mem_free(map);
+}
+void cells_outline_chosen(Viewer *v) {
+    if (!chosen || !focus.label) return;
+    for (int i = 0; i < COUNT(light); i++) if (light[i].label == chosen) glow_draw(v, &light[i].o, light[i].a, 0, light[i].c);
+}
+static void focus_step(const Viewer *v, bool shown) {
+    bool on = chosen && shown && v->tool == TOOL_PAN && !place;
+    if (on) focus.label = chosen;
+    double dt = CLAMP(ui_time() - focus.t, 0, 1 / 20.0);
+    focus.t = ui_time();
+    if (!ui_motion) focus.a = on;
+    else focus.a = on ? MIN(focus.a + dt / 0.22, 1) : MAX(focus.a - dt / 0.16, 0);
+    if (focus.a != (on ? 1 : 0)) ui_moving();
+    if (focus.a <= 0) focus.label = 0;
+}
+
 /* the number of the cell and its spots, beside it */
 static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int part, double a) {
     char head[96], what[64] = "";
@@ -364,8 +430,11 @@ static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int pa
     char flag[80];
     snprintf(flag, sizeof flag, "%.*s", c->flag ? c->flag_len : 0, c->flag ? c->flag : "");
     if (*flag) w = MAX(w, text_width(flag, FONT_NORMAL));
+    bool back = focus.a > 0 && c->label == focus.label;      /* how to leave the focus */
+    static const char way[] = "Esc: show all cells again";
+    if (back) w = MAX(w, text_width(way, FONT_SMALL));
     w += S(20);
-    int h = S(12) + lh * (1 + cs->channels + (*flag != 0));
+    int h = S(12) + lh * (1 + cs->channels + (*flag != 0) + back);
     double k = v->zoom;
     int left = (int)(r.x + (c->x0 - v->ox) * k), right = (int)(r.x + (c->x1 - v->ox) * k), y = (int)(r.y + (c->y0 - v->oy) * k);
     if (place) {                                           /* beside the box around the cell as it is seen */
@@ -395,6 +464,7 @@ static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int pa
         draw_text_in(row, t, FONT_NORMAL, color_alpha(T.text, a), ALIGN_RIGHT);
     }
     if (*flag) draw_text_in(cut_top(&in, lh), flag, FONT_NORMAL, color_alpha(c->flag_color, a), ALIGN_LEFT);
+    if (back) draw_text_in(cut_top(&in, lh), way, FONT_SMALL, color_alpha(T.text_off, a), ALIGN_LEFT);
 }
 
 void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
@@ -419,6 +489,8 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
     if (chosen && !cell_find(cs, chosen)) chosen = 0;
     if (chosen) light_cell(v, cs, chosen, WHOLE, 0.75);
     clip_push(r);
+    focus_step(v, shown);
+    cells_dim(v, r);
     /* the line between a mother and her bud lights up with them */
     Layer *links = under && under->bud_area ? viewer_find(v, LINKS) : NULL;
     for (int i = 0; links && i < links->shapes.n; i++) {
@@ -455,6 +527,9 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
         double wait = card_since - ui_time(), a = wait > 0 ? 0 : ui_since(card_since, 0.1);
         if (wait > 0) ui_wake_in(wait);
         else { card(v, r, cs, under, part, a); card_seen = ui_time(); }
+    } else if (!under && focus.a > 0 && focus.label == chosen && beside) {      /* the cell in focus keeps its card */
+        const Cell *c = cell_find(cs, chosen);
+        if (c && c->x1 > v->ox && c->y1 > v->oy && c->x0 < v->ox + r.w / v->zoom && c->y0 < v->oy + r.h / v->zoom) card(v, r, cs, c, WHOLE, ui_smooth(focus.a));
     }
     clip_pop();
 }
