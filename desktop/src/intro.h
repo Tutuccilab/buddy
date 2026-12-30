@@ -1,12 +1,12 @@
-/* intro.h - the start-up animation: one of three short films made from a real image, ending in the logo.
+/* intro.h - the start-up animation: one of five short films made from a real image, ending in the logo.
 
    Every frame depends on the time only. It is drawn into the window's pixel buffer while the program behind it is ready to
    use; any key or click ends it. */
 #ifndef INTRO_H
 #define INTRO_H
 #include "base.h"
-enum { INTRO_DIVE, INTRO_FISH, INTRO_ESCAPE, INTRO_KINDS };
-extern const char *const intro_names[INTRO_KINDS];         /* "dive", "fish", "escape" */
+enum { INTRO_DIVE, INTRO_FISH, INTRO_ESCAPE, INTRO_COLONY, INTRO_STACK, INTRO_KINDS };
+extern const char *const intro_names[INTRO_KINDS];         /* "dive", "fish", ...: also the words for --animation */
 void intro_start(int kind);
 void intro_stop(void);                                     /* at once */
 void intro_skip(void);                                     /* with a quick fade */

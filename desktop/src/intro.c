@@ -2,7 +2,7 @@
 
    The first half of this file is a small renderer: a frame is a list of things to draw (glowing spots, cell pictures, lines,
    discs), and the window is cut into horizontal bands that are filled on all cores, in floating-point colours, so that many
-   faint glows can be added up. The second half holds the three films. tools/mkintro.py makes the data. */
+   faint glows can be added up. The second half holds the films. tools/mkintro.py makes the data. */
 #include <math.h>
 #include <stdlib.h>
 #include "intro.h"
@@ -14,7 +14,7 @@
 typedef float V4 __attribute__((vector_size(16), aligned(16)));
 typedef struct { float x, y; } Pt;
 typedef struct { float r, g, b; } Rgb;
-const char *const intro_names[INTRO_KINDS] = { "dive", "fish", "escape" };
+const char *const intro_names[INTRO_KINDS] = { "dive", "fish", "escape", "colony", "stack" };
 
 /* ================================================================================================= the data */
 enum { PLANES = 5, MIPS = 4, MAX_LISTS = 64 };
@@ -195,7 +195,7 @@ static void unpack(void) {
 }
 
 /* ================================================================================================= the renderer */
-typedef enum { OP_GLOW, OP_CELL, OP_LINES, OP_TRAIL, OP_RING, OP_DISC, OP_PIE, OP_CORNER, OP_BODY } OpKind;
+typedef enum { OP_GLOW, OP_CELL, OP_LINES, OP_TRAIL, OP_RING, OP_DISC, OP_PIE, OP_CORNER, OP_BODY, OP_SHEET } OpKind;
 typedef struct { float x0, y0, x1, y1, strength, half; } Seg;
 typedef struct {
     OpKind kind;
@@ -384,6 +384,21 @@ static void band_job(void *ctx, int band) {
                     if (a > 0) paint(&row[x], c, unit(a) * o->a, false);
                 }
                 break;
+            case OP_SHEET: {                               /* a four-cornered plane; its sides are the pieces */
+                float dx[4], dy4[4], at[4], area = 0;
+                const Seg *g = &R.seg.v[o->first];
+                for (int k = 0; k < 4; k++) area += g[k].x0 * g[k].y1 - g[k].x1 * g[k].y0;
+                for (int k = 0; k < 4; k++) {
+                    float ex = g[k].x1 - g[k].x0, ey = g[k].y1 - g[k].y0, l = (area < 0 ? -1 : 1) / MAX(hypotf(ex, ey), 1e-3f);
+                    dx[k] = -ey * l; dy4[k] = ex * l; at[k] = ((float)y + .5f - g[k].y0) * dy4[k] - g[k].x0 * dx[k];
+                }
+                for (int x = bx0; x < bx1; x++) {
+                    float a = 1;
+                    for (int k = 0; k < 4; k++) a = MIN(a, ((float)x + .5f) * dx[k] + at[k] + .5f);
+                    if (a > 0) paint(&row[x], c, a * o->a, o->add);
+                }
+                break;
+            }
             case OP_BODY: case OP_RING: {                  /* inside mother or bud: filled up to clip_r, or a ring of light there */
                 float ey = (float)y + .5f - o->cy;
                 for (int x = bx0; x < bx1; x++) {
@@ -822,11 +837,127 @@ static void escape(double t) {
     word();
 }
 
+/* ================================================================================================= the two later films
+   u: seconds on the screen; t: the clock of the eaters in the logo, that runs on at the pace of the first films */
+static void finish(double u, double at, double t) {        /* the logo builds up from the moment at, in half a second */
+    if (u < at) return;
+    Shape sh = shape(1);
+    Logo l = { .mother = smooth(part(u, at, at + .2)), .bud = smooth(part(u, at + .08, at + .24)), .maze = part(u, at, at + .27), .fill = smooth(part(u, at + .2, at + .44)),
+               .centre = bounce(part(u, at + .1, at + .24)), .glow = 1, .crumbs = part(u, at + .36, at + .46) };
+    dots_home(&l, part(u, at + .18, at + .42));
+    eaters_home(&l, part(u, at + .24, at + .46), t);
+    logo(&l, &sh);
+}
+
+/* 4. one cell becomes two, four, eight ... until the colony has the shape of the logo */
+typedef struct { double x, y, r, k, turn, t0; int cell, from; } Member;
+enum { MEMBERS = 128 };
+static struct { Member m[MEMBERS]; int n; } colony_plan;
+static void plan_colony(void) {
+    const double STEP = 148;
+    double reach[64], sorted[64];
+    int cells = intro_header.cells, good[64], goods = 0, n = 0, born[MEMBERS];
+    Member *m = colony_plan.m;
+    for (int i = 0; i < cells; i++) {                      /* how large each cell is, so that all fit next to each other */
+        const float *q = X.picture[0] + (size_t)i * CELL_P * CELL_P * PLANES;
+        int lit = 0;
+        for (int k = 0; k < CELL_P * CELL_P; k++) lit += q[k * PLANES + 4] > .0386f;
+        double r = sqrt(lit / PI);
+        reach[i] = r;
+        int j = i;
+        while (j > 0 && sorted[j - 1] > r) { sorted[j] = sorted[j - 1]; j--; }
+        sorted[j] = r;
+    }
+    for (int i = 0; i < cells; i++) {
+        const Cell *c = &X.cell[i];
+        if (c->x > 48 && c->x < 464 && c->y > 48 && c->y < 464 && i != X.hero_bud && c->nucleus && reach[i] > sorted[cells / 2] * .72) good[goods++] = i;
+    }
+    for (int j = -8; j <= 8; j++) for (int i = -9; i <= 14; i++) {
+        double x = LMX + (i + (j & 1) / 2.0) * STEP, y = LMY + j * STEP * .866, r = hypot(x - LMX, y - LMY);
+        if ((r >= RM - 40 && hypot(x - LBX, y - LBY) >= RB - 45) || n == MEMBERS) continue;
+        int k = n++;
+        while (k > 0 && m[k - 1].r > r + 1e-6) { m[k] = m[k - 1]; k--; }             /* from the middle outwards */
+        m[k] = (Member){ .x = x, .y = y, .r = r };
+    }
+    for (int i = 0; i < n; i++) {
+        int round = 0;
+        while (1 << round <= i) round++;
+        born[i] = round;
+        m[i].cell = goods ? good[(int)(chance(i + 3) * goods)] : 0;
+        m[i].turn = chance(i + 17) * 6; m[i].k = 66 / MAX(12, reach[m[i].cell]);
+        double near = 1e9;
+        for (int k = 0; k < i; k++) if (born[k] < round) { double d = hypot(m[k].x - m[i].x, m[k].y - m[i].y); if (d < near - 1e-6) { near = d; m[i].from = k; } }
+        m[i].t0 = i ? .02 + .125 * (round - 1) + .05 * chance(i + 44) : -1;
+    }
+    colony_plan.n = n;
+}
+static void colony(double u, double t) {
+    if (!colony_plan.n) plan_colony();
+    double s0 = R.s, ox0 = R.ox, oy0 = R.oy, k = smooth(part(u, .05, .92)), hx = mix(R.w / 2.0, lx(LMX), k), hy = mix(R.h / 2.0, ly(LMY), k), gone = 1 - smooth(part(u, 1.05, 1.28));
+    double s = R.s = s0 * exp(mix(log(4.6), 0, k));
+    R.ox = hx - LMX * s; R.oy = hy - LMY * s;
+    if (gone > 0) for (int i = 0; i < colony_plan.n; i++) {
+        const Member *c = &colony_plan.m[i], *from = &colony_plan.m[c->from];
+        if (u < c->t0) continue;
+        double b = i ? bounce(part(u, c->t0, c->t0 + .2)) : 1, size = i ? .25 + .75 * b : 1, x = lx(mix(from->x, c->x, b)), y = ly(mix(from->y, c->y, b));
+        double on = gone * part(u, c->t0, c->t0 + .06) * (i ? 1 : part(u, 0, .1)), flash = 1 + 1.4 * (1 - part(u, c->t0, c->t0 + .22));
+        glow(x, y, 60 * s * size * flash, BLUE, on * .35 * flash);
+        cell(c->cell, x, y, c->k * s * size, c->turn, on * .7, on * .75, on * .34);
+    }
+    R.s = s0; R.ox = ox0; R.oy = oy0;
+    finish(u, .98, t);
+}
+
+/* 5. what buddy does with an image: a stack of focal planes, scanned and put together as one */
+static void stack(double u, double t) {
+    const IntroHeader *h = &intro_header;
+    double W = R.w, H = R.h, fall = smooth(part(u, .6, .82)), k = smooth(part(u, .66, 1.06)), tilt = mix(1.08, 0, smooth(part(u, .58, .95))), roll = mix(h->rot - 2.0 + .35 * u, h->rot, smooth(part(u, .5, 1.05)));
+    Camera m = { .f = 1.15 * MIN(W, H * 1.25), .c = cos(roll), .q = sin(roll), .ct = cos(tilt), .st = sin(tilt), .tx = mix(256, h->hero[0], k), .ty = mix(256, h->hero[1], k),
+                 .cx = mix(W / 2, lx(LMX), k), .cy = mix(H / 2, ly(LMY), k) };
+    m.D = exp(mix(log(m.f / (MIN(W, H * 1.3) / 760)), log(m.f / (RM / 33.5 * R.s)), k));
+    double tall = 330 * (1 - fall), sheet = mix(.62, -.62, part(u, .06, .58)), others = 1 - smooth(part(u, .84, 1.0)), own = 1 - smooth(part(u, 1.02, 1.2)), flash = part(u, .74, .82) * (1 - part(u, .82, 1.0));
+    double planes = others * part(u, 0, .12);
+    static const double CORNER[4][2] = { { 0, 0 }, { 512, 0 }, { 512, 512 }, { 0, 512 } };
+    for (int i = 0; i < 10; i++) {                         /* nine planes, and the sheet of light */
+        bool light = i == 9;
+        if (planes <= 0 || (light && u >= .62)) continue;
+        double z = light ? sheet : (i - 4) / 8.0, lit = MAX(0, 1 - fabs(z - sheet) * 9), a = planes * (.28 + .9 * lit + flash), wide = (1 + lit) * R.dpr;
+        int first = R.seg.n;
+        Seen p[4];
+        bool seen = true;
+        for (int c = 0; c < 4; c++) { p[c] = project(&m, CORNER[c][0], CORNER[c][1], z * tall); seen = seen && p[c].z > 0; }
+        if (!seen) continue;
+        for (int c = 0; c < 4; c++) seg(p[c].x, p[c].y, p[(c + 1) % 4].x, p[(c + 1) % 4].y, 1, 0);
+        Op o = lines_from(first, light ? (Rgb){ .498f, .706f, 1 } : (Rgb){ .302f, .553f, 1 }, true);
+        if (light) { o.kind = OP_SHEET; o.a = (float)(.13 * planes); }
+        else { o.half[0] = (float)(3.5 * wide); o.alpha[0] = (float)MIN(1, a * .12); o.half[1] = (float)(.8 * wide); o.alpha[1] = (float)MIN(1, a * .8); }
+        lines_add(o);
+    }
+    for (int n = 0; n < h->cells; n++) {
+        const Cell *e = &X.cell[n];
+        double z = (chance(n + 60) - .5) * .5, a = n == X.hero || n == X.hero_bud ? own : others, on = part(-sheet, -z - .03, -z + .03);
+        Seen p = project(&m, e->x, e->y, z * tall);
+        if (a <= 0 || p.z <= 0) continue;
+        if (e->nucleus) glow(p.x + (e->nx * m.c - e->ny * m.q) * p.z, p.y + (e->nx * m.q + e->ny * m.c) * p.z, p.z * 24, BLUE, on * a * .45);
+        cell(n, p.x, p.y, p.z, roll, a * fall * .8, on * a, a * fall * .4);
+    }
+    for (int i = 0; i < h->spots; i++) {
+        const Spot *p = &X.spot[i];
+        double a = p->own ? 1 - part(u, 1.12, 1.24) : others, z = CLAMP((p->z - 20) / 19.0 + (chance(i + 5) - .5) * .12, -.5, .5), on = part(-sheet, -z - .03, -z + .03);
+        if (a <= 0 || on <= 0) continue;
+        Seen e = project(&m, p->x, p->y, z * tall);
+        if (e.z <= 0) continue;
+        double lit = MAX(0, 1 - fabs(z - sheet) * 7), late = .06 * chance(i), q = p->own ? smooth(part(u, .98 + late, 1.14 + late)) : 0;
+        glow(mix(e.x, lx(p->to.x), q), mix(e.y, ly(p->to.y), q), CLAMP(e.z * 3.6, 4 * R.dpr, 34 * R.dpr) * (1 + 1.1 * lit + .5 * flash), p->channel, on * a * .9);
+    }
+    finish(u, 1.02, t);
+}
+
 /* ================================================================================================= playing it */
-/* The films above were made at their own pace, of 5 to 7 seconds. They are shown in under two: each row says which moment of the
+/* The first three films were made at their own pace, of 5 to 7 seconds. They are shown in under two: each row says which moment of the
    film comes at which moment on the screen. The slow openings are left out, the parts worth seeing get the most time. */
 enum { KEYS = 5 };
-static const double PACE[INTRO_KINDS][KEYS][2] = {
+static const double PACE[INTRO_COLONY][KEYS][2] = {
     { { 0, 1.0 }, { .28, 1.6 }, { .85, 3.45 }, { 1.08, 4.15 }, { 1.58, 5.4 } },
     { { 0, 1.42 }, { .25, 2.0 }, { .66, 2.65 }, { .95, 3.98 }, { 1.58, 5.75 } },
     { { 0, 1.75 }, { .5, 3.1 }, { .82, 4.0 }, { 1.05, 4.65 }, { 1.58, 5.7 } },
@@ -853,10 +984,17 @@ void intro_render(int kind, double x, u32 *pixels, int w, int h, double scale) {
     R.s = MIN(w * .84 / 1922, h * .66 / 1470);
     R.ox = w / 2.0 - 983 * R.s; R.oy = h * .435 - 755 * R.s;
     R.op.n = R.seg.n = R.mixed.n = 0; R.texels = 0;
-    double t = film_time(kind, MAX(x, 0));
+    x = MAX(x, 0);
+    double t = kind < INTRO_COLONY ? film_time(kind, x) : x * 2.785;
     name_at = part(x, FINISHED - .62, FINISHED - .02);
     R.light = (float)part(x, 0, .12);
-    if (kind == INTRO_DIVE) dive(t); else if (kind == INTRO_FISH) fish(t); else escape(t);
+    switch (kind) {
+    case INTRO_DIVE: dive(t); break;
+    case INTRO_FISH: fish(t); break;
+    case INTRO_ESCAPE: escape(t); break;
+    case INTRO_COLONY: colony(x, t); word(); break;
+    default: stack(x, t); word(); break;
+    }
     if (R.texels > R.texel_cap) { mem_free(R.texel); R.texel_cap = R.texels + R.texels / 2; R.texel = NEW_RAW(V4, R.texel_cap); }
     parallel_for(R.mixed.n, mix_job, NULL);
     parallel_for((h + BAND - 1) / BAND, band_job, NULL);
