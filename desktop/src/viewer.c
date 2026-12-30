@@ -949,7 +949,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 }
                 }
                 if (hover && inside && p->tip) {
-                    /* of boxes in each other the smallest is meant; a phase written in a box is said below it */
+                    /* of boxes in each other the smallest is meant */
                     if (l->symbol == SYM_SQUARE) { if (!box || p->size < box_size) { box = p->tip; box_size = p->size; } }
                     else tip = p->tip;
                 }
@@ -957,8 +957,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
         }
     }
     if (box != box_was) { box_was = box; ui_moving(); }
-    if (box && tip) { static char both[1200]; snprintf(both, sizeof both, "%s\n\n%s", box, tip); return both; }
-    return box ? box : tip;
+    return tip ? tip : box;                                  /* on a badge in a box: what the badge says */
 }
 
 /* The part of the canvas that shows the image, drawn again k times as large in px (w x h, black before), for figure.c. */

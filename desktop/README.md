@@ -30,8 +30,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   picture go to the others; each is read when it is shown. A next step never waits for that.
 - With several images a row of small pictures below the view shows them all: a bar with one piece per step says how far each one is
   (red: it failed), with its number of cells below it. After the run a click opens that image; the wheel moves the row.
-- Boxes around cells ("check these buds") are cells worth a look. The mouse on a box says what it is, why, and what to do. Their colours
-  are light tints, so that they do not look like a channel. The names in `bud_flags.csv` and `cell_flags.csv` are the same as before.
+- Boxes around cells ("check these buds") are cells worth a look. The mouse on a box says in two short lines what it is and what to check; the
+  reason with its numbers is in the csv files. Their colours are light tints, so that they do not look like a channel. The names in `bud_flags.csv` and `cell_flags.csv` are the same as before.
 - With the move tool a click on a cell brings it to the front: the other cells step back into the dark and its number, phase and spots stay
   beside it. Esc or a click beside the cell shows all of them again; taking a brush does too.
 - The dots of the spots are small and a little see-through while the whole image is in view, and crisp once zoomed in. S, G2 and M are small

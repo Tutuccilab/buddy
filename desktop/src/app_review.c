@@ -740,7 +740,7 @@ static void load_image(void *ctx) {
         if (!file_exists(path)) continue;
         Csv c = csv_read(path);
         if (f == 0) bud_flags = true;
-        int cf = csv_col(&c, "flag"), cr = csv_col(&c, "reason"), cl = csv_col(&c, "label");
+        int cf = csv_col(&c, "flag");
         int y0 = csv_col(&c, "y0"), x0 = csv_col(&c, "x0"), y1 = csv_col(&c, "y1"), x1 = csv_col(&c, "x1");
         if (f == 0 && buds) { buf_str(&summary, "bud model result loaded; cells to check: "); flag_counts(&summary, &c); }
         if (f == 1 && c.rows) { buf_str(&high, "; high ASH1/CLB2: "); flag_counts(&high, &c); }
@@ -748,7 +748,7 @@ static void load_image(void *ctx) {
         for (int r = 0; r < c.rows; r++) {
             if (!boxes) { boxes = viewer_add_points(nv, "check these buds", SYM_SQUARE); snprintf(boxes->group, sizeof boxes->group, "masks"); }
             double ya = csv_num(&c, r, y0, 0), xa = csv_num(&c, r, x0, 0), yb = csv_num(&c, r, y1, 0), xb = csv_num(&c, r, x1, 0);
-            char *tip = mark_tip(c.cell[r][cf], cr >= 0 ? c.cell[r][cr] : "", cl >= 0 ? c.cell[r][cl] : "");
+            char *tip = mark_tip(c.cell[r][cf]);
             const Mark *m = mark_of(c.cell[r][cf]);
             viewer_point(boxes, 0, (ya + yb) / 2, (xa + xb) / 2, MAX(yb - ya, xb - xa) + 10, m ? m->color : 0xffffffff, tip, c.cell[r][cf]);
         }
