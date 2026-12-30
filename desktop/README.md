@@ -9,6 +9,13 @@ Keep the `models` folder next to the program.
   Use a NEW, empty output folder for the first tests, so that nothing made by the Python version is overwritten.
 - Correct images: choose the output folder and press "Open images".
 
+## The start-up animation
+One of three short films plays when the program starts (never the same one twice in a row): a dive into a field of yeast, a
+fish made of FISH spots, and mRNAs that run through the maze of the logo. The cells, nuclei and spots are those of the
+example image field_A. Any key or click skips it. To turn it off: the check box in the middle of the empty window
+(`"start_animation": false` in `.buddy-desktop/settings.json` in your home folder). `buddy --animation fish` plays a
+chosen one (`dive`, `fish`, `escape`, `none`). Code: `src/intro.c`; `tests/check_intro.c` draws single frames and times them.
+
 ## Command line (no window)
     buddy.exe --run config.json --step all --outputdir D:\test_out
 Steps: read, segment, spots, reassign, all. The log is also written to `<output folder>\buddy_log.txt`.

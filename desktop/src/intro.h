@@ -1,0 +1,18 @@
+/* intro.h - the start-up animation: one of three short films made from a real image, ending in the logo.
+
+   Every frame depends on the time only. It is drawn into the window's pixel buffer while the program behind it is ready to
+   use; any key or click ends it. */
+#ifndef INTRO_H
+#define INTRO_H
+#include "base.h"
+enum { INTRO_DIVE, INTRO_FISH, INTRO_ESCAPE, INTRO_KINDS };
+extern const char *const intro_names[INTRO_KINDS];         /* "dive", "fish", "escape" */
+void intro_start(int kind);
+void intro_stop(void);                                     /* at once */
+void intro_skip(void);                                     /* with a quick fade */
+bool intro_active(void);
+bool intro_covers(void);                                   /* nothing of the program shows yet: its window need not be drawn */
+void intro_draw(u32 *pixels, int w, int h, double scale);  /* over what is in pixels already; ends the animation when its time is up */
+void intro_render(int kind, double t, u32 *pixels, int w, int h, double scale);      /* one frame (also used by tests/check_intro.c) */
+double intro_length(int kind);
+#endif

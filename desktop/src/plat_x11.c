@@ -134,6 +134,8 @@ void plat_present(const u32 *pixels, int w, int h) {
     XFlush(X.d);
 }
 
+bool plat_vsync(void) { if (X.d) XSync(X.d, False); return false; }
+
 void plat_title(const char *title) {
     if (!X.d) return;
     XStoreName(X.d, X.w, title);

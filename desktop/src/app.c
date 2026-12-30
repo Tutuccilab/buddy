@@ -2,7 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <time.h>
 #include "app.h"
+#include "intro.h"
 
 App A;
 static u32 *pixels;
@@ -278,16 +280,41 @@ static void resize(void) {
     pixels = calloc((size_t)win_w * (size_t)win_h, 4);
     if (!pixels) { fprintf(stderr, "not enough memory for the window\n"); exit(1); }
 }
-static void live_redraw(void) { resize(); frame(); plat_present(pixels, win_w, win_h); }
+/* the program's window, and the start-up animation over it while that plays */
+static void whole_frame(void) {
+    if (!intro_covers()) frame();
+    if (!intro_active()) return;
+    intro_draw(pixels, win_w, win_h, ui_scale);
+    if (!intro_active()) { frame(); return; }
+    if (intro_covers()) {
+        draw_target(pixels, win_w, win_h);
+        draw_text_in(rect(0, win_h - S(30), win_w - S(14), S(20)), "click or press a key to skip", FONT_SMALL, 0xff5b6470, ALIGN_RIGHT);
+    }
+}
+static void live_redraw(void) { resize(); whole_frame(); plat_present(pixels, win_w, win_h); }
+
+/* which film: the one asked for, or any but the one of last time. -1: none */
+static int choose_film(const char *asked) {
+    if (asked) { for (int i = 0; i < INTRO_KINDS; i++) if (str_eq(asked, intro_names[i])) return i; return -1; }
+    if (shot_path || !json_true(viewer_setting("start_animation"), true)) return -1;
+    int last = -1, n = (int)((u32)((u64)time(NULL) * 2654435761u ^ (u64)(now() * 1e6)) >> 7 & 0xffff);
+    const char *was = json_text(viewer_setting("last_animation"), "");
+    for (int i = 0; i < INTRO_KINDS; i++) if (str_eq(was, intro_names[i])) last = i;
+    int k = last < 0 ? n % INTRO_KINDS : (last + 1 + n % (INTRO_KINDS - 1)) % INTRO_KINDS;
+    viewer_setting_set("last_animation", json_str(intro_names[k]));
+    viewer_settings_save();
+    return k;
+}
 
 extern const int icon_size;                                 /* icon_data.c: the logo */
 extern const u32 icon_argb[];
 static void make_icon(void) { plat_icon(icon_argb, icon_size); }
 
 int app_main(int argc, char **argv) {
-    const char *volatile open = NULL;
+    const char *volatile open = NULL, *volatile film = NULL;
     for (int i = 1; i < argc; i++) {
-        if (str_eq(argv[i], "--screenshot") && i + 1 < argc) shot_path = argv[++i];
+        if (str_eq(argv[i], "--animation") && i + 1 < argc) film = argv[++i];
+        else if (str_eq(argv[i], "--screenshot") && i + 1 < argc) shot_path = argv[++i];
         else if (str_eq(argv[i], "--scale") && i + 1 < argc) {
 #ifdef _WIN32
             _putenv_s("BUDDY_SCALE", argv[++i]);
@@ -295,7 +322,7 @@ int app_main(int argc, char **argv) {
             setenv("BUDDY_SCALE", argv[++i], 1);
 #endif
         } else if (str_eq(argv[i], "--help") || str_eq(argv[i], "-h")) {
-            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm]\n");
+            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|none]\n");
             return 0;
         } else if (argv[i][0] != '-' || !argv[i][1]) open = argv[i];
     }
@@ -319,14 +346,23 @@ int app_main(int argc, char **argv) {
         else if ((str_endsi(open, ".vsi") || str_endsi(open, ".tif") || str_endsi(open, ".tiff")) && !dir_exists(open)) { A.panel = 1; tuning_open_file(open); }
         else review_open_folder(open);
     }
+    int kind = choose_film(film);
+    if (kind >= 0) intro_start(kind);
+    double shown = 0;
     bool first = true;
     while (!A.quit) {
         PlatEvent e = {0};
         double wake = ui_next_wake();
         if (pipeline_running()) wake = wake < 0 ? 0.5 : MIN(wake, 0.5);
+        if (intro_active()) wake = 0;
         bool got = first ? false : plat_event(&e, wake < 0 ? -1 : (int)(wake * 1000) + 1);
         first = false;
         if (got) {
+            if (intro_active()) {                                /* a key or a click ends the animation and does nothing else */
+                if (e.type == PE_KEY || e.type == PE_DOWN) intro_skip();
+                else if (e.type == PE_DROP || e.type == PE_CLOSE) intro_stop();
+                if (e.type == PE_KEY || e.type == PE_TEXT || e.type == PE_DOWN || e.type == PE_UP || e.type == PE_WHEEL) e.type = PE_NONE;
+            }
             if (e.type == PE_CLOSE) want_quit();
             else if (e.type == PE_RESIZE) resize();
             else if (e.type == PE_WAKE) read_inbox();
@@ -341,6 +377,15 @@ int app_main(int argc, char **argv) {
         }
         if (pipeline_running()) pipeline_tick();
         resize();
+        if (intro_active() && dialog_open()) intro_stop();       /* there is something to read or answer */
+        if (intro_active()) {
+            whole_frame();
+            plat_present(pixels, win_w, win_h);
+            if (!plat_vsync()) { double left = shown + 1 / 60.0 - now(); if (left > 0) sleep_ms((int)(left * 1000)); }
+            shown = now();
+            first = !intro_active();                             /* the first picture of the program itself comes at once */
+            continue;
+        }
         int frames = got && e.type == PE_MOVE ? 1 : 2;           /* the second one shows what the first one changed */
         for (int i = 0; i < 4; i++) { frame(); if (i + 1 >= frames && !ui_again()) break; }
         plat_present(pixels, win_w, win_h);

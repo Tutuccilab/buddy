@@ -291,6 +291,17 @@ void plat_present(const u32 *pixels, int w, int h) {
     ReleaseDC(W.w, dc);
 }
 
+bool plat_vsync(void) {                                     /* the desktop compositor of Windows: waits for its next picture */
+    static HRESULT (WINAPI *flush)(void);
+    static bool looked;
+    if (!looked) {
+        looked = true;
+        HMODULE dll = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (dll) flush = (HRESULT (WINAPI *)(void))(void *)GetProcAddress(dll, "DwmFlush");
+    }
+    return flush && flush() == S_OK;
+}
+
 static bool pop(PlatEvent *e) {
     if (!W.count) return false;
     *e = W.queue[W.head];

@@ -3,6 +3,7 @@
 #ifndef VIEWER_H
 #define VIEWER_H
 #include "ui.h"
+#include "json.h"
 #include "image.h"
 
 typedef enum { LAYER_IMAGE, LAYER_LABELS, LAYER_POINTS, LAYER_SHAPES } LayerKind;
@@ -85,6 +86,8 @@ int viewer_colormap(const char *name);                     /* gray when the name
 Color viewer_colormap_color(int cmap);
 Color viewer_marker_color(int cmap, bool in_cell);         /* for spot markers of a channel shown in that colormap: a light shade that
                                                               stands out on the signal of the same colour; duller outside the cells */
+Json *viewer_setting(const char *key);                    /* one remembered setting, NULL when it was never set */
+void viewer_setting_set(const char *key, Json *value);
 void viewer_settings_save(void);                           /* writes the remembered contrast limits when they changed */
 /* Optional, set by the panel that owns the layers: the box of a group in the layer list then asks group_shown for its
    state and tells group_show when clicked (list group: 0 masks and buds, 1 spots, 2 filtered, 3 raw, 4 images, 5 other),

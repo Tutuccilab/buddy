@@ -618,7 +618,7 @@ static char *settings_path(void) {
     mem_free(home); mem_free(dir);
     return file;
 }
-static Json *contrast_store(void) {
+static void settings_load(void) {
     Guard g;
     if (!settings) {
         if (TRY(&g)) {
@@ -628,6 +628,15 @@ static Json *contrast_store(void) {
         }
         if (!settings || settings->type != J_DICT) settings = json_dict();
     }
+}
+Json *viewer_setting(const char *key) { settings_load(); return json_get(settings, key); }
+void viewer_setting_set(const char *key, Json *value) {
+    settings_load();
+    json_set(settings, key, value);
+    settings_dirty = true; settings_changed_at = now();
+}
+static Json *contrast_store(void) {
+    settings_load();
     Json *c = json_get(settings, "contrast");
     if (!c || c->type != J_DICT) { json_set(settings, "contrast", json_dict()); c = json_get(settings, "contrast"); }
     return c;
@@ -705,7 +714,7 @@ void viewer_canvas(Viewer *v, Rect r) {
         v->fit = false;
         v->fit_w = r.w; v->fit_h = r.h; v->fit_zoom = v->zoom; v->fit_ox = v->ox; v->fit_oy = v->oy;
     }
-    Touch t = ui_touch(id, r);
+    Touch t = v->w > 0 ? ui_touch(id, r) : (Touch){0};       /* without an image the clicks are for the card in the middle */
     bool hover = ui_hovered(r);
     int mx = ui_mouse_x(), my = ui_mouse_y();
     double ix = v->ox + (mx - r.x) / v->zoom, iy = v->oy + (my - r.y) / v->zoom;      /* the mouse in pixels of the image */
@@ -803,14 +812,17 @@ void viewer_canvas(Viewer *v, Rect r) {
     } else {
         draw_rect(r, T.canvas);
         /* the empty canvas says what to do next */
-        int cw = MIN(r.w - S(40), S(520)), ch = S(150);
+        int cw = MIN(r.w - S(40), S(520)), ch = S(166);
         Rect card = rect(r.x + (r.w - cw) / 2, r.y + (r.h - ch) / 2, cw, ch);
         draw_round(card, S(10), T.panel);
         draw_round_frame(card, S(10), 1, T.border);
         draw_text_in(rect(card.x, card.y + S(22), card.w, S(30)), "No image open", FONT_BIG, T.text, ALIGN_CENTER);
         draw_text_in(rect(card.x, card.y + S(62), card.w, S(20)), "Drop a microscope image (.vsi, .tif), a config file or an image folder here,", FONT_NORMAL, T.text_dim, ALIGN_CENTER);
         draw_text_in(rect(card.x, card.y + S(84), card.w, S(20)), "or start on the right: 1 choose a config, 2 run the steps, 3 correct the images.", FONT_NORMAL, T.text_dim, ALIGN_CENTER);
-        draw_text_in(rect(card.x, card.y + S(114), card.w, S(18)), "buddy desktop", FONT_SMALL, T.text_off, ALIGN_CENTER);
+        static const char animation[] = "play the animation when buddy starts";
+        bool on = json_true(viewer_setting("start_animation"), true);
+        int aw = text_width(animation, FONT_NORMAL) + S(28);
+        if (ui_check(rect(card.x + (card.w - aw) / 2, card.y + S(122), aw, S(24)), animation, &on, 0)) viewer_setting_set("start_animation", json_bool(on));
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);

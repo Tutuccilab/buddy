@@ -32,6 +32,7 @@ void plat_fatal(const char *text);                     /* an error the program c
 double plat_scale(void);                               /* 1.0 = 96 dpi; BUDDY_SCALE overrides what the system says */
 void plat_size(int *w, int *h);                        /* the drawable area in pixels */
 void plat_present(const u32 *pixels, int w, int h);    /* 0x00RRGGBB, top row first */
+bool plat_vsync(void);                                 /* waits until the screen shows the picture; false: it cannot tell */
 bool plat_event(PlatEvent *e, int wait_ms);            /* next event; waits at most wait_ms (-1: until one arrives) */
 void plat_wake(void);                                  /* from any thread: plat_event returns PE_WAKE */
 void plat_title(const char *title);
