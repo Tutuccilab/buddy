@@ -22,4 +22,6 @@ void pipeline_stop_after_image(void);      /* the running step ends after the im
    (may be NULL). When it is nowhere it is downloaded from `url` with the system's curl (url may be NULL); fails
    with where to get the file and where to put it. */
 char *find_weights(const char *file, const char *extra_dir, const char *url);
+void models_folders(const char *chosen, const char *worked);   /* more folders to look in ("" or NULL: none) */
+const char *models_found_in(void);                             /* the folder a model was last found in; "" = none yet */
 #endif

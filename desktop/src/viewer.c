@@ -821,6 +821,9 @@ static void contrast_remember(Layer *l) {
     double v[2] = { l->lo, l->hi };
     Json *pair = json_list();
     json_push(pair, json_float(v[0])); json_push(pair, json_float(v[1]));
+    /* with the automatic limits of this image: another image gets the same change from its own automatic limits, not
+       these numbers (images differ in brightness, and a stack differs from its projection) */
+    json_push(pair, json_float(l->auto_lo)); json_push(pair, json_float(l->auto_hi));
     json_set(contrast_store(), l->name, pair);
     settings_dirty = true; settings_changed_at = now();
 }
@@ -834,8 +837,14 @@ static void contrast_recall(Viewer *v) {
         if (l->recalled || l->kind != LAYER_IMAGE) continue;
         l->recalled = true;
         Json *pair = json_get(contrast_store(), l->name);
-        if (!pair || pair->type != J_LIST || pair->n != 2) continue;
+        if (!pair || pair->type != J_LIST || pair->n != 4) continue;           /* two numbers: an older version, which copied the limits */
         double lo = json_num(pair->v[0], l->lo), hi = json_num(pair->v[1], l->hi);
+        double from_lo = json_num(pair->v[2], 0), from_hi = json_num(pair->v[3], 0);
+        if (from_hi > from_lo && l->auto_hi > l->auto_lo) {
+            double scale = (l->auto_hi - l->auto_lo) / (from_hi - from_lo);
+            lo = l->auto_lo + (lo - from_lo) * scale;
+            hi = l->auto_hi + (hi - from_hi) * scale;
+        }
         if (!(hi > lo) || hi <= l->range_lo || lo >= l->range_hi) continue;      /* does not fit this image: automatic */
         l->lo = MAX(lo, l->range_lo); l->hi = MIN(hi, l->range_hi);
         viewer_changed(v);

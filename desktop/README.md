@@ -1,7 +1,10 @@
 # buddy desktop (first try-out build)
 
 One program, no Python and no installation: `buddy.exe` (Windows) or `./buddy` (Linux, needs only X11).
-Keep the `models` folder next to the program.
+Keep the `models` folder next to the program, or choose where it is: **models folder** in the buddy pipeline panel
+(remembered; empty = `models` next to the program). When a model is missing, the message offers to choose the folder.
+The folder the models were last found in is remembered as well, so a program that was moved away from its models still
+finds them. From the command line: `--models <folder>`.
 
 ## Start
 - Double-click `buddy.exe`. Three panels on the right: **buddy pipeline**, **Spot tuning**, **Correct images**.

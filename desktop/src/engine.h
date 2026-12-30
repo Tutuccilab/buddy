@@ -108,6 +108,9 @@ Table engine_threshold(Arr log, Arr maxima, double threshold);                  
    the models folder. On the graphics card when there is one. */
 typedef struct { Table spots; double cut; bool no_valley, on_card; int candidates; } EngineGlint;
 EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file);
+/* the folders with the model files besides "models" next to the program (see find_weights in pipeline.c) */
+void engine_models_folders(const char *chosen, const char *worked);
+const char *engine_models_found_in(void);
 typedef struct { Table spots, regions; } EngineDecompose;                           /* spots: z, y, x; dense regions: z, y, x, nb_rna, area */
 EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3], const double radius_nm[3],
                                  double alpha, double beta, double gamma);

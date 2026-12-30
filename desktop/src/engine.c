@@ -58,6 +58,8 @@ EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double rad
     if (copied) arr_free(&s);
     return d;
 }
+void engine_models_folders(const char *chosen, const char *worked) { models_folders(chosen, worked); }
+const char *engine_models_found_in(void) { return models_found_in(); }
 EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file) {
     static Glint *net;
     static char *net_file;
@@ -68,7 +70,7 @@ EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *netwo
         if (stacks[k].d != stacks[0].d || stacks[k].h != stacks[0].h || stacks[k].w != stacks[0].w) fail("Glint: the spot channels do not have the same size.");
     }
     char *file = network_file && *network_file ? str_dup(network_file) : find_weights(GLINT_FILE, NULL, NULL);
-    if (!file_exists(file)) fail("The Glint network %s was not found.", file);
+    if (!file_exists(file)) fail("The model file %s was not found.", file);
     if (!net || !str_eq(net_file, file)) {
         glint_free(net);
         net = NULL;

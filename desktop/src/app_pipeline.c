@@ -329,6 +329,11 @@ static void pipeline_tab(Rect r) {
     }
     app_path_row(&col, "input folder", A.inputdir, sizeof A.inputdir, PICK_FOLDER, NULL, "Choose the folder with the microscope images");
     app_path_row(&col, "output folder", A.outputdir, sizeof A.outputdir, PICK_FOLDER, NULL, "Choose the folder for the results");
+    {   /* the folder with the networks; empty = the folder "models" next to the program. Remembered, not part of the config. */
+        static bool edited;
+        if (app_path_row(&col, "models folder", A.models, sizeof A.models, PICK_FOLDER, NULL, "Choose the folder with the models")) edited = true;
+        if (edited && !ui_typing()) { edited = false; app_models_changed(); }
+    }
     if (strcmp(P.counted_for, A.outputdir) && !ui_typing()) show_done();
     Rect row = cut_top(&col, ROW);
     if (ui_button(cut_left(&row, S(170)), "Create config file\xe2\x80\xa6", busy ? UI_DISABLED : 0)) { A.sub[0] = 1; if (!A.form.save_path[0]) config_defaults(); }

@@ -107,6 +107,8 @@ EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double rad
     (void)stack; (void)scale_nm; (void)radius_nm;
     fail("Spot detection " NOT_YET ".");
 }
+void engine_models_folders(const char *chosen, const char *worked) { (void)chosen; (void)worked; }
+const char *engine_models_found_in(void) { return ""; }
 EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file) {
     (void)stacks; (void)n; (void)target; (void)network_file;
     fail("Glint " NOT_YET ".");

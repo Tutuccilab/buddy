@@ -317,16 +317,29 @@ static struct {
     bool gpu;
 } M;
 
+/* Where the model files are looked for besides the folder "models" next to the program: the folder chosen in the window
+   (or with --models) and the folder they were last found in (the program may have been moved away from its models). */
+static char models_chosen[2048], models_worked[2048], models_found[2048];
+void models_folders(const char *chosen, const char *worked) {
+    snprintf(models_chosen, sizeof models_chosen, "%s", chosen ? chosen : "");
+    snprintf(models_worked, sizeof models_worked, "%s", worked ? worked : "");
+}
+const char *models_found_in(void) { return models_found; }
 char *find_weights(const char *file, const char *extra_dir, const char *url) {
     char *exe = exe_dir(), *home = home_dir();
-    char *dirs[5] = { path_join(exe, "models"), str_dup(exe), path_join(home, ".cellpose/models"), extra_dir && *extra_dir ? str_dup(extra_dir) : NULL, NULL };
     char *up = path_dir(exe);
-    dirs[4] = path_join(up, "models");                          /* desktop/../models: buddy's own models folder in a source tree */
-    for (int i = 0; i < 5; i++) {
+    char *dirs[7] = { path_join(exe, "models"), str_dup(exe), *models_chosen ? str_dup(models_chosen) : NULL, *models_worked ? str_dup(models_worked) : NULL,
+                      path_join(home, ".cellpose/models"), extra_dir && *extra_dir ? str_dup(extra_dir) : NULL,
+                      path_join(up, "models") };                /* desktop/../models: buddy's own models folder in a source tree */
+    for (int i = 0; i < 7; i++) {
         if (!dirs[i]) continue;
         char *p = path_join(dirs[i], file);
-        if (file_exists(p) && file_size(p) > 1000) return p;
+        if (file_exists(p) && file_size(p) > 1000) {
+            if (i != 4 && i != 5) snprintf(models_found, sizeof models_found, "%s", dirs[i]);
+            return p;
+        }
     }
+    if (*models_chosen) dirs[0] = dirs[2];                    /* downloads and the message name the chosen folder */
     char *target = path_join(extra_dir && *extra_dir ? extra_dir : dirs[0], file);
     if (url) {
         Guard g;
@@ -334,7 +347,7 @@ char *find_weights(const char *file, const char *extra_dir, const char *url) {
         if (TRY(&g)) {
             char *dir = path_dir(target), *part = str_fmt("%s.part", target);
             make_dirs(dir);
-            log_line("%s was not found in %s%s%s: downloading it (once) from %s", file, dirs[0], dirs[3] ? " or " : "", dirs[3] ? dirs[3] : "", url);
+            log_line("%s was not found in %s%s%s: downloading it (once) from %s", file, dirs[0], dirs[5] ? " or " : "", dirs[5] ? dirs[5] : "", url);
             const char *argv[] = { "curl", "-L", "--fail", "--silent", "--show-error", "-o", part, url, NULL };
             int code = run_command(argv);
             if (code == 0 && file_exists(part) && file_size(part) > 1000000) ok = file_rename(part, target);
@@ -343,8 +356,8 @@ char *find_weights(const char *file, const char *extra_dir, const char *url) {
         }
         if (ok && file_exists(target)) return target;
     }
-    fail("The model file %s was not found.%s%s\nPut it in the folder %s (next to the program) and run the step again.",
-         file, url ? "\nDownload it from " : "", url ? url : "", dirs[0]);
+    fail("The model file %s was not found in %s.%s%s\nChoose the folder that holds the models (\"models folder\" in the buddy pipeline panel, or --models), "
+         "or put the file in that folder, and run the step again.", file, dirs[0], url ? "\nIt can be downloaded from " : "", url ? url : "");
 }
 
 static void gpu_setup(const Config *c) {

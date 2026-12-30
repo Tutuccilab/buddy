@@ -32,6 +32,7 @@ typedef struct {
     bool quit;
     /* the experiment: shared by the Pipeline and the Correct images panels */
     char cfg_file[2048], inputdir[2048], outputdir[2048];
+    char models[2048];                          /* the chosen folder of the model files; "" = "models" next to the program */
     char status[600];                      /* right side of the status bar: what the program is doing */
     int jobs;                              /* background jobs that are running */
     ConfigForm form;
@@ -52,6 +53,7 @@ void app_page_end(Rect r);
 Rect app_field(Rect *col, const char *label);              /* a row: the label on the left, the returned rectangle for the field */
 bool app_path_row(Rect *col, const char *label, char *buf, int cap, PickMode mode, const char *ext, const char *title);   /* true when it changed */
 void app_note(Rect *col, const char *text, bool bad);
+void app_models_changed(void);                             /* A.models was changed: remember it and tell the engine */
 void app_set_config(const char *path);                     /* a config file was chosen: fill in the folders, load it in the Config tab */
 /* leave the open image: asks to save unsaved corrections first, then calls go(ctx) (not at all after Cancel) */
 void app_leave_image(void (*go)(void *ctx), void *ctx);

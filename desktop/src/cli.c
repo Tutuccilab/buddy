@@ -141,6 +141,7 @@ int cli_main(int argc, char **argv) {
         else if (str_eq(a, "--inputdir") && v) { inputdir = v; i++; }
         else if (str_eq(a, "--outputdir") && v) { outputdir = v; i++; }
         else if (str_eq(a, "--log") && v) { log = v; i++; }
+        else if (str_eq(a, "--models") && v) { models_folders(v, NULL); i++; }
         else if (str_eq(a, "--threads") && v) {
 #ifdef _WIN32
             SetEnvironmentVariableA("BUDDY_THREADS", v); _putenv_s("BUDDY_THREADS", v);

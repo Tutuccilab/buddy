@@ -85,7 +85,79 @@ static void read_inbox(void) {
     }
 }
 
+/* ---- the folder of the model files -------------------------------------------------------------------------------
+   Remembered in the settings twice: as it was chosen, and as the way from the program's folder to it. The second is
+   tried first, so that the program and its models can move together (another computer, a USB stick). The folder the
+   models were last found in is remembered too: a program moved away from its models folder still finds them. */
+static char models_worked[2048];
+static void slashes(char *p) { for (; *p; p++) if (*p == '\\') *p = '/'; }
+/* the way from folder `from` to `to`, NULL when there is none (another drive) */
+static char *way_between(const char *from, const char *to) {
+    char *a = str_dup(from), *b = str_dup(to);
+    slashes(a); slashes(b);
+    size_t la = strlen(a), lb = strlen(b);
+    while (la > 1 && a[la - 1] == '/') a[--la] = 0;
+    while (lb > 1 && b[lb - 1] == '/') b[--lb] = 0;
+    size_t same = 0, i = 0;
+    for (;; i++) {                                           /* the folders both paths start with */
+        bool end_a = !a[i] || a[i] == '/', end_b = !b[i] || b[i] == '/';
+        if (end_a && end_b) { same = i; if (!a[i] || !b[i]) break; continue; }
+        if (end_a || end_b || a[i] != b[i]) break;
+    }
+    if (same == 0 && a[0] != '/') return NULL;               /* nothing in common: C: and D: */
+    Buf out = {0};
+    for (const char *q = a + same; *q; q++) if (*q == '/' && q[1]) buf_add(&out, "../", 3);
+    const char *rest = b + same;
+    while (*rest == '/') rest++;
+    buf_add(&out, rest, strlen(rest));
+    if (!out.n) buf_add(&out, ".", 1);
+    buf_add(&out, "", 1);
+    return out.v;
+}
+static void models_tell(void) { engine_models_folders(A.models, models_worked); }
+void app_models_changed(void) {
+    Json *m = json_dict();
+    char *exe = exe_dir(), *way = *A.models ? way_between(exe, A.models) : NULL;
+    json_set(m, "path", json_str(A.models));
+    json_set(m, "from_program", way ? json_str(way) : json_null());
+    viewer_setting_set("models_folder", m);
+    viewer_settings_save();
+    models_tell();
+}
+static void models_start(void) {
+    const Json *m = viewer_setting("models_folder");
+    const char *path = json_text(json_get(m, "path"), ""), *way = json_text(json_get(m, "from_program"), "");
+    char *exe = exe_dir(), *moved = *way ? path_join(exe, way) : NULL;
+    snprintf(A.models, sizeof A.models, "%s", moved && dir_exists(moved) ? moved : path);
+    snprintf(models_worked, sizeof models_worked, "%s", json_text(viewer_setting("models_found_in"), ""));
+    models_tell();
+}
+/* once a frame: the folder a model was just found in is kept for the next time */
+static void models_watch(void) {
+    const char *found = engine_models_found_in();
+    char now_in[2048];
+    snprintf(now_in, sizeof now_in, "%s", found);
+    if (!*now_in || !strcmp(now_in, models_worked) || !dir_exists(now_in)) return;
+    snprintf(models_worked, sizeof models_worked, "%s", now_in);
+    viewer_setting_set("models_found_in", json_str(models_worked));
+    models_tell();
+}
+static void models_picked(const char *path, void *ctx) {
+    (void)ctx;
+    snprintf(A.models, sizeof A.models, "%s", path);
+    app_models_changed();
+    app_status("Models folder: %s. Run the step again.", A.models);
+}
+static void models_asked(int button, void *ctx) {
+    (void)ctx;
+    if (button == 0) dialog_pick(PICK_FOLDER, "Choose the folder with the models", *A.models ? A.models : NULL, NULL, models_picked, NULL);
+}
+
 void app_error(const char *what, const char *message) {
+    if (strstr(message, "The model file ") && strstr(message, " was not found")) {       /* see find_weights in pipeline.c */
+        dialog_message(what, message, NULL, "Choose models folder\xe2\x80\xa6|Close", models_asked, NULL);
+        return;
+    }
     /* a long message: the first line as the text, the rest as details */
     const char *nl = strchr(message, '\n');
     if (nl && strlen(message) > 300) {
@@ -307,6 +379,7 @@ static void right_dock(Rect r) {
 static void open_folder_picked(const char *path, void *ctx) { (void)ctx; review_open_folder(path); }
 
 static void frame(void) {
+    models_watch();
     ui_begin(pixels, win_w, win_h);
     Rect win = rect(0, 0, win_w, win_h);
     ui_block(dialog_open());                /* the four parts below cover the whole window; the canvas still holds the last picture, see viewer.c */
@@ -459,6 +532,7 @@ int app_main(int argc, char **argv) {
     config_defaults();
     log_hook = log_to_window;
     engine_preview = preview_to_window;
+    models_start();
     viewer_empty = live_canvas;
     ui_motion = json_true(viewer_setting("movement"), true);
     plat_live_redraw(live_redraw);

@@ -349,7 +349,8 @@ static char *apply_drawn_lines(Viewer *v) {
      DIC       a little dark, so that the colours of the channels show on top of it
      DAPI      the haze in the cells dark, the nuclei bright; taken from the maximum projection, so that it also fits the planes
      FISH      low: the glow of the cell right around the spots, so that the cells are dark; high: the brightness of the spots.
-               Without detected spots: percentiles far up in the picture.
+               Without detected spots (a raw image in Spot tuning): the same from spots looked for roughly, see
+               limits_from_blocks; percentiles far up in the picture when that finds too few.
    shown: the limits; full: the range of the sliders. */
 static double spot_surround(Arr a, i64 z, i64 y, i64 x) {
     double v[200];
@@ -362,13 +363,80 @@ static double spot_surround(Arr a, i64 z, i64 y, i64 x) {
     }
     return quantile_f64(v, (size_t)n, 0.25);
 }
+/* A FISH picture without detected spots (a raw image in Spot tuning): the spots are looked for roughly, so that the
+   limits come out as they do with detected spots. The picture is cut into blocks of 12 x 12 pixels of its maximum
+   projection; a block holds a spot when its brightest pixel stands out from the middle value of the block far more
+   than it does in most blocks. low: the glow around those spots (in the plane of the spot), high: their brightness. */
+static int by_double(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double block_middle(Arr a, int z, int y0, int x0, int size) {
+    double v[256];
+    int n = 0;
+    for (int y = y0; y < y0 + size; y++) for (int x = x0; x < x0 + size; x++) v[n++] = arr_get(a, ((size_t)z * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x);
+    qsort(v, (size_t)n, sizeof(double), by_double);
+    return v[n / 2];
+}
+static bool limits_from_blocks(Arr a, double *low, double *high) {
+    enum { B = 12 };
+    int bh = a.h / B, bw = a.w / B, blocks = bh * bw;
+    if (blocks < 64) return false;
+    size_t plane = (size_t)a.h * (size_t)a.w;
+    double *peak = NEW(double, blocks), *stand = NEW(double, blocks), *sorted = NEW(double, blocks);
+    int *peak_z = NEW(int, blocks);
+    for (int i = 0; i < blocks; i++) peak[i] = -1e300;
+    for (int z = 0; z < a.d; z++) {
+        if (a.type == U16) {                                  /* the usual case, without a call per pixel */
+            const u16 *p = (const u16 *)a.p + (size_t)z * plane;
+            for (int by = 0; by < bh; by++) for (int y = by * B; y < by * B + B; y++) {
+                const u16 *row = p + (size_t)y * (size_t)a.w;
+                for (int bx = 0; bx < bw; bx++) {
+                    u16 top = 0;
+                    for (int x = bx * B; x < bx * B + B; x++) if (row[x] > top) top = row[x];
+                    int i = by * bw + bx;
+                    if (top > peak[i]) { peak[i] = top; peak_z[i] = z; }
+                }
+            }
+        } else for (int by = 0; by < bh; by++) for (int bx = 0; bx < bw; bx++) for (int y = by * B; y < by * B + B; y++) for (int x = bx * B; x < bx * B + B; x++) {
+            double v = arr_get(a, (size_t)z * plane + (size_t)y * (size_t)a.w + (size_t)x);
+            int i = by * bw + bx;
+            if (v > peak[i]) { peak[i] = v; peak_z[i] = z; }
+        }
+    }
+    double *middle = NEW(double, blocks);
+    for (int i = 0; i < blocks; i++) {
+        middle[i] = block_middle(a, peak_z[i], i / bw * B, i % bw * B, B);
+        stand[i] = sorted[i] = peak[i] - middle[i];
+    }
+    /* how far the brightest pixel stands out in an ordinary block (noise), and how much that varies */
+    double usual = quantile_f64(sorted, (size_t)blocks, 0.5);
+    for (int i = 0; i < blocks; i++) sorted[i] = fabs(stand[i] - usual);
+    double spread = 1.4826 * quantile_f64(sorted, (size_t)blocks, 0.5);
+    double needed = usual + 6 * MAX(spread, 1e-9);
+    int n = 0;
+    double *values = NEW(double, blocks), *around = NEW(double, blocks);
+    for (int i = 0; i < blocks; i++) if (stand[i] > needed) { values[n] = peak[i]; around[n++] = middle[i]; }
+    bool ok = n >= 10;
+    if (ok) {
+        double glow = quantile_f64(around, (size_t)n, 0.85), glow_mid = quantile_f64(around, (size_t)n, 0.5);
+        double bright = quantile_f64(values, (size_t)n, 0.9), mid = quantile_f64(values, (size_t)n, 0.5);
+        *high = MAX(bright, glow + (mid - glow_mid));
+        *low = glow;
+        ok = *high > *low;
+    }
+    mem_free(peak); mem_free(stand); mem_free(sorted); mem_free(peak_z); mem_free(middle); mem_free(values); mem_free(around);
+    return ok;
+}
 bool app_auto_contrast(Arr a, const char *kind, const char *spots_file, double shown[2], double full[2]) {
     bool dic = str_eq(kind, "dic"), dapi = str_eq(kind, "dapi"), raw = str_eq(kind, "raw"), filtered = str_eq(kind, "filtered");
     size_t count = arr_count(a);
     if (!(dic || dapi || raw || filtered) || !count) return false;
     bool stack = a.d > 1;
     double mn = 1e300, mx = -1e300;
-    for (size_t i = 0; i < count; i++) { double v = arr_get(a, i); if (v < mn) mn = v; if (v > mx) mx = v; }
+    const u16 *fast = a.type == U16 ? (const u16 *)a.p : NULL;              /* the usual case, without a call per pixel */
+    if (fast) {
+        u16 lo = 65535, hi = 0;
+        for (size_t i = 0; i < count; i++) { u16 v = fast[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+        mn = lo; mx = hi;
+    } else for (size_t i = 0; i < count; i++) { double v = arr_get(a, i); if (v < mn) mn = v; if (v > mx) mx = v; }
     if (!(mx > mn)) return false;
     full[0] = mn; full[1] = mx;
     double low, high;
@@ -378,7 +446,9 @@ bool app_auto_contrast(Arr a, const char *kind, const char *spots_file, double s
         int step = (int)MAX(1, round_even(sqrt((double)a.h * (double)a.w / 1e6)));
         for (int y = 0; y < a.h; y += step) for (int x = 0; x < a.w; x += step) {
             double top = -1e300;
-            for (int z = 0; z < a.d; z++) top = MAX(top, arr_get(a, ((size_t)z * (size_t)a.h + (size_t)y) * (size_t)a.w + (size_t)x));
+            size_t at = (size_t)y * (size_t)a.w + (size_t)x, plane = (size_t)a.h * (size_t)a.w;
+            if (fast) for (int z = 0; z < a.d; z++) top = MAX(top, (double)fast[(size_t)z * plane + at]);
+            else for (int z = 0; z < a.d; z++) top = MAX(top, arr_get(a, (size_t)z * plane + at));
             PUSH(sample, top);
         }
         if (dic) {
@@ -426,6 +496,7 @@ bool app_auto_contrast(Arr a, const char *kind, const char *spots_file, double s
         }
         mem_free(spots.v);
     }
+    if (!have && raw) have = limits_from_blocks(a, &low, &high);
     if (!have) { low = pct_low; high = quantile_f64(sample.v, (size_t)sample.n, no_spots_high[stack ? 0 : 1] / 100); }
     mem_free(sample.v);
     low = MAX(low, mn);
