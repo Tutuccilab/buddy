@@ -48,6 +48,21 @@ Arr max_project(Arr s) {
     return m;
 }
 
+typedef struct { Arr s, m; int rows; } AllMaxJob;
+static void max_rows(void *ctx, int part) {
+    const AllMaxJob *j = ctx;
+    int y0 = part * j->rows, n = MIN(j->rows, j->s.h - y0);
+    size_t skip = (size_t)y0 * (size_t)j->s.w * (size_t)type_size(j->s.type);
+    Arr band = { j->s.type, 1, n, j->s.w, (char *)j->m.p + skip };
+    memcpy(band.p, (const char *)j->s.p + skip, (size_t)n * (size_t)j->s.w * (size_t)type_size(j->s.type));
+    for (int z = 1; z < j->s.d; z++) max_into(band, (const char *)arr_plane(j->s, z) + skip);
+}
+Arr max_project_all_cores(Arr s) {
+    AllMaxJob j = { s, arr_new(s.type, 1, s.h, s.w), 64 };
+    parallel_for((s.h + j.rows - 1) / j.rows, max_rows, &j);
+    return j.m;
+}
+
 /* ================================================================================================= TIFF, reading */
 typedef struct { int w, h, bits, format, compression, predictor, samples, tw, th, photometric; u64 *off, *len; int parts; } Page;
 typedef struct { const char *path; File *f; i64 size; bool be, big; Page *v; int n, cap; char *desc, *ij_labels; } Tiff;

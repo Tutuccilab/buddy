@@ -12,6 +12,7 @@ static inline size_t arr_count(Arr a) { return (size_t)a.d * (size_t)a.h * (size
 static inline void *arr_plane(Arr a, int z) { return (char *)a.p + (size_t)z * (size_t)a.h * (size_t)a.w * (size_t)type_size(a.type); }
 double arr_get(Arr a, size_t i);
 Arr arr_to(Arr a, PType t);                                    /* converted copy (numbers unchanged) */
+Arr max_project_all_cores(Arr stack);                          /* the same, for the window: never on the window thread beside a step */
 Arr max_project(Arr stack);                                    /* same type, d = 1 */
 
 /* ---- TIFF ---- */

@@ -154,5 +154,6 @@ void dialog_error(const char *text, const char *details);
 typedef void (*PickDone)(const char *path, void *ctx);   /* not called when the user cancels */
 void dialog_pick(PickMode mode, const char *title, const char *start, const char *ext, PickDone done, void *ctx);
 bool dialog_open(void);
+const char *dialog_text(void);                         /* what the open message says */
 void dialog_frame(Rect window);                          /* call last in the frame, after ui_block(false) */
 #endif

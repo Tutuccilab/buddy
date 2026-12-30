@@ -143,12 +143,12 @@ static void show_done(void) {
 }
 
 static void run_step(EngineStep step);
-static void continue_chain(void) {
+static void continue_chain(void) {                         /* the next step, or after the last one the result */
     if (P.chained && !P.stop_asked) {
         EngineStep next = P.chain[0];
         memmove(P.chain, P.chain + 1, sizeof(EngineStep) * (size_t)--P.chained);
         run_step(next);
-    } else P.chained = 0;
+    } else { P.chained = 0; review_show_result(live_image()); }
 }
 static void start_now(void *ctx) {
     bool overwrite = ctx != NULL;
@@ -264,9 +264,8 @@ void pipeline_tick(void) {
     else set_status(false, "%s (%s so far)", P.waiting, t);
 }
 
-static void review_go(void *ctx) { (void)ctx; A.panel = 2; A.sub[2] = 0; review_open_experiment(); }
 void pipeline_run_all(void) { run(STEP_READ, true); }
-void pipeline_open_review(void) { app_leave_image(review_go, NULL); }
+void pipeline_open_review(void) { A.panel = 2; A.sub[2] = 0; review_check(); }
 static void open_output(void) { if (dir_exists(A.outputdir)) plat_open_folder(A.outputdir); }
 
 /* "bud_classification": {"enabled": ...} of the chosen config file, shown and changed right in this panel: with it off
@@ -346,7 +345,7 @@ static void pipeline_tab(Rect r) {
     for (int s = 0; s < 5; s++) {
         Rect b = cut_top(&col, ROW);
         if (s == 3) {
-            if (ui_button(b, "4  Check and correct", (busy ? UI_DISABLED : 0) | UI_LEFT)) app_leave_image(review_go, NULL);
+            if (ui_button(b, "4  Check and correct", (busy ? UI_DISABLED : 0) | UI_LEFT)) pipeline_open_review();
             ui_tooltip(b, "Opens the images in the Correct images panel (previous / save / save + next / skip)");
             cut_top(&col, S(6));
             continue;

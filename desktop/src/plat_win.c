@@ -310,7 +310,13 @@ static bool pop(PlatEvent *e) {
     return true;
 }
 bool plat_event(PlatEvent *e, int wait_ms) {
-    DWORD start = GetTickCount();
+    /* a plain wait on Windows ends on the next tick of its clock, 15.6 ms apart: 1 ms can become 16, and movement would show
+       every second picture only. A precise timer (Windows 10 and later) wakes us on time, without a faster clock for all. */
+    static HANDLE timer;
+    static bool looked;
+    if (!looked) { looked = true; timer = CreateWaitableTimerExW(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS); }
+    LARGE_INTEGER hz, at, start;
+    QueryPerformanceFrequency(&hz); QueryPerformanceCounter(&start);
     for (;;) {
         if (pop(e)) return true;
         MSG m;
@@ -320,12 +326,16 @@ bool plat_event(PlatEvent *e, int wait_ms) {
         }
         if (pop(e)) return true;
         DWORD left = INFINITE;
+        DWORD timers = 0;
         if (wait_ms >= 0) {
-            DWORD passed = GetTickCount() - start;
-            if (passed >= (DWORD)wait_ms) return false;
-            left = (DWORD)wait_ms - passed;
+            QueryPerformanceCounter(&at);
+            double ms = wait_ms - (double)(at.QuadPart - start.QuadPart) * 1000 / (double)hz.QuadPart;
+            if (ms <= 0) return false;
+            left = (DWORD)ms + 1;
+            LARGE_INTEGER due = { .QuadPart = -(LONGLONG)(ms * 10000) - 1 };    /* in 100 ns, below zero: from now */
+            if (timer && ms < 100 && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) timers = 1;
         }
-        MsgWaitForMultipleObjects(0, NULL, FALSE, left, QS_ALLINPUT);   /* sleeps: no processor time while idle */
+        MsgWaitForMultipleObjects(timers, &timer, FALSE, left, QS_ALLINPUT);   /* sleeps: no processor time while idle */
     }
 }
 void plat_wake(void) {

@@ -64,6 +64,10 @@ void live_take(EnginePreview *p);                          /* takes it over */
 void live_start(void);                                     /* a step starts */
 void live_event(const EngineEvent *e);
 bool live_canvas(Rect r);                                  /* draws it; false: nothing to show */
+int live_caption_height(Rect canvas);                      /* the lines below it (what is done, the counts); 0: none */
+void live_caption(Rect r);
+const char *live_image(void);                              /* the image it shows */
+bool live_place(double *zoom, double *ox, double *oy, int *w, int *h);     /* where the picture lies, as in Viewer; the size of the canvas */
 void live_clear(void);
 
 /* ---- the panels ---- */
@@ -89,6 +93,11 @@ void review_open_folder(const char *folder);               /* one image folder (
 void review_open_experiment(void);                         /* "Open images" */
 bool review_unsaved(void);
 void review_channel_buttons(Rect *col);                    /* per-channel show/hide buttons above the layer list */
+void review_show_result(const char *stem);                 /* a step is done: the image and its layers take the place of the live view */
+void review_tick(void);                                    /* once per frame: opens it as soon as nothing else is loading */
+bool review_shows_result(void);
+void review_result_browse(Rect *line);                     /* the arrows to the other images of the run */
+void review_check(void);                                   /* step 4 */
 void review_results_changed(void);                         /* after a pipeline step: the open image is read again */
 void review_save(void (*then)(void *ctx), void *ctx);
 void review_keys(void);

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "app.h"
+#include "cells.h"
 
 enum { MOST_CHANNELS = 16 };
 typedef struct { char name[64]; Color color; bool dic; u8 *pic; double born; float *xy; int spots; double spots_born; } Channel;
@@ -32,6 +33,7 @@ static struct {
     double until;                  /* something fades or moves until then */
     u32 *comp;
     u32 *kept; Rect kept_at; bool kept_ok, kept_moves; double kept_time;                 /* the finished picture as it is in the window */
+    Rect at, in;                   /* where the picture lies, and the canvas around it */
 } L;
 
 static void masks_free(Masks *m) { free(m->map); free(m->gone); free(m->delay); free(m->color); memset(m, 0, sizeof *m); }
@@ -217,6 +219,30 @@ static inline void mask_pixel(int *a, const Shown *s, int x, int y) {
     bool edge = (x > 0 && s->map[i - 1] != k) || (x + 1 < L.w && s->map[i + 1] != k) || (y > 0 && s->map[i - (size_t)L.w] != k) || (y + 1 < L.h && s->map[i + (size_t)L.w] != k);
     over(a, s->color[k], edge ? s->line[k] : s->tint[k]);
 }
+enum { ROWS = 32 };                                        /* the work of one core at a time */
+typedef struct {
+    const Shown *cells, *nuclei;
+    int sy, sx, n, gone, bud;
+    const u8 *dic_pic; const u32 *dic_tab;
+    const u8 *pic[MOST_CHANNELS]; const u32 *tab[MOST_CHANNELS];
+} Compose;
+static void compose_rows(void *ctx, int part) {
+    const Compose *j = ctx;
+    for (int y = part * ROWS; y < MIN((part + 1) * ROWS, L.h); y++) for (int x = 0; x < L.w; x++) {
+        size_t i = (size_t)y * (size_t)L.w + (size_t)x;
+        int a[3], my = y - j->sy, mx = x - j->sx;
+        bool there = my >= 0 && mx >= 0 && my < L.h && mx < L.w;
+        size_t m = there ? (size_t)my * (size_t)L.w + (size_t)mx : 0;
+        u32 sum = there && j->dic_pic ? j->dic_tab[j->dic_pic[m]] : 0;
+        for (int k = 0; k < j->n; k++) sum += j->tab[k][j->pic[k][i]];
+        a[0] = MIN((int)(sum >> 20) * 2, 255); a[1] = MIN((int)(sum >> 10 & 1023) * 2, 255); a[2] = MIN((int)(sum & 1023) * 2, 255);
+        mask_pixel(a, j->cells, mx, my);
+        mask_pixel(a, j->nuclei, mx, my);
+        if (j->gone && there && L.cells.gone[m] > 0) over(a, T.error, j->gone);
+        if (j->bud && L.buds[i]) over(a, 0xffff3b30, j->bud);
+        L.comp[i] = (u32)a[0] << 16 | (u32)a[1] << 8 | (u32)a[2];
+    }
+}
 static void compose(void) {
     double strong[MOST_CHANNELS], move = L.shifted ? ui_smooth(ui_since(L.shift_born + 0.2, 0.9)) : 0;
     bool fluorescence = false;
@@ -239,8 +265,8 @@ static void compose(void) {
     int sy = (int)floor(L.dy * move + 0.5), sx = (int)floor(L.dx * move + 0.5);
     /* every channel as a table: the colour of each of its 256 brightnesses, three numbers packed in one */
     static u32 table[MOST_CHANNELS][256];
-    const u8 *pic[MOST_CHANNELS], *dic_pic = NULL;
-    const u32 *tab[MOST_CHANNELS], *dic_tab = NULL;
+    const u8 *pic[MOST_CHANNELS] = { 0 }, *dic_pic = NULL;
+    const u32 *tab[MOST_CHANNELS] = { 0 }, *dic_tab = NULL;
     int n = 0;
     for (int k = 0; k < L.channels; k++) {
         const Channel *c = &L.ch[k];
@@ -250,34 +276,20 @@ static void compose(void) {
         if (c->dic) { dic_pic = c->pic; dic_tab = table[k]; } else { pic[n] = c->pic; tab[n++] = table[k]; }
     }
     n = MIN(n, 7);
-    for (int y = 0; y < L.h; y++) for (int x = 0; x < L.w; x++) {
-        size_t i = (size_t)y * (size_t)L.w + (size_t)x;
-        int a[3], my = y - sy, mx = x - sx;
-        bool there = my >= 0 && mx >= 0 && my < L.h && mx < L.w;
-        size_t j = there ? (size_t)my * (size_t)L.w + (size_t)mx : 0;
-        u32 sum = there && dic_pic ? dic_tab[dic_pic[j]] : 0;
-        for (int k = 0; k < n; k++) sum += tab[k][pic[k][i]];
-        a[0] = MIN((int)(sum >> 20) * 2, 255); a[1] = MIN((int)(sum >> 10 & 1023) * 2, 255); a[2] = MIN((int)(sum & 1023) * 2, 255);
-        mask_pixel(a, &cells, mx, my);
-        mask_pixel(a, &nuclei, mx, my);
-        if (gone && there && L.cells.gone[j] > 0) over(a, T.error, gone);
-        if (bud && L.buds[i]) over(a, 0xffff3b30, bud);
-        L.comp[i] = (u32)a[0] << 16 | (u32)a[1] << 8 | (u32)a[2];
-    }
+    Compose j = { &cells, &nuclei, sy, sx, n, gone, bud, dic_pic, dic_tab, { 0 }, { 0 } };
+    memcpy(j.pic, pic, sizeof j.pic); memcpy(j.tab, tab, sizeof j.tab);
+    parallel_draw((L.h + ROWS - 1) / ROWS, compose_rows, &j);
     free(cells.tint); free(cells.line); free(nuclei.tint); free(nuclei.line);
 }
-static void stretch(Rect at) {                             /* comp into the window, smoothly enlarged or made smaller */
-    int pw;
-    u32 *px = ui_pixels(&pw);
-    Rect c = rect_and(at, clip_now());
-    double kx = (double)L.w / at.w, ky = (double)L.h / at.h;
-    int *from = malloc(sizeof(int) * 2 * (size_t)MAX(c.w, 1));          /* per column: the pixel left of it, and how far beyond (0..255) */
-    if (!from) return;
-    for (int x = 0; x < c.w; x++) {
-        double fx = CLAMP((c.x + x - at.x + 0.5) * kx - 0.5, 0, L.w - 1.001);
-        from[2 * x] = (int)fx; from[2 * x + 1] = (int)((fx - (int)fx) * 256);
-    }
-    for (int y = c.y; y < c.y + c.h; y++) {
+typedef struct { Rect at, c; double ky; const int *from; u32 *px; int pw; } Stretch;
+static void stretch_rows(void *ctx, int part) {
+    const Stretch *j = ctx;
+    Rect at = j->at, c = j->c;
+    double ky = j->ky;
+    const int *from = j->from;
+    u32 *px = j->px;
+    int pw = j->pw;
+    for (int y = c.y + part * ROWS; y < MIN(c.y + (part + 1) * ROWS, c.y + c.h); y++) {
         double fy = CLAMP((y - at.y + 0.5) * ky - 0.5, 0, L.h - 1.001);
         int y0 = MAX((int)fy, 0);
         u32 wy = (u32)((fy - y0) * 256);
@@ -290,6 +302,20 @@ static void stretch(Rect at) {                             /* comp into the wind
             px[(size_t)y * (size_t)pw + (size_t)x] = ((trb * iy + brb * wy) >> 8 & 0xff00ff) | ((tg * iy + bg * wy) >> 8 & 0xff00);
         }
     }
+}
+static void stretch(Rect at) {                             /* comp into the window, smoothly enlarged or made smaller */
+    int pw;
+    u32 *px = ui_pixels(&pw);
+    Rect c = rect_and(at, clip_now());
+    double kx = (double)L.w / at.w, ky = (double)L.h / at.h;
+    int *from = malloc(sizeof(int) * 2 * (size_t)MAX(c.w, 1));          /* per column: the pixel left of it, and how far beyond (0..255) */
+    if (!from) return;
+    for (int x = 0; x < c.w; x++) {
+        double fx = CLAMP((c.x + x - at.x + 0.5) * kx - 0.5, 0, L.w - 1.001);
+        from[2 * x] = (int)fx; from[2 * x + 1] = (int)((fx - (int)fx) * 256);
+    }
+    Stretch j = { at, c, ky, from, px, pw };
+    parallel_draw((c.h + ROWS - 1) / ROWS, stretch_rows, &j);
     free(from);
 }
 static void draw_spots(Rect at) {
@@ -323,6 +349,25 @@ static void chip(Rect *row, const char *id, Color dot, const char *text) {
     draw_text_in(rect(c.x + S(20), c.y, c.w - S(22), c.h), text, FONT_NORMAL, color_alpha(T.text, t), ALIGN_LEFT);
     cut_left(row, S(6));
 }
+static int nuclei_of(const Viewer *v) {                    /* of the image in view; counted once */
+    static long of = -1;
+    static int n;
+    if (of == v->emptied) return n;
+    of = v->emptied; n = -1;
+    for (int k = 0; k < v->layers.n; k++) {
+        const Layer *l = v->layers.v[k];
+        if (l->kind != LAYER_LABELS || !str_eq(l->name, "DAPI masks") || l->data.type != I32) continue;
+        size_t all = arr_count(l->data);
+        const i32 *m = l->data.p;
+        i32 top = 0;
+        for (size_t i = 0; i < all; i++) top = MAX(top, m[i]);
+        u8 *seen = calloc((size_t)top + 1, 1);
+        n = 0;
+        if (seen) for (size_t i = 0; i < all; i++) if (m[i] > 0 && !seen[m[i]]) { seen[m[i]] = 1; n++; }
+        free(seen);
+    }
+    return n;
+}
 static void caption(Rect r) {
     char text[700];
     Rect line = cut_top(&r, S(26));
@@ -332,6 +377,7 @@ static void caption(Rect r) {
         ui_tooltip(b, "Open the results in Correct images (step 4)");
         cut_right(&line, S(10));
     }
+    if (!L.running) review_result_browse(&line);
     Rect icon = cut_left(&line, S(28));
     double cx = icon.x + S(10), cy = icon.y + icon.h / 2.0;
     if (L.running) ui_spinner(cx, cy, 6.5 * ui_scale, T.accent_hover);
@@ -352,13 +398,28 @@ static void caption(Rect r) {
     cut_top(&r, S(6));
     line = cut_top(&r, S(24));
     ui_push_id(L.image, L.step);
-    if (L.cells.map) { snprintf(text, sizeof text, "%d cells", L.cells.n); chip(&line, "cells", 0xff58c7f3, text); }
-    if (L.nuclei.map) { snprintf(text, sizeof text, "%d nuclei", L.nuclei.n); chip(&line, "nuclei", 0xfff2a654, text); }
-    if (L.pairs >= 0 && L.buds) { snprintf(text, sizeof text, "%d with a bud", L.pairs); chip(&line, "pairs", 0xffff3b30, text); }
+    /* the counts are those of the image in view */
+    const Viewer *v = A.viewer;
+    bool result = !L.running && review_shows_result();
+    const Cells *cs = result ? cells_of_view(A.viewer) : NULL;
+    int n_cells = L.cells.map ? L.cells.n : -1, n_nuclei = L.nuclei.map ? L.nuclei.n : -1, n_pairs = L.buds ? L.pairs : -1;
+    if (result) {
+        if (n_pairs >= 0) { n_pairs = 0; for (int i = 0; cs && i < cs->n; i++) n_pairs += cs->v[i].bud_area > 0; }
+        if (n_cells >= 0) n_cells = cs ? cs->n : -1;
+        if (n_nuclei >= 0) n_nuclei = nuclei_of(v);
+    }
+    if (n_cells >= 0) { snprintf(text, sizeof text, "%d cells", n_cells); chip(&line, "cells", 0xff58c7f3, text); }
+    if (n_nuclei >= 0) { snprintf(text, sizeof text, "%d nuclei", n_nuclei); chip(&line, "nuclei", 0xfff2a654, text); }
+    if (n_pairs >= 0) { snprintf(text, sizeof text, "%d with a bud", n_pairs); chip(&line, "pairs", 0xffff3b30, text); }
     for (int i = 0; i < L.channels; i++) {
         const Channel *c = &L.ch[i];
         if (c->dic || ui_time() < c->born) continue;
-        if (c->xy) snprintf(text, sizeof text, "%s  %d spots", c->name, c->spots); else snprintf(text, sizeof text, "%s", c->name);
+        int spots = c->xy ? c->spots : -1;
+        for (int k = 0; result && spots >= 0 && k < v->layers.n; k++) {
+            const Layer *l = v->layers.v[k];
+            if (l->kind == LAYER_POINTS && str_eq(l->channel, c->name) && strstr(l->name, "spots detected")) { spots = l->points.n; break; }
+        }
+        if (spots >= 0) snprintf(text, sizeof text, "%s  %d spots", c->name, spots); else snprintf(text, sizeof text, "%s", c->name);
         ui_push_id("chip", i);
         chip(&line, "channel", c->color, text);
         ui_pop_id();
@@ -378,18 +439,17 @@ static void keep(Rect r) {                                 /* the canvas as it i
     L.kept_at = r; L.kept_ok = true; L.kept_time = ui_time();
 }
 bool live_canvas(Rect r) {
-    if (!L.on || r.w < S(120) || r.h < S(160)) return false;
-    Rect room = rect_inset(r, S(16)), foot = cut_bottom(&room, S(60));
-    cut_bottom(&room, S(8));
+    if (!L.on || r.w < S(120) || r.h < S(76)) return false;
+    Rect room = rect(r.x + S(16), r.y + S(16), r.w - S(32), r.h - S(16));
     if (!L.w) {                                            /* nothing to see yet: loading a network, or a step without pictures */
         draw_rect(r, T.canvas);
         if (L.running) ui_spinner(r.x + r.w / 2.0, r.y + r.h / 2.0 - S(20), 17 * ui_scale, T.accent_hover);
-        caption(foot);
         return true;
     }
     double k = MIN((double)room.w / L.w, (double)room.h / L.h);
     int w = MAX((int)(L.w * k), 1), h = MAX((int)(L.h * k), 1);
     Rect at = rect(room.x + (room.w - w) / 2, room.y + (room.h - h) / 2, w, h);
+    L.at = at; L.in = r;
     bool fading = ui_motion && ui_time() < L.until;
     /* while it moves it is made again 25 times a second at most, however often the window is drawn (the mouse, a click) */
     bool fresh = L.kept_moves ? fading && ui_time() - L.kept_time < 0.04 : true;
@@ -418,6 +478,18 @@ bool live_canvas(Rect r) {
             draw_rect(rect(x, at.y, 1, at.h), color_alpha(0xffbcd4ff, 0.10 * f * f));
         }
     }
-    caption(foot);
+    return true;
+}
+int live_caption_height(Rect canvas) { return L.on && canvas.w >= S(120) && canvas.h >= S(160) ? S(84) : 0; }
+void live_caption(Rect r) {
+    draw_rect(r, T.canvas);
+    caption(rect(r.x + S(16), r.y + S(8), r.w - S(32), S(60)));
+}
+const char *live_image(void) { return L.on ? L.image : ""; }
+bool live_place(double *zoom, double *ox, double *oy, int *w, int *h) {
+    if (!L.on || !L.w || !L.at.w) return false;
+    *zoom = (double)L.at.w / ((double)L.w * L.px);
+    *ox = (L.in.x - L.at.x) / *zoom; *oy = (L.in.y - L.at.y) / *zoom;
+    *w = L.in.w; *h = L.in.h;
     return true;
 }

@@ -26,6 +26,7 @@ void dialog_message(const char *title, const char *text, const char *details, co
 }
 void dialog_error(const char *text, const char *details) { dialog_message("Error", text, details, "OK", NULL, NULL); }
 bool dialog_open(void) { return messages.n > 0 || P.open; }
+const char *dialog_text(void) { return messages.n ? messages.v[0].text : ""; }
 
 static int rise;                                    /* how far below its place the dialog still is */
 static void message_frame(Rect win) {

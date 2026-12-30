@@ -165,6 +165,8 @@ static Layer *spots_layer(const char *name, const char *channel, Table t, Symbol
 }
 
 /* ---- Read image ---- */
+/* what the window needs of a new stack is made in the background job: its range, and its projection for "max projection" */
+static void projections_of(Viewer *nv) { for (int i = 0; i < nv->layers.n; i++) { Layer *l = nv->layers.v[i]; if (l->data.d > 1 && !l->proj.p) l->proj = max_project_all_cores(l->data); } }
 typedef struct { char cfg[2048], vsi[2048], dic[2048]; Viewer *nv; int channels; } ReadJob;
 static void read_work(void *ctx) {
     ReadJob *j = ctx;
@@ -197,6 +199,7 @@ static void read_work(void *ctx) {
             l->lo = l->auto_lo = limits[0]; l->hi = l->auto_hi = limits[1];
         }
     }
+    projections_of(nv);
     j->channels = r.n;
 }
 static void read_done(void *ctx, const char *error) {
@@ -275,17 +278,25 @@ static void read_tab(Rect *col) {
 }
 
 /* ---- Filter ---- */
-typedef struct { Arr in, out; double sigma[3]; char name[200], channel[48]; int cmap; } FilterJob;
-static void filter_work(void *ctx) { FilterJob *j = ctx; j->out = engine_filter(j->in, j->sigma); }
+typedef struct { Arr in; Viewer *nv; double sigma[3]; char name[200], channel[48]; int cmap; } FilterJob;
+static void filter_work(void *ctx) {
+    FilterJob *j = ctx;
+    Arr out = engine_filter(j->in, j->sigma);
+    char *name = str_fmt("%s background filtered", j->name);
+    j->nv = viewer_new();
+    Layer *l = viewer_add_image(j->nv, name, out, viewer_colormaps[j->cmap]);
+    snprintf(l->channel, sizeof l->channel, "%s", j->channel);
+    snprintf(l->group, sizeof l->group, "filtered");
+    projections_of(j->nv);
+    mem_free(name);
+}
 static void filter_done(void *ctx, const char *error) {
     FilterJob *j = ctx;
     if (error) { set_status(true, "%.800s", error); app_error("Background filter", error); free(j); return; }
     char *name = str_fmt("%s background filtered", j->name);
     drop_layer(name);
-    Layer *l = viewer_add_image(A.viewer, name, j->out, viewer_colormaps[j->cmap]);
-    snprintf(l->channel, sizeof l->channel, "%s", j->channel);
-    snprintf(l->group, sizeof l->group, "filtered");
-    viewer_select(A.viewer, l);
+    viewer_add_from(A.viewer, j->nv);
+    viewer_select(A.viewer, viewer_find(A.viewer, name));
     set_status(false, "%s made (sigma %g, %g, %g).", name, j->sigma[0], j->sigma[1], j->sigma[2]);
     mem_free(name);
     free(j);
@@ -320,12 +331,23 @@ static void filter_tab(Rect *col) {
 }
 
 /* ---- Detect ---- */
-typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; } DetectJob;
+typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; Viewer *nv; } DetectJob;
 static void detect_work(void *ctx) {
     DetectJob *j = ctx;
     j->out = engine_detect(j->in, j->scale, j->radius);
     j->spots = engine_threshold(j->out.log, j->out.maxima, j->threshold);
     j->above = counts_above(j->out.log, j->out.maxima);
+    /* the LoG image and the local maxima are kept (hidden), so that Threshold need not compute them again */
+    char *log_name = str_fmt("%s LoG filtered", j->channel), *max_name = str_fmt("%s local maxima", j->channel);
+    j->nv = viewer_new();
+    Layer *l = viewer_add_image(j->nv, log_name, j->out.log, viewer_colormaps[j->cmap]);
+    snprintf(l->channel, sizeof l->channel, "%s", j->channel);
+    l->visible = false;
+    l = viewer_add_labels(j->nv, max_name, j->out.maxima, COLORS_RANDOM);
+    snprintf(l->channel, sizeof l->channel, "%s", j->channel);
+    l->visible = false;
+    projections_of(j->nv);
+    mem_free(log_name); mem_free(max_name);
 }
 static void detect_done(void *ctx, const char *error) {
     DetectJob *j = ctx;
@@ -340,13 +362,7 @@ static void detect_done(void *ctx, const char *error) {
         if (str_starts(v->layers.v[i]->name, prefix)) viewer_remove(v, v->layers.v[i]);
         mem_free(prefix);
     }
-    /* the LoG image and the local maxima are kept (hidden), so that Threshold need not compute them again */
-    Layer *l = viewer_add_image(v, log_name, j->out.log, viewer_colormaps[j->cmap]);
-    snprintf(l->channel, sizeof l->channel, "%s", j->channel);
-    l->visible = false;
-    l = viewer_add_labels(v, max_name, j->out.maxima, COLORS_RANDOM);
-    snprintf(l->channel, sizeof l->channel, "%s", j->channel);
-    l->visible = false;
+    viewer_add_from(v, j->nv);
     spots_layer(name, j->channel, j->spots, SYM_DISC, 10);
     Meta *m = meta_of(j->channel);
     m->threshold = j->threshold;

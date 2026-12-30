@@ -30,6 +30,7 @@ typedef struct Layer {
     int cmap;                      /* index in viewer_colormaps */
     double lo, hi, range_lo, range_hi, auto_lo, auto_hi;
     bool recalled;                 /* the contrast remembered for a layer of this name has been looked up */
+    bool flat;                     /* an image without a z-stack to read */
     u8 *lut;
     double lut_lo, lut_hi;
     PType file_type;               /* labels: the type the file had, used again when saving */
@@ -63,6 +64,7 @@ typedef struct Viewer {
     double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
     Tool tool;
     Layer *lines;                  /* the shapes layer the line tool draws in */
+    long emptied;                  /* counts how often it was cleared: the same number means the same image */
     long edits;                    /* counts every change to a mask or a drawn line */
     char status[400];              /* what is under the mouse */
     /* inside */
@@ -72,7 +74,7 @@ typedef struct Viewer {
     int dx0, dy0, dx1, dy1;        /* the part of comp that is out of date */
     struct { Change *v; int n, cap; } undo, redo;
     int group;
-    bool projections, ask_stacks;  /* the layers are maximum projections of stacks that can be opened; the user asked for the stacks */
+    bool projections, want_stacks;     /* opened as maximum projections of stacks that can be read; the user wants the stacks (they arrive one by one) */
     bool stroke, panning, lining;
     int grab, grab_part;           /* the drawn line being dragged (-1 = none) and by what: 0 = whole line, 1 = first end, 2 = second end */
     VShape grab_from;              /* that line before the drag, with the mouse position of the grab in grab_y, grab_x */
@@ -114,6 +116,9 @@ void viewer_shapes_clear(Layer *l);
 Layer *viewer_find(Viewer *v, const char *name);
 void viewer_remove(Viewer *v, Layer *l);
 void viewer_move_after(Viewer *v, Layer *l, Layer *below);  /* l is drawn just above `below` */
+void viewer_add_from(Viewer *v, Viewer *from);             /* the layers that a background job made, on top */
+void viewer_stack_arrived(Viewer *v, Layer *l, Arr stack);
+void viewer_best_plane(Viewer *v);
 void viewer_take(Viewer *v, Viewer *from);                /* all layers of `from` replace those of v; `from` is freed */
 void viewer_changed(Viewer *v);                            /* a layer changed: draw the picture again */
 void viewer_select(Viewer *v, Layer *l);

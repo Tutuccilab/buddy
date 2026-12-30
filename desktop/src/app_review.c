@@ -25,6 +25,11 @@ static struct {
     bool type_on[6];
     struct { char name[48]; bool on; } channel[24];
     int channels;
+    /* the result of a step, shown by itself */
+    bool want, showing, check, browsed;     /* want: to be opened; showing: the open image is one; check: step 4 was asked while it was loading;
+                                      browsed: the user looked at another one than the last */
+    char want_stem[300];
+    long shown_as;
 } R;
 
 static void set_status(bool bad, const char *fmt, ...) PRINTF(2, 3);
@@ -530,12 +535,13 @@ static Arr read_projection(const char *file) {
 }
 
 typedef struct {
-    char folder[2048], stem[300];
+    char folder[2048], stem[300], cfg[2048];
     int index;
-    bool max_project;
     Viewer *nv;                    /* the layers, made in the background */
     char summary[1200];
+    bool result;                   /* opened by itself after a step, see review_show_result */
 } Load;
+static void still_wanted(const Load *L) { check_cancel(); if (L->result && pipeline_running()) fail("the next step has started"); }
 
 static char *in_folder(const char *folder, const char *name) { return path_join(folder, name); }
 static const char *prefer(const char *folder, const char *const *names, int n, char **path) {
@@ -548,8 +554,8 @@ static const char *prefer(const char *folder, const char *const *names, int n, c
 }
 static Layer *add_image(Load *L, const char *file, const char *name, const char *colormap, const char *group, const char *channel, bool visible) {
     if (!file_exists(file)) return NULL;
-    check_cancel();
-    Arr data = L->max_project ? read_projection(file) : tiff_read(file);
+    still_wanted(L);
+    Arr data = read_projection(file);
     Layer *l = viewer_add_image(L->nv, name, data, colormap);
     snprintf(l->group, sizeof l->group, "%s", group);
     if (channel) snprintf(l->channel, sizeof l->channel, "%s", channel);
@@ -573,13 +579,14 @@ static Layer *add_labels(Load *L, Arr data, const char *name, LabelColors colors
 /* in_cell / outside: the two shades of the channel's colour; without cells every spot gets in_cell */
 static void add_spots(Load *L, const char *file, const char *name, const char *channel, const Layer *cells, Symbol symbol, Color in_cell, Color outside) {
     if (!file_exists(file)) return;
+    still_wanted(L);
     Table t = npy_read(file);
     if (t.cols != 3 && t.cols != 5 && t.cols != 6) fail("%s: unexpected number of columns (%d)", path_name(file), t.cols);
     Layer *l = viewer_add_points(L->nv, name, symbol);
     snprintf(l->group, sizeof l->group, "spots");
     snprintf(l->channel, sizeof l->channel, "%s", channel);
     l->opacity = symbol == SYM_DOT ? 0.95 : 0.55;              /* the counted spots clear, the rings of the detection quieter */
-    l->has_z = !L->max_project;
+    l->has_z = true;
     for (int i = 0; i < t.n; i++) {
         const i64 *row = t.v + (size_t)i * (size_t)t.cols;
         i32 label = t.cols == 6 ? (i32)row[5] : cells ? viewer_label_at(cells, 0, (int)row[1], (int)row[2]) : 1;
@@ -617,6 +624,15 @@ static void flag_counts(Buf *b, const Csv *c) {
 }
 
 /* All layers of one image, grouped and ordered from the bottom up (read_smfish_json + _open of the plugin). */
+static const char *colormap_in(const Json *c, const char *channel) {         /* "channels": {channel: {"colormap": ...}} somewhere in a config */
+    if (!c || (c->type != J_DICT && c->type != J_LIST)) return NULL;
+    if (c->type == J_DICT) {
+        const char *own = json_text(json_get(json_get(json_get(c, "channels"), channel), "colormap"), NULL);
+        if (own) return own;
+    }
+    for (int i = 0; i < c->n; i++) { const char *found = colormap_in(c->v[i], channel); if (found) return found; }
+    return NULL;
+}
 static void load_image(void *ctx) {
     Load *L = ctx;
     Viewer *nv = L->nv = viewer_new();
@@ -639,8 +655,19 @@ static void load_image(void *ctx) {
     StrList channels = {0};
     for (int i = 0; results && results->type == J_DICT && i < results->n; i++)
         if (results->v[i]->type == J_DICT && json_get(results->v[i], "colormap")) PUSH(channels, results->keys[i]);
+    /* before step 3 there are no such entries yet: the channels that step 1 read, in the colours of the config file */
+    const Json *was_read = json_get(json_get(json_get(results, "settings"), "read"), "channels");
+    Json *config = NULL;
+    if (!channels.n && was_read && was_read->type == J_DICT) {
+        for (int i = 0; i < was_read->n; i++) if (!str_eq(was_read->keys[i], "DAPI")) PUSH(channels, was_read->keys[i]);
+        Guard g;
+        if (file_exists(L->cfg) && !dir_exists(L->cfg) && TRY(&g)) { config = json_load(L->cfg); guard_ok(&g); }
+    }
     const char **wanted = NEW(const char *, channels.n + 1), **colour = NEW(const char *, channels.n + 1);
-    for (int i = 0; i < channels.n; i++) wanted[i] = json_text(json_get(json_get(results, channels.v[i]), "colormap"), "gray");
+    for (int i = 0; i < channels.n; i++) {
+        const char *of_config = colormap_in(config, channels.v[i]);
+        wanted[i] = json_text(json_get(json_get(results, channels.v[i]), "colormap"), of_config ? of_config : "gray");
+    }
     viewer_distinct_colormaps(wanted, channels.n, colour);
     for (int i = 0; i < channels.n; i++) {
         const char *ch = channels.v[i];
@@ -765,10 +792,67 @@ static void load_image(void *ctx) {
 }
 
 static void review_pick_folder(void);
+/* The z-stacks of an image that was opened as projections: read in the background once they are wanted, one layer at a
+   time and only the layers that are shown. Ticking and unticking meanwhile only changes what is wanted: nothing piles up. */
+typedef struct { char file[2400], name[200]; long as; bool flat; Arr data; } StackJob;
+static bool stack_job;
+static void stack_work(void *ctx) {
+    StackJob *j = ctx;
+    j->flat = !file_exists(j->file) || tiff_info(j->file).planes <= 1;
+    if (!j->flat) j->data = tiff_read(j->file);
+}
+static void stack_done(void *ctx, const char *error) {
+    StackJob *j = ctx;
+    Viewer *v = A.viewer;
+    stack_job = false;
+    Layer *l = v->emptied == j->as ? viewer_find(v, j->name) : NULL;
+    if (error) {
+        if (l) { v->want_stacks = false; v->max_proj = true; app_error("The z-stack could not be read", error); }
+    } else if (l && l->kind == LAYER_IMAGE && l->data.d <= 1 && !j->flat) viewer_stack_arrived(v, l, j->data);
+    else {
+        if (l) l->flat = true;
+        arr_free(&j->data);
+    }
+    free(j);
+    ui_refresh();
+}
+static void stacks_tick(void) {
+    Viewer *v = A.viewer;
+    if (!v->projections) return;
+    R.max_project = !v->want_stacks;
+    if (!v->want_stacks || stack_job || pipeline_running() || R.loading) return;
+    for (int i = v->layers.n - 1; i >= 0; i--) {
+        Layer *l = v->layers.v[i];
+        if (l->kind != LAYER_IMAGE || !l->visible || l->flat || l->data.d > 1) continue;
+        bool filtered = str_eq(l->group, "filtered");
+        const char *channel = str_eq(l->name, "DAPI") ? "DAPI" : l->channel;
+        if (!*channel) { l->flat = true; continue; }        /* DIC: one plane */
+        StackJob *j = calloc(1, sizeof *j);
+        snprintf(j->file, sizeof j->file, "%s/%s%s.tif", R.folder, channel, filtered ? "_filtered" : "");
+        snprintf(j->name, sizeof j->name, "%s", l->name);
+        j->as = v->emptied;
+        stack_job = true;
+        char *what = str_fmt("Reading the z-stack of %s\xe2\x80\xa6", channel);
+        app_job(what, stack_work, stack_done, j);
+        mem_free(what);
+        return;
+    }
+}
+
+static bool has_group(const Viewer *v, const char *group) { for (int i = 0; i < v->layers.n; i++) if (str_eq(v->layers.v[i]->group, group)) return true; return false; }
 static void loaded(void *ctx, const char *error) {
     Load *L = ctx;
     Viewer *v = A.viewer, *nv = L->nv;
     R.loading = false;
+    bool check = R.check, late = L->result && (pipeline_running() || (v->layers.n && !review_shows_result()));      /* the next step runs already, or another image was opened */
+    R.check = false;
+    if (L->result && (error || late)) {
+        if (!error) { viewer_clear(nv); mem_free(nv->layers.v); mem_free(nv); }
+        else if (!pipeline_running()) set_status(true, "%s could not be opened: %.900s", L->stem, error);
+        free(L);
+        if (check && !pipeline_running()) review_open_experiment();
+        return;
+    }
     if (error) {
         set_status(true, "%s could not be opened: %.900s", L->stem, error);
         app_error("The image could not be opened", error);
@@ -782,22 +866,20 @@ static void loaded(void *ctx, const char *error) {
         else group_arrived(l);
         if (old && old->kind == LAYER_LABELS && l->kind == LAYER_LABELS) { l->contour = old->contour; l->brush = old->brush; l->opacity = old->opacity; }
     }
+    if (L->result && !has_group(nv, "filtered"))            /* before step 3 the channels themselves are what there is to see */
+        for (int i = 0; i < nv->layers.n; i++) if (str_eq(nv->layers.v[i]->group, "raw")) nv->layers.v[i]->visible = true;
+    bool first = !v->layers.n;
     viewer_take(v, nv);
+    R.showing = L->result; R.shown_as = v->emptied;
+    if (L->result && first && live_place(&v->zoom, &v->ox, &v->oy, &v->fit_w, &v->fit_h)) {       /* exactly where the live view had it */
+        v->fit = false;
+        v->fit_zoom = v->zoom; v->fit_ox = v->ox; v->fit_oy = v->oy;
+    }
     int pairs, orphans;
     update_links(v, &pairs, &orphans);
     Layer *buds = viewer_find(v, BUDS);
-    if (buds) { buds->selected = BUD; viewer_select(v, buds); v->tool = TOOL_PAINT; }
-    v->projections = L->max_project;
-    if (v->nz > 1) {
-        /* a stack opens at the plane where the spots are (the middle of the stack without spots), not at the blurred first one */
-        double sum = 0; long count = 0;
-        for (int i = 0; i < v->layers.n; i++) {
-            Layer *pl = v->layers.v[i];
-            if (pl->kind != LAYER_POINTS || !pl->has_z) continue;
-            for (int k = 0; k < pl->points.n; k++) { sum += pl->points.v[k].z; count++; }
-        }
-        v->z = CLAMP(count ? (int)(sum / (double)count + 0.5) : v->nz / 2, 0, v->nz - 1);
-    }
+    if (buds) { buds->selected = BUD; viewer_select(v, buds); if (!L->result) v->tool = TOOL_PAINT; }      /* no stray paint while the pipeline is in view */
+    v->projections = true; v->max_proj = R.max_project; v->want_stacks = !R.max_project;       /* see stacks_tick */
     v->edits = 0;
     R.saved_edits = 0;
     R.current = L->index;
@@ -811,13 +893,15 @@ static void loaded(void *ctx, const char *error) {
     plat_title(title);
     mem_free(title);
     free(L);
+    if (check) review_check();
 }
-static void start_load(const char *folder, const char *stem, int index) {
-    if (R.loading || A.jobs) { set_status(true, "The program is busy (%s) - try again when it is done.", A.status); return; }
+static void start_load(const char *folder, const char *stem, int index, bool result) {
+    if (R.loading || A.jobs > (stack_job ? 1 : 0)) { set_status(true, "The program is busy (%s) - try again when it is done.", A.status); return; }
     Load *L = calloc(1, sizeof *L);
     snprintf(L->folder, sizeof L->folder, "%s", folder);
     snprintf(L->stem, sizeof L->stem, "%s", stem);
-    L->index = index; L->max_project = R.max_project;
+    L->index = index; L->result = result;
+    snprintf(L->cfg, sizeof L->cfg, "%s", A.cfg_file);
     R.loading = true;
     char *what = str_fmt("Opening %s\xe2\x80\xa6", stem);
     app_job(what, load_image, loaded, L);
@@ -828,13 +912,13 @@ static void open_now(void *ctx) {
     if (i < 0 || i >= R.images.n) return;
     EngineImage *im = &R.images.v[i];
     if (im->stage == STAGE_NONE) { set_status(true, "%s has not been processed yet: run steps 1-3 of the buddy pipeline first.", im->stem); return; }
-    start_load(im->folder, im->stem, i);
+    start_load(im->folder, im->stem, i, false);
 }
 static void open_index(int i) { app_leave_image(open_now, (void *)(intptr_t)i); }
 /* Read the open image again, for example after the projection option changed */
 static void reopen_now(void *ctx) {
     (void)ctx;
-    if (R.folder[0]) start_load(R.folder, R.stem, R.current);
+    if (R.folder[0]) start_load(R.folder, R.stem, R.current, false);
 }
 
 static void list_images(const char *select_folder) {
@@ -883,7 +967,7 @@ static void open_folder_now(void *ctx) {
         list_images(full);
         int index = R.current;
         R.current = -1;
-        start_load(full, path_name(full), index);
+        start_load(full, path_name(full), index, false);
     }
     mem_free(full); mem_free(parent); mem_free(json);
 }
@@ -952,8 +1036,8 @@ static bool save_now(void) {
     if (!ok) { mem_free(applied); return false; }
     R.saved_edits = v->edits;
     if (R.current >= 0 && R.current < R.images.n) { R.saved[R.current] = true; R.images.v[R.current].corrected = true; }
-    set_status(false, "saved corrected masks for %s - %d bud(s) linked to a mother (%d newly linked), %d without mother%s%s - saved in %.1f s",
-               R.stem, pairs, (int)newly, orphans, orphans ? " - see the white circles" : "", applied ? applied : "", now() - tic);
+    set_status(false, "%s saved in %.1f\xc2\xa0s: %d bud(s) linked to a mother (%d new), %d without mother%s%s",
+               R.stem, now() - tic, pairs, (int)newly, orphans, orphans ? " - see the white circles" : "", applied ? applied : "");
     snprintf(R.bud_status, sizeof R.bud_status, "%d bud(s) linked to a mother, %d without mother.", pairs, orphans);
     log_line("%s", R.status);
     app_toast(false, "Corrected masks of %s saved", R.stem);
@@ -988,60 +1072,18 @@ void review_keys(void) {
     if (ui_key('L', 0)) new_line_layer();
 }
 
-static void images_tab(Rect r) {
+/* the image that is open, previous / save / next, and what happened: at the bottom of every tab, always in the same place */
+static void image_bar(Rect *col) {
     Viewer *v = A.viewer;
     bool busy = R.loading || pipeline_running();
-    Rect col = r;
-    if (app_path_row(&col, "config file", A.cfg_file, sizeof A.cfg_file, PICK_OPEN, ".json", "Choose a config file")) {
-        app_set_config(A.cfg_file);
-        if (file_exists(A.cfg_file) && !dir_exists(A.cfg_file)) set_status(false, "%s loaded - check the folders, then Open images", path_name(A.cfg_file));
-    }
-    app_path_row(&col, "input folder", A.inputdir, sizeof A.inputdir, PICK_FOLDER, NULL, "Choose the folder with the microscope images");
-    app_path_row(&col, "output folder", A.outputdir, sizeof A.outputdir, PICK_FOLDER, NULL, "Choose the folder with the results");
-    Rect row = cut_top(&col, ROW);
-    if (ui_button(cut_left(&row, S(120)), "Open images", (busy ? UI_DISABLED : 0) | UI_PRIMARY)) review_open_experiment();
-    cut_left(&row, GAP);
-    Rect one = cut_left(&row, S(160));
-    if (ui_button(one, "Open one folder\xe2\x80\xa6", busy ? UI_DISABLED : 0)) review_pick_folder();
-    ui_tooltip(one, "Open one image folder (the folder with img.json) without a config file (Ctrl+O)");
-    cut_top(&col, S(4));
-    row = cut_top(&col, ROW);
-    if (ui_check(row, "show stacks as maximum projections (fast)", &R.max_project, busy ? UI_DISABLED : 0) && R.folder[0] && v->layers.n)
-        app_leave_image(reopen_now, NULL);
-    ui_tooltip(row, "Off: the whole z-stacks are read (slower, more memory); the z slider under the image then works.\nThe open image is read again when you change this.");
-    cut_top(&col, S(4));
-    /* the buttons and the status stay at the bottom, the list takes the rest */
-    int status_h = R.status[0] ? draw_text_wrap(rect(0, 0, col.w, 0), R.status, FONT_NORMAL, 0, false) : 0;
-    status_h = MIN(status_h, S(130));
-    Rect status = cut_bottom(&col, status_h);
-    cut_bottom(&col, GAP);
-    Rect buttons = cut_bottom(&col, ROW);
-    cut_bottom(&col, GAP);
-    Rect title = cut_bottom(&col, S(22));
-    cut_bottom(&col, S(6));
-    draw_round(col, S(4), T.field);
-    Rect list = ui_scroll_begin("image list", rect_inset(col, S(3)));
-    Rect clip = clip_now();
-    if (!R.images.n) draw_text_in(cut_top(&list, S(30)), "  The images of the experiment are listed here.", FONT_NORMAL, T.text_off, ALIGN_LEFT);
-    for (int i = 0; i < R.images.n; i++) {
-        EngineImage *im = &R.images.v[i];
-        Rect item = cut_top(&list, S(24));
-        if (item.y + item.h < clip.y || item.y > clip.y + clip.h) continue;
-        ui_push_id("image", i);
-        if (ui_selectable(item, "row", i == R.current) && !busy && i != R.current) open_index(i);
-        ui_pop_id();
-        static const char *const stage[] = { "not processed", "read", "segmented", "spots done" };
-        const char *state = R.saved[i] ? "saved \xe2\x9c\x93" : im->stage == STAGE_SPOTS && im->bud_model ? "bud model" : stage[im->stage];
-        Rect num = cut_left(&item, S(30));
-        char t[16];
-        snprintf(t, sizeof t, "%d", i + 1);
-        draw_text_in(rect(num.x, num.y, num.w - S(6), num.h), t, FONT_SMALL, T.text_off, ALIGN_RIGHT);
-        Rect st = cut_right(&item, S(92));
-        draw_text_in(rect(st.x, st.y, st.w - S(6), st.h), state, FONT_SMALL, R.saved[i] ? T.ok : im->stage == STAGE_NONE ? T.text_off : T.text_dim, ALIGN_RIGHT);
-        draw_text_in(item, im->stem, FONT_NORMAL, im->stage == STAGE_NONE ? T.text_off : T.text, ALIGN_LEFT);
-        if (text_width(im->stem, FONT_NORMAL) > item.w) ui_tooltip(item, im->stem);
-    }
-    ui_scroll_end(list);
+    int status_h = R.status[0] ? draw_text_wrap(rect(0, 0, col->w, 0), R.status, FONT_NORMAL, 0, false) : 0;
+    status_h = CLAMP(status_h, 2 * draw_text_wrap(rect(0, 0, col->w, 0), "x", FONT_NORMAL, 0, false), S(130));      /* room for two lines: the buttons stay where they are */
+    Rect status = cut_bottom(col, status_h);
+    cut_bottom(col, GAP);
+    Rect buttons = cut_bottom(col, ROW);
+    cut_bottom(col, GAP);
+    Rect title = cut_bottom(col, S(22));
+    cut_bottom(col, S(6));
     Rect dot = cut_right(&title, review_unsaved() ? text_width("not saved", FONT_SMALL) + S(4) : 0);
     if (dot.w) draw_text_in(dot, "not saved", FONT_SMALL, T.warn, ALIGN_RIGHT);
     draw_text_in(title, R.title[0] ? R.title : "no image open", FONT_NORMAL | FONT_BOLD, R.title[0] ? T.text : T.text_off, ALIGN_LEFT);
@@ -1070,6 +1112,55 @@ static void images_tab(Rect r) {
     draw_text_wrap(status, R.status, FONT_NORMAL, R.status_bad ? T.error : T.text_dim, true);
     clip_pop();
     if (status_h >= S(130)) ui_tooltip(status, R.status);
+}
+
+static void images_tab(Rect r) {
+    Viewer *v = A.viewer;
+    bool busy = R.loading || pipeline_running();
+    Rect col = r;
+    if (app_path_row(&col, "config file", A.cfg_file, sizeof A.cfg_file, PICK_OPEN, ".json", "Choose a config file")) {
+        app_set_config(A.cfg_file);
+        if (file_exists(A.cfg_file) && !dir_exists(A.cfg_file)) set_status(false, "%s loaded - check the folders, then Open images", path_name(A.cfg_file));
+    }
+    app_path_row(&col, "input folder", A.inputdir, sizeof A.inputdir, PICK_FOLDER, NULL, "Choose the folder with the microscope images");
+    app_path_row(&col, "output folder", A.outputdir, sizeof A.outputdir, PICK_FOLDER, NULL, "Choose the folder with the results");
+    Rect row = cut_top(&col, ROW);
+    if (ui_button(cut_left(&row, S(120)), "Open images", (busy ? UI_DISABLED : 0) | UI_PRIMARY)) review_open_experiment();
+    cut_left(&row, GAP);
+    Rect one = cut_left(&row, S(160));
+    if (ui_button(one, "Open one folder\xe2\x80\xa6", busy ? UI_DISABLED : 0)) review_pick_folder();
+    ui_tooltip(one, "Open one image folder (the folder with img.json) without a config file (Ctrl+O)");
+    cut_top(&col, S(4));
+    row = cut_top(&col, ROW);
+    if (ui_check(row, "show stacks as maximum projections (fast)", &R.max_project, 0) && v->projections) {
+        v->max_proj = R.max_project; v->want_stacks = !R.max_project;
+        viewer_changed(v);
+    }
+    ui_tooltip(row, "Off: the whole z-stacks are read in the background (more memory); the z slider under the image then works.\nThe same as the box \"max projection\" under the image.");
+    cut_top(&col, S(4));
+    draw_round(col, S(4), T.field);
+    Rect list = ui_scroll_begin("image list", rect_inset(col, S(3)));
+    Rect clip = clip_now();
+    if (!R.images.n) draw_text_in(cut_top(&list, S(30)), "  The images of the experiment are listed here.", FONT_NORMAL, T.text_off, ALIGN_LEFT);
+    for (int i = 0; i < R.images.n; i++) {
+        EngineImage *im = &R.images.v[i];
+        Rect item = cut_top(&list, S(24));
+        if (item.y + item.h < clip.y || item.y > clip.y + clip.h) continue;
+        ui_push_id("image", i);
+        if (ui_selectable(item, "row", i == R.current) && !busy && i != R.current) open_index(i);
+        ui_pop_id();
+        static const char *const stage[] = { "not processed", "read", "segmented", "spots done" };
+        const char *state = R.saved[i] ? "saved \xe2\x9c\x93" : im->stage == STAGE_SPOTS && im->bud_model ? "bud model" : stage[im->stage];
+        Rect num = cut_left(&item, S(30));
+        char t[16];
+        snprintf(t, sizeof t, "%d", i + 1);
+        draw_text_in(rect(num.x, num.y, num.w - S(6), num.h), t, FONT_SMALL, T.text_off, ALIGN_RIGHT);
+        Rect st = cut_right(&item, S(92));
+        draw_text_in(rect(st.x, st.y, st.w - S(6), st.h), state, FONT_SMALL, R.saved[i] ? T.ok : im->stage == STAGE_NONE ? T.text_off : T.text_dim, ALIGN_RIGHT);
+        draw_text_in(item, im->stem, FONT_NORMAL, im->stage == STAGE_NONE ? T.text_off : T.text, ALIGN_LEFT);
+        if (text_width(im->stem, FONT_NORMAL) > item.w) ui_tooltip(item, im->stem);
+    }
+    ui_scroll_end(list);
 }
 
 static void buds_tab(Rect r) {
@@ -1199,12 +1290,78 @@ static void review_pick_folder(void) { dialog_pick(PICK_FOLDER, "Open an image f
    corrections (those are never thrown away without asking) */
 static bool results_stale;
 void review_results_changed(void) { results_stale = true; }
+
+/* ---- after a step: the image it worked on opens by itself, with its layers, where the live view showed it ---- */
+void review_show_result(const char *stem) { R.want = true; snprintf(R.want_stem, sizeof R.want_stem, "%s", stem); ui_refresh(); }
+bool review_shows_result(void) { return R.showing && A.viewer->emptied == R.shown_as; }
+void review_tick(void) {
+    stacks_tick();
+    if (!R.want) return;
+    if (pipeline_running()) { R.want = false; return; }
+    if (A.jobs || R.loading || dialog_open()) return;
+    R.want = false;
+    if (A.viewer->layers.n || (A.panel == 2 && R.folder[0])) return;      /* the user opened something; this panel reads its own image again */
+    start_once();
+    list_images(NULL);
+    int k = -1;
+    for (int i = 0; i < R.images.n; i++) {
+        if (R.images.v[i].stage == STAGE_NONE) continue;
+        k = i;
+        if (str_eq(path_name(R.images.v[i].folder), R.want_stem)) break;
+    }
+    if (k < 0) return;
+    results_stale = R.browsed = false;
+    start_load(R.images.v[k].folder, R.images.v[k].stem, k, true);
+}
+static void browse_now(void *ctx) {
+    int i = (int)(intptr_t)ctx;
+    if (R.loading || A.jobs > (stack_job ? 1 : 0) || i < 0 || i >= R.images.n) return;
+    R.browsed = true;
+    start_load(R.images.v[i].folder, R.images.v[i].stem, i, true);
+}
+/* "image 3/12: name" and the arrows, at the right end of the line under the picture; an image is read when it is shown */
+void review_result_browse(Rect *line) {
+    int before = -1, after = -1, n = 0, at = 0;
+    if (!review_shows_result()) return;
+    for (int i = 0; i < R.images.n; i++) {
+        if (R.images.v[i].stage == STAGE_NONE) continue;
+        n++;
+        if (i < R.current) before = i;
+        else if (i == R.current) at = n;
+        else if (after < 0) after = i;
+    }
+    if (n < 2) return;
+    bool busy = R.loading || A.jobs > (stack_job ? 1 : 0);
+    Rect b = cut_right(line, S(28));
+    if (ui_button(b, "\xe2\x96\xb6", busy || after < 0 ? UI_DISABLED : 0)) app_leave_image(browse_now, (void *)(intptr_t)after);
+    ui_tooltip(b, "Show the next image of this run");
+    cut_right(line, S(4));
+    b = cut_right(line, S(28));
+    if (ui_button(b, "\xe2\x97\x80", busy || before < 0 ? UI_DISABLED : 0)) app_leave_image(browse_now, (void *)(intptr_t)before);
+    ui_tooltip(b, "Show the previous image of this run");
+    cut_right(line, S(8));
+    char t[400];
+    snprintf(t, sizeof t, "image %d/%d: %s", at, n, R.stem);
+    int w = MIN(text_width(t, FONT_NORMAL | FONT_BOLD) + S(2), line->w / 2);
+    draw_text_in(cut_right(line, w), t, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_RIGHT);
+    cut_right(line, S(12));
+}
+/* step 4 starts at the first image, or at the one the user went to; when that one is in view it is not read again */
+void review_check(void) {
+    if (R.loading) { R.check = true; return; }
+    R.want = false;
+    int first = 0;
+    while (first < R.images.n && R.images.v[first].stage == STAGE_NONE) first++;
+    bool this_one = review_shows_result() && (R.browsed || first == R.current);
+    if (this_one) {
+        R.showing = false;
+        if (viewer_find(A.viewer, BUDS)) A.viewer->tool = TOOL_PAINT;
+        return;
+    }
+    review_open_experiment();
+}
 void review_panel(Rect r) {
     start_once();
-    if (A.viewer->ask_stacks) {
-        A.viewer->ask_stacks = false;
-        if (R.folder[0] && !R.loading) { R.max_project = false; app_leave_image(reopen_now, NULL); }
-    }
     if (results_stale && !R.loading && !A.jobs) {
         results_stale = false;
         if (R.folder[0]) {                                      /* also when the run closed the picture to free its memory */
@@ -1218,6 +1375,7 @@ void review_panel(Rect r) {
     viewer_group_shown = list_group_shown; viewer_group_show = list_group_show;
     ui_tabs(cut_top(&r, S(28)), tabs, 3, &A.sub[2]);
     cut_top(&r, S(8));
+    image_bar(&r);
     Rect p = app_page_begin("review page", A.sub[2], r);
     if (A.sub[2] == 0) images_tab(p); else if (A.sub[2] == 1) buds_tab(p); else cells_tab(p);
     app_page_end(r);

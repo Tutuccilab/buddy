@@ -96,7 +96,8 @@ void viewer_clear(Viewer *v) {
     for (int i = 0; i < v->layers.n; i++) layer_free(v->layers.v[i]);
     v->layers.n = 0; v->selected = NULL; v->lines = NULL;
     v->stroke = v->lining = v->panning = false; v->grab = -1;
-    v->edits = 0; v->fit = true; v->tool = TOOL_PAN; v->go_since = 0;
+    v->edits = 0; v->fit = true; v->tool = TOOL_PAN; v->go_since = 0; v->emptied++;
+    v->projections = v->want_stacks = false;
     cells_forget();
     mem_free(v->touched); v->touched = NULL;
     extent(v);
@@ -117,6 +118,38 @@ void viewer_take(Viewer *v, Viewer *from) {
     extent(v);
     if (had && v->w == w && v->h == h) { v->zoom = zoom; v->ox = ox; v->oy = oy; v->fit = false; }      /* same size: the view stays */
     viewer_changed(v);
+}
+
+void viewer_add_from(Viewer *v, Viewer *from) {
+    for (int i = 0; i < from->layers.n; i++) {
+        Layer *l = from->layers.v[i];
+        l->born = l->lit = now();
+        PUSH(v->layers, l);
+        if (!v->selected) v->selected = l;
+    }
+    mem_free(from->layers.v); mem_free(from);
+    extent(v);
+    viewer_changed(v);
+}
+/* the z-stack of a layer that was shown as its projection; that stays, so that going back and forth takes no time */
+void viewer_stack_arrived(Viewer *v, Layer *l, Arr stack) {
+    arr_free(&l->proj);
+    if (l->data.type == stack.type && l->data.h == stack.h && l->data.w == stack.w) l->proj = l->data; else arr_free(&l->data);
+    l->data = stack;
+    bool first = v->nz <= 1;
+    extent(v);
+    if (first && v->nz > 1) viewer_best_plane(v);
+    viewer_changed(v);
+}
+/* the plane where the spots are (the middle of the stack without spots), not the blurred first one */
+void viewer_best_plane(Viewer *v) {
+    double sum = 0; long count = 0;
+    for (int i = 0; i < v->layers.n; i++) {
+        const Layer *l = v->layers.v[i];
+        if (l->kind != LAYER_POINTS || !l->has_z) continue;
+        for (int k = 0; k < l->points.n; k++) { sum += l->points.v[k].z; count++; }
+    }
+    v->z = CLAMP(count ? (int)(sum / (double)count + 0.5) : v->nz / 2, 0, MAX(v->nz - 1, 0));
 }
 
 static Layer *add(Viewer *v, LayerKind kind, const char *name) {
@@ -1108,19 +1141,18 @@ void viewer_canvas(Viewer *v, Rect r) {
 void viewer_dims(Viewer *v, Rect r) {
     bool stack = v->nz > 1;
     Rect box = cut_right(&r, S(138));
-    bool mp = v->max_proj;
-    if (!stack && v->projections) {
-        /* opened as projections (fast): unticking opens the z-stacks themselves */
-        mp = true;
-        if (ui_check(box, "max projection", &mp, 0)) v->ask_stacks = true;
-        ui_tooltip(box, "The image was opened as maximum projections (fast). Untick to open the z-stacks and move through the planes.");
-    } else {
-        if (ui_check(box, "max projection", &mp, stack ? 0 : UI_DISABLED)) { v->max_proj = mp; viewer_changed(v); }
-        ui_tooltip(box, "Show the brightest value of all planes of the stack (and the spots of all planes)");
+    /* the box changes at once. An image of the pipeline is opened as projections (fast); its stacks are read in the
+       background when they are wanted, and from then on both are there */
+    bool coming = v->projections && v->want_stacks && !stack, mp = v->projections ? !v->want_stacks : v->max_proj;
+    if (ui_check(box, "max projection", &mp, stack || v->projections ? 0 : UI_DISABLED)) {
+        v->max_proj = mp; v->want_stacks = v->projections && !mp;
+        viewer_changed(v);
     }
+    ui_tooltip(box, v->projections ? "Ticked: the brightest value of all planes (fast). Untick to read the z-stacks and move through the planes."
+                                   : "Show the brightest value of all planes of the stack (and the spots of all planes)");
     cut_right(&r, S(8));
     char t[48];
-    snprintf(t, sizeof t, stack ? "%d / %d" : "-", v->z, v->nz - 1);
+    snprintf(t, sizeof t, stack ? "%d / %d" : coming ? "reading\xe2\x80\xa6" : "-", v->z, v->nz - 1);
     Rect num = cut_right(&r, S(64));
     draw_text_in(num, t, FONT_NORMAL, stack && !v->max_proj ? T.text : T.text_off, ALIGN_RIGHT);
     ui_label(cut_left(&r, S(18)), "z", stack && !v->max_proj ? T.text_dim : T.text_off);

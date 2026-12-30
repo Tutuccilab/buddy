@@ -26,8 +26,12 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   up when they are found, cells that the clean-up takes out fade away, spots pop up per channel with their number below the picture,
   and the masks slide to where the alignment puts them. The pictures are small copies of what the step has in memory; nothing
   in the results depends on them. The log says what they cost (`....seconds: pictures for the live view`).
+- When a step is done, the image it worked on opens in the same place with its layers. With several images the arrows under the
+  picture go to the others; each is read when it is shown. A next step never waits for that.
+- Images open as maximum projections. Unticking "max projection" reads the z-stacks of the layers that are shown in the background;
+  after that both are there and switching takes no time.
 - Buttons, tabs, lists, the zoom and new results glide or fade in. A click always does its work at once, the movement follows.
-- The window draws only while something moves, and beside a running step it uses at most about a tenth of one processor core.
+- The window draws only while something moves, and beside a running step it draws at most 15 to 30 pictures per second.
   An idle window uses nothing.
 - In Correct images the cell under the mouse lights up, with its number, phase and detected spots beside it; a bud lights up with its
   mother. The tab "Cells" lists all cells: a click lets the view glide to one. What an undo or a correction changed glows for a
@@ -42,6 +46,7 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
     buddy.exe config.json --test-run
 Runs steps 1-3 in the window by itself, opens the result, glides over twelve cells, writes the run time and how long the pictures
 took to `buddy_window_timing.txt` in the output folder, and closes. Use a new output folder: images that are done are not run again.
+Exit code 0: done; 2: an error or a question stopped it (its text is in that file); 3: the window was closed before the end.
 
 ## Command line (no window)
     buddy.exe --run config.json --step all --outputdir D:\test_out
