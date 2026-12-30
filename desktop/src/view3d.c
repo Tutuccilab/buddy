@@ -767,6 +767,7 @@ static const char *flat_marks(Viewer *v, const Cam *c, bool hover) {
             const VShape *s = &l->shapes.v[k];
             double x0 = s->x0 + 0.5, y0 = s->y0 + 0.5, x1 = s->x1 + 0.5, y1 = s->y1 + 0.5, width = MIN(MAX(s->width * v->zoom * 0.6, thin), 4 * ui_scale);
             Color e = color_alpha(s->edge, l->opacity);
+            if (str_eq(l->name, "bud \xe2\x86\x92 mother links")) { e = color_alpha(0xffffb3ab, l->opacity); width = 1.4 * ui_scale; }      /* as fine as in the flat image */
             if (!inside(c, x0, y0) || !inside(c, x1, y1)) continue;
             if (s->kind == SHAPE_LINE) edge_line(c, x0, y0, z, x1, y1, z, width, e);
             else if (s->kind == SHAPE_BOX) corners(c, x0, y0, x1, y1, z, thin, e);
@@ -782,10 +783,10 @@ static const char *flat_marks(Viewer *v, const Cam *c, bool hover) {
             place(c, x, y, l->symbol == SYM_TEXT ? c->top : 0, &sx, &sy, NULL);
             bool under = false;
             if (l->symbol == SYM_SQUARE) {
-                corners(c, x - h, y - h, x + h, y + h, z, 1.8 * ui_scale, e);
+                if (!cells_mark_3d(v, p->cell, p->other, p->color, l->opacity, place_level)) corners(c, x - h, y - h, x + h, y + h, z, 1.8 * ui_scale, e);
                 under = hypot(mx - sx, my - sy) < h * v->zoom * 0.5;
             } else if (l->symbol == SYM_TEXT && p->text) {
-                Rect b = viewer_badge(sx, sy, p->text, l->opacity);
+                Rect b = viewer_phase(sx, sy, p->text, l->opacity);
                 under = mx >= b.x - 2 && mx < b.x + b.w + 2 && my >= b.y - 2 && my < b.y + b.h + 2;
             } else draw_ring(sx, sy, MAX(h * v->zoom, 4 * ui_scale), thin, e);
             if (hover && under && p->tip) tip = p->tip;

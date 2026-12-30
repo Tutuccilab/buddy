@@ -8,7 +8,7 @@ static const Mark marks[] = {
     { "close call", "Two possible mothers", "Is the red line on the right one?", 0xffff9d8a },
     { "bud without mother", "Bud without a mother", "Is this a bud? Link it to its mother.", 0xffffc48a },
     { "weak pair", "Uncertain bud", "Counted as a bud. Is it one?", 0xfff3e3b0 },
-    { "possible missed bud", "Possibly missed bud", "Is this a bud? Link it to its mother.", 0xffffffff },
+    { "possible missed bud", "Possibly missed bud", "Is this a bud? Link it to its mother.", 0xffffdcae },
     { "late-M pair?", "Mother and daughter?", "Still together? Link the two.", 0xffa9d8ff },
     { "high ASH1/CLB2, no bud", "High ASH1/CLB2, no bud", "Is there a small bud? Paint it.", 0xffcdbbff },
     /* without the bud model: layers of shapes, found by the name of the layer */
@@ -32,5 +32,5 @@ char *marks_about(const Layer *l) {
         else if (l->kind == LAYER_POINTS && l->symbol == SYM_SQUARE)
             for (int k = 0; k < l->points.n; k++) n += l->points.v[k].text && str_eq(l->points.v[k].text, marks[i].flag);
     }
-    return n ? str_fmt("%d %s to check\nThe mouse on a box says why.", n, n == 1 ? "cell" : "cells") : NULL;
+    return n ? str_fmt("%d %s to check\nThe mouse on a cell says why.", n, n == 1 ? "cell" : "cells") : NULL;
 }

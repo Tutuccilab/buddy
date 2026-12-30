@@ -106,7 +106,7 @@ static void ask(void) {
 }
 void figure_button(Viewer *v, Rect r) {
     if (ui_button(r, "Figure", v->w > 0 ? 0 : UI_DISABLED)) ask();
-    ui_tooltip(r, "Save this view as a clean picture (PNG) for a slide or a paper, with a scale bar. It shows what you see now, without the boxes around cells to check.");
+    ui_tooltip(r, "Save this view as a clean picture (PNG) for a slide or a paper, with a scale bar. It shows what you see now, without the lines around cells to check.");
 }
 static void write_out(const u32 *px, int w, int h) {
     Guard g;

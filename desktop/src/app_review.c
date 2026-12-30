@@ -740,7 +740,7 @@ static void load_image(void *ctx) {
         if (!file_exists(path)) continue;
         Csv c = csv_read(path);
         if (f == 0) bud_flags = true;
-        int cf = csv_col(&c, "flag");
+        int cf = csv_col(&c, "flag"), cr = csv_col(&c, "reason"), cl = csv_col(&c, "label");
         int y0 = csv_col(&c, "y0"), x0 = csv_col(&c, "x0"), y1 = csv_col(&c, "y1"), x1 = csv_col(&c, "x1");
         if (f == 0 && buds) { buf_str(&summary, "bud model result loaded; cells to check: "); flag_counts(&summary, &c); }
         if (f == 1 && c.rows) { buf_str(&high, "; high ASH1/CLB2: "); flag_counts(&high, &c); }
@@ -751,6 +751,10 @@ static void load_image(void *ctx) {
             char *tip = mark_tip(c.cell[r][cf]);
             const Mark *m = mark_of(c.cell[r][cf]);
             viewer_point(boxes, 0, (ya + yb) / 2, (xa + xb) / 2, MAX(yb - ya, xb - xa) + 10, m ? m->color : 0xffffffff, tip, c.cell[r][cf]);
+            VPoint *p = &boxes->points.v[boxes->points.n - 1];
+            int one, two;                                    /* a pair: "cells 18 and 25: ..." */
+            if (cl >= 0) p->cell = (i32)csv_num(&c, r, cl, 0);
+            if (cr >= 0 && sscanf(c.cell[r][cr], "cells %d and %d:", &one, &two) == 2) { p->cell = one; p->other = two; }
         }
     }
     if (!(buds && bud_flags)) {
@@ -805,6 +809,7 @@ static void load_image(void *ctx) {
                 if (!l) { l = viewer_add_points(nv, "cell cycle", SYM_TEXT); snprintf(l->group, sizeof l->group, "cellcycle"); }
                 char *tip = str_fmt("%s: %s\ncell %d", phase, cw >= 0 ? c.cell[r][cw] : "", id);
                 viewer_point(l, 0, sy[id] / sn[id] - 9, sx[id] / sn[id] + 7, 1, 0xffffffff, tip, phase);
+                l->points.v[l->points.n - 1].cell = id;
             }
         }
     }
@@ -1287,7 +1292,7 @@ static void cells_tab(Rect r) {
         snprintf(t, sizeof t, "%d", c->label);
         draw_text_in(cut_left(&item, numw - S(4)), t, FONT_NORMAL, T.text, ALIGN_LEFT);
         Rect ph = cut_left(&item, phw);
-        if (c->phase) viewer_badge(ph.x + S(12), ph.y + ph.h / 2.0, c->phase, 1);
+        if (c->phase) draw_text_in(ph, c->phase, FONT_NORMAL | FONT_BOLD, viewer_phase_color(c->phase), ALIGN_LEFT);
         else draw_text_in(ph, c->bud_area ? "bud" : "", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
         for (int k = 0; k < nch; k++) {
             Rect n = cut_left(&item, cw);
@@ -1297,7 +1302,7 @@ static void cells_tab(Rect r) {
         if (c->flag) {
             cut_left(&item, S(6));
             draw_disc(item.x + S(4), item.y + item.h / 2.0, 3 * ui_scale, c->flag_color);
-            snprintf(t, sizeof t, "%.*s", c->flag_len, c->flag);
+            snprintf(t, sizeof t, "%s", c->flag);
             draw_text_in(rect(item.x + S(12), item.y, item.w - S(12), item.h), t, FONT_SMALL, T.text_dim, ALIGN_LEFT);
             ui_tooltip(item, c->flag);
         }

@@ -13,7 +13,7 @@ typedef enum { SHAPE_LINE, SHAPE_ELLIPSE, SHAPE_BOX } ShapeKind;
 typedef enum { COLORS_RANDOM, COLORS_BUDS } LabelColors;       /* a colour per label, or bud masks: 1 red, 3 faint white */
 typedef enum { TOOL_PAN, TOOL_PAINT, TOOL_ERASE, TOOL_FILL, TOOL_PICK, TOOL_LINE } Tool;
 
-typedef struct { float z, y, x, size; Color color; char *tip, *text; } VPoint;       /* position of the centre, in pixels of the image */
+typedef struct { float z, y, x, size; Color color; char *tip, *text; i32 cell, other; } VPoint;       /* position of the centre, in pixels of the image; cell: the label it is about, other: a second one (0: none) */
 typedef struct { ShapeKind kind; float y0, x0, y1, x1; Color edge, face; float width; double born; } VShape;    /* born: see Layer */
 
 typedef struct Layer {
@@ -159,7 +159,7 @@ int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most);
 bool viewer_stack_missing(const Viewer *v);                /* a shown layer has a z-stack that is not read yet */
 void viewer_corners(double x0, double y0, double x1, double y1, Color c, double near);     /* a box, only its corners */
 Color viewer_phase_color(const char *phase);
-Rect viewer_badge(double x, double y, const char *phase, double alpha);      /* a cell cycle phase, its middle there; returns its place */
+Rect viewer_phase(double x, double y, const char *phase, double alpha);      /* the letters of a cell cycle phase, their middle there; returns their place */
 void viewer_text(int x, int y, const char *s, Color c);    /* small, with a dark outline */
 void viewer_dims(Viewer *v, Rect r);                       /* the z slider and "max projection" */
 void viewer_layer_list(Viewer *v, Rect r);

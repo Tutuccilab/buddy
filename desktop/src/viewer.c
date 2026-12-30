@@ -201,7 +201,7 @@ Layer *viewer_add_labels(Viewer *v, const char *name, Arr data, LabelColors colo
 Layer *viewer_add_points(Viewer *v, const char *name, Symbol symbol) { Layer *l = add(v, LAYER_POINTS, name); l->symbol = symbol; return l; }
 Layer *viewer_add_shapes(Viewer *v, const char *name) { return add(v, LAYER_SHAPES, name); }
 void viewer_point(Layer *l, double z, double y, double x, double size, Color c, const char *tip, const char *text) {
-    VPoint p = { (float)z, (float)y, (float)x, (float)size, c, tip ? str_dup(tip) : NULL, text ? str_dup(text) : NULL };
+    VPoint p = { (float)z, (float)y, (float)x, (float)size, c, tip ? str_dup(tip) : NULL, text ? str_dup(text) : NULL, 0, 0 };
     PUSH(l->points, p);
 }
 void viewer_shape(Layer *l, ShapeKind kind, double y0, double x0, double y1, double x1, Color edge, Color face, double width) {
@@ -811,15 +811,17 @@ void viewer_corners(double x0, double y0, double x1, double y1, Color c, double 
         }
     }
 }
-/* the phase of a cell in a small round badge of its own tint */
+/* the phase of a cell: its letters, in a tint of their own */
 Color viewer_phase_color(const char *phase) { return str_eq(phase, "S") ? 0xff86dcc8 : str_eq(phase, "G2") ? 0xffc6b0f7 : str_eq(phase, "M") ? 0xfff7b491 : 0xffc9ced6; }
-Rect viewer_badge(double x, double y, const char *phase, double alpha) {
-    int h = S(15), w = MAX(h, text_width(phase, FONT_SMALL | FONT_BOLD) + S(8));
+Rect viewer_phase(double x, double y, const char *phase, double alpha) {
+    int style = FONT_NORMAL | FONT_BOLD, w = text_width(phase, style), h = line_height(style);
     Rect b = rect((int)floor(x - w / 2.0 + 0.5), (int)floor(y - h / 2.0 + 0.5), w, h);
-    int e = MAX(S(1), 1);
-    draw_round(rect(b.x - e, b.y - e, b.w + 2 * e, b.h + 2 * e), h / 2 + e, color_alpha(0xff000000, alpha * 0.4));
-    draw_round(b, h / 2, color_alpha(viewer_phase_color(phase), alpha));
-    draw_text_in(b, phase, FONT_SMALL | FONT_BOLD, color_alpha(0xff20242b, alpha), ALIGN_CENTER);
+    /* a shadow in the shape of the letters: they read on anything and stay letters, not a plate with letters on it */
+    for (int ring = 2; ring >= 1; ring--) for (int k = 0; k < 8; k++) {
+        double d = ring * ui_scale, a = k * 0.785398;
+        draw_text((int)floor(b.x + d * cos(a) + 0.5), (int)floor(b.y + d * sin(a) + 0.5), phase, style, color_alpha(0xff0a0b0d, alpha * (ring == 2 ? 0.16 : 0.4)));
+    }
+    draw_text(b.x, b.y, phase, style, color_alpha(viewer_phase_color(phase), alpha));
     return b;
 }
 void viewer_text(int x, int y, const char *s, Color c) { text_outlined(x, y, s, FONT_SMALL | FONT_BOLD, c); }
@@ -858,6 +860,46 @@ static void draw_picture(Viewer *v, Rect r, Rect cl) {
     free(j.xmap);
 }
 static bool for_figure;                                    /* boxes around cells to check are notes for the one who corrects: not in a figure */
+static i32 cells_under(Viewer *v, int mx, int my) {
+    const Layer *cells = viewer_find(v, "DIC masks");
+    return cells && cells->kind == LAYER_LABELS ? viewer_label_at(cells, 0, (int)floor(v->oy + (my - v->canvas.y) / v->zoom), (int)floor(v->ox + (mx - v->canvas.x) / v->zoom)) : 0;
+}
+/* a cell has one mark: when something is said of it together with another cell, that is the one */
+static bool cells_mark_wanted(Viewer *v, const VPoint *p) {
+    const Cell *c = p->other ? NULL : cell_find(cells_of_view(v), p->cell);
+    const Mark *m = mark_of(p->text);
+    return !c || !c->flag || !m || str_eq(c->flag, m->name);
+}
+/* Shapes that are drawn in another way than they are kept. The link from a mother to her bud: a fine line that comes up out of the
+   mother and ends in a small dot. Suggestions made without the bud model: a soft line around the cell. */
+static bool link_shape(Viewer *v, const Layer *l, const VShape *s) {
+    const Mark *m = s->kind == SHAPE_LINE ? NULL : mark_of(l->name);
+    if (m) {
+        if (for_figure) return true;
+        const Layer *cells = viewer_find(v, "DIC masks");
+        i32 on = cells && cells->kind == LAYER_LABELS ? viewer_label_at(cells, 0, (int)((s->y0 + s->y1) / 2), (int)((s->x0 + s->x1) / 2)) : 0;
+        return on && cells_mark(v, on, 0, s->edge, l->opacity);
+    }
+    if (l == v->lines || !str_eq(l->name, "bud \xe2\x86\x92 mother links")) return false;
+    double t = s->born ? ui_since(s->born, 0.45) : 1, g = ui_smooth(t);
+    double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
+    if (s->kind == SHAPE_ELLIPSE && !(s->face >> 24)) {        /* a bud without a mother */
+        draw_ellipse((x0 + x1) / 2, (y0 + y1) / 2, fabs(x1 - x0) / 2, fabs(y1 - y0) / 2, 1.2 * ui_scale, color_alpha(s->edge, l->opacity * g * 0.8), 0);
+        return true;
+    }
+    if (s->kind == SHAPE_ELLIPSE) {
+        double x = (x0 + x1) / 2, y = (y0 + y1) / 2, rad = CLAMP(1.6 * v->zoom, 1.5, 2.6) * ui_scale;
+        draw_disc(x, y, rad + ui_scale, color_alpha(0xff000000, 0.3 * l->opacity * g));
+        draw_disc(x, y, rad, color_alpha(0xffffd9d4, l->opacity * g));
+        return true;
+    }
+    int n = CLAMP((int)(hypot(x1 - x0, y1 - y0) / (3 * ui_scale)), 4, 24);
+    for (int i = 0; i < n * g; i++) {
+        double a = (double)i / n, b = (i + 1.0) / n;
+        draw_line(x0 + (x1 - x0) * a, y0 + (y1 - y0) * a, x0 + (x1 - x0) * b, y0 + (y1 - y0) * b, 1.3 * ui_scale, color_alpha(0xffffb3ab, l->opacity * ui_smooth(b) * 0.9));
+    }
+    return true;
+}
 static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
     static const char *box_was;                              /* the box under the mouse in the last picture; only compared */
     const char *box = NULL;
@@ -871,6 +913,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
         if (l->kind == LAYER_SHAPES) {
             for (int k = 0; k < l->shapes.n; k++) {
                 VShape *s = &l->shapes.v[k];
+                if (link_shape(v, l, s)) continue;
                 if (for_figure && s->kind == SHAPE_BOX) continue;
                 double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
                 if (MAX(x0, x1) < r.x - 50 || MIN(x0, x1) > r.x + r.w + 50 || MAX(y0, y1) < r.y - 50 || MIN(y0, y1) > r.y + r.h + 50) continue;
@@ -913,12 +956,15 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 bool inside = false;
                 switch (l->symbol) {
                 case SYM_SQUARE:
-                    viewer_corners(x - half, y - half, x + half, y + half, c, p->tip && hover ? ui_ease(ui_id(l->name) ^ (Id)(k + 1) * 2654435761u, p->tip == box_was, 0.14) : 0);
-                    inside = fabs(mx - x) <= half + 2 && fabs(my - y) <= half + 2;
+                    /* around the cells it is about; without them around the place where they were */
+                    if (cells_mark_wanted(v, p) && !cells_mark(v, p->cell, p->other, p->color, alpha)) viewer_corners(x - half, y - half, x + half, y + half, c, 0);
+                    /* beside a cell its card says it; while links are drawn there is no card */
+                    if (v->tool == TOOL_LINE) { i32 on = cells_under(v, mx, my); inside = on && (on == p->cell || on == p->other); }
                     break;
                 case SYM_TEXT:
                     if (p->text) {
-                        Rect b = viewer_badge(x, y, p->text, alpha);
+                        Rect b;
+                        if (!cells_phase(v, p->cell, p->text, alpha, &b)) b = viewer_phase(x, y, p->text, alpha);
                         inside = mx >= b.x - 2 && mx < b.x + b.w + 2 && my >= b.y - 2 && my < b.y + b.h + 2;
                     }
                     break;
@@ -1354,8 +1400,8 @@ static void kind_icon(Rect r, const Layer *l) {
         draw_disc(cx + s * 0.45, cy + s * 0.35, s * 0.55, b);
     } else if (l->kind == LAYER_POINTS) {
         Color c = l->points.n ? l->points.v[0].color : 0xffffffff;
-        if (l->symbol == SYM_SQUARE) viewer_corners(cx - s + 2, cy - s + 2, cx + s - 2, cy + s - 2, c, 0);
-        else if (l->symbol == SYM_TEXT) viewer_badge(cx, cy, "S", 1);
+        if (l->symbol == SYM_SQUARE) { draw_ring(cx, cy, s * 0.62, 3.6 * ui_scale, color_alpha(0xffffffff, 0.22)); draw_ring(cx, cy, s * 0.62, 1.2 * ui_scale, 0xfff1ece2); }
+        else if (l->symbol == SYM_TEXT) viewer_phase(cx, cy, "S", 1);
         else if (l->symbol == SYM_DOT) draw_disc(cx, cy, s * 0.38, c);
         else draw_ring(cx, cy, s * 0.7, 1.5 * ui_scale, c);
     } else {

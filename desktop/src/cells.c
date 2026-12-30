@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include "cells.h"
+#include "marks.h"
 
 #define CELLS "DIC masks"
 #define BUDS "bud masks"
@@ -62,11 +63,6 @@ static void count_band(void *ctx, int b) {
         }
     }
 }
-/* the text of a mark on a cell ends in "cell <number>" (app_review.c) */
-static i32 cell_in_tip(const char *tip) {
-    const char *p = tip ? strstr(tip, "\ncell ") : NULL;
-    return p ? atoi(p + 6) : 0;
-}
 static void index_make(Viewer *v, const Layer *cl, const Layer *bl) {
     Cells *c = &I.c;
     int h = cl->data.h, w = cl->data.w;
@@ -112,11 +108,20 @@ static void index_make(Viewer *v, const Layer *cl, const Layer *bl) {
         } else if (l->symbol == SYM_TEXT || l->symbol == SYM_SQUARE) {
             for (int s = 0; s < l->points.n; s++) {
                 const VPoint *p = &l->points.v[s];
-                i32 label = cell_in_tip(p->tip);
-                if (label <= 0 || label > top || c->at[label] < 0) continue;
-                Cell *x = &c->v[c->at[label]];
-                if (l->symbol == SYM_TEXT) x->phase = p->text;
-                else if (!x->flag) { x->flag = p->tip; x->flag_len = (int)strcspn(p->tip, "\n"); x->flag_color = p->color; c->flagged++; }
+                Cell *x = p->cell > 0 && p->cell <= top && c->at[p->cell] >= 0 ? &c->v[c->at[p->cell]] : NULL;
+                if (l->symbol == SYM_TEXT && x) x->phase = p->text;
+            }
+            /* a cell is marked once: what is said of two cells together goes before what is said of one */
+            for (int pass = 0; l->symbol == SYM_SQUARE && pass < 2; pass++) for (int s = 0; s < l->points.n; s++) {
+                const VPoint *p = &l->points.v[s];
+                if ((p->other > 0) != !pass) continue;
+                for (int k = 0; k < 2; k++) {
+                    i32 label = k ? p->other : p->cell;
+                    Cell *x = label > 0 && label <= top && c->at[label] >= 0 ? &c->v[c->at[label]] : NULL;
+                    if (!x || x->flag) continue;
+                    const Mark *m = mark_of(p->text);
+                    x->flag = m ? m->name : p->text; x->check = m ? m->check : NULL; x->flag_color = p->color; c->flagged++;
+                }
             }
         }
     }
@@ -199,6 +204,117 @@ static void outline_cell(Outline *o, const Layer *cl, const Layer *bl, const Cel
     mem_free(m);
 }
 
+/* ---- the outlines that are always there: cells to look at, and the edge where a phase is written ---- */
+typedef struct { i32 label; Outline o; float ax, ay, nx, ny; } Contour;      /* a: the place on the outline for the phase, n: from there away from the cell */
+static struct { Contour *v; int n, cap; const void *cells; long edits; } contours;
+static i32 hovered;                                         /* the cell under the mouse in the last picture */
+static void contours_free(void) { for (int i = 0; i < contours.n; i++) outline_free(&contours.v[i].o); contours.n = 0; }
+static Contour *contour_of(Viewer *v, i32 label) {
+    const Cell *c = cell_find(cells_of_view(v), label);
+    Layer *cl = mask(v, CELLS, I32), *bl = buds_like(v, cl);
+    if (!c || !cl) return NULL;
+    if (contours.cells != I.cells || contours.edits != I.edits) { contours_free(); contours.cells = I.cells; contours.edits = I.edits; }
+    for (int i = 0; i < contours.n; i++) if (contours.v[i].label == label) return contours.v[i].o.n ? &contours.v[i] : NULL;
+    Contour q = { .label = label };
+    outline_cell(&q.o, cl, bl, c, WHOLE);
+    /* the phase stands where there is room beside the cell: free of neighbours and away from the bud, rather above right than elsewhere */
+    double best = -1e9;
+    for (int i = 0; i < q.o.n; i += MAX(q.o.n / 48, 1)) {
+        double x = q.o.xy[2 * i], y = q.o.xy[2 * i + 1], nx = x - c->cx, ny = y - c->cy, len = MAX(hypot(nx, ny), 1), score = 0;
+        nx /= len; ny /= len;
+        for (int k = 1; k <= 3; k++) for (int side = -1; side <= 1; side++) {
+            int px = (int)(x + nx * 6 * k - ny * 5 * side), py = (int)(y + ny * 6 * k + nx * 5 * side);
+            if (px < 0 || py < 0 || px >= cl->data.w || py >= cl->data.h) score -= 1.5;
+            else if (viewer_label_at(cl, 0, py, px) != 0) score -= 1;
+        }
+        if (bl) for (int k = 0; k < 16; k++) {                 /* the link and the bud have their own place */
+            double a = k * 0.3927, far = k & 1 ? 9 : 20;
+            if (viewer_label_at(bl, 0, (int)(y + far * sin(a)), (int)(x + far * cos(a))) == 1) score -= 1.6;
+        }
+        score += 0.9 * nx - 0.9 * ny;
+        if (score > best) { best = score; q.ax = (float)x; q.ay = (float)y; q.nx = (float)nx; q.ny = (float)ny; }
+    }
+    PUSH(contours, q);
+    return q.o.n ? &contours.v[contours.n - 1] : NULL;
+}
+/* at: how far from the outline the line runs, outside; reach: the light beyond it; near..: only around this place; gap..: not here */
+typedef struct { double at, line, reach, glow, alpha; Color c; double nx, ny, near, gx, gy, gap; } Look;
+static void contour_draw(const Viewer *v, const Layer *cl, Contour *const *cs, int n, const Look *k) {
+    Rect cl_r = clip_now();
+    double R = k->at + k->line / 2 + k->reach + 1, z = v->zoom, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (int i = 0; i < n; i++) for (int q = 0; q < cs[i]->o.n; q++) {
+        double x = v->canvas.x + (cs[i]->o.xy[2 * q] - v->ox) * z, y = v->canvas.y + (cs[i]->o.xy[2 * q + 1] - v->oy) * z;
+        x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y);
+    }
+    if (k->near > 0) { x0 = MAX(x0, k->nx - k->near); x1 = MIN(x1, k->nx + k->near); y0 = MAX(y0, k->ny - k->near); y1 = MIN(y1, k->ny + k->near); }
+    Rect b = rect_and(cl_r, rect((int)floor(x0 - R), (int)floor(y0 - R), (int)ceil(x1 - x0 + 2 * R) + 1, (int)ceil(y1 - y0 + 2 * R) + 1));
+    if (b.w <= 0 || b.h <= 0) return;
+    u16 *map = NEW(u16, (size_t)b.w * (size_t)b.h);            /* how near the outline is: 0 = R or further */
+    float R2 = (float)(R * R), unit = (float)(65535 / R);
+    for (int i = 0; i < n; i++) {
+        const Outline *o = &cs[i]->o;
+        for (int loop = 0, from = 0; loop < o->loops; from = o->end[loop++]) {
+            int m = o->end[loop] - from;
+            double px = 0, py = 0;
+            for (int q = 0; q <= m; q++) {
+                const float *w = o->xy + 2 * (from + q % m);
+                double x = v->canvas.x + (w[0] - v->ox) * z - b.x, y = v->canvas.y + (w[1] - v->oy) * z - b.y;
+                if (!q) { px = x; py = y; continue; }
+                if (q < m && fabs(x - px) + fabs(y - py) < 5 * ui_scale) continue;
+                int ax = MAX((int)floor(MIN(px, x) - R), 0), bx = MIN((int)ceil(MAX(px, x) + R), b.w - 1);
+                int ay = MAX((int)floor(MIN(py, y) - R), 0), by = MIN((int)ceil(MAX(py, y) + R), b.h - 1);
+                float dx = (float)(x - px), dy = (float)(y - py), len2 = dx * dx + dy * dy, inv = len2 > 0 ? 1 / len2 : 0;
+                for (int yy = ay; yy <= by; yy++) {
+                    u16 *g = map + (size_t)yy * (size_t)b.w;
+                    float fy = yy + 0.5f - (float)py;
+                    for (int xx = ax; xx <= bx; xx++) {
+                        float fx = xx + 0.5f - (float)px, t = CLAMP((fx * dx + fy * dy) * inv, 0.f, 1.f), ex = fx - t * dx, ey = fy - t * dy, d2 = ex * ex + ey * ey;
+                        if (d2 >= R2) continue;
+                        u16 near = (u16)(65535 - sqrtf(d2) * unit);
+                        if (near > g[xx]) g[xx] = near;
+                    }
+                }
+                px = x; py = y;
+            }
+        }
+    }
+    int pw;
+    u32 *px = ui_pixels(&pw), crb = k->c & 0xff00ff, cg = k->c & 0x00ff00;
+    double all = k->alpha * (k->c >> 24) / 255.0;
+    float light[1024];                                         /* by distance */
+    for (int i = 0; i < 1024; i++) {
+        double d = (65535 - i * 64 - 32) / (double)unit, off = d - k->at, a = CLAMP(k->line / 2 + 0.5 - fabs(off), 0, 1);
+        if (off > 0 && k->reach > 0) { double f = 1 - MIN(off / k->reach, 1); a = MAX(a, k->glow * f * f); }
+        else if (k->at > 0) a = MAX(a, k->glow * 0.7 * (d / k->at) * (d / k->at));
+        light[i] = (float)a;
+    }
+    for (int y = 0; y < b.h; y++) {
+        const u16 *g = map + (size_t)y * (size_t)b.w;
+        u32 *p = px + (size_t)(b.y + y) * (size_t)pw + b.x;
+        for (int x = 0; x < b.w; x++) {
+            if (!g[x]) continue;
+            float a = light[g[x] >> 6];
+            if (a <= 0.004) continue;
+            double X = b.x + x + 0.5, Y = b.y + y + 0.5;
+            if (k->at > 0) {                                   /* only outside of the cells */
+                i32 in = viewer_label_at(cl, 0, (int)floor(v->oy + (Y - v->canvas.y) / z), (int)floor(v->ox + (X - v->canvas.x) / z));
+                bool own = false;
+                for (int i = 0; i < n; i++) own |= in == cs[i]->label;
+                if (own) continue;
+            }
+            if (k->near > 0) a *= (float)ui_smooth(1 - MIN(hypot(X - k->nx, Y - k->ny) / k->near, 1));
+            if (k->gap > 0 && fabs(X - k->gx) < 2 * k->gap && fabs(Y - k->gy) < 2 * k->gap) a *= (float)ui_smooth(CLAMP((hypot(X - k->gx, Y - k->gy) - k->gap) / (0.6 * k->gap), 0, 1));
+            u32 m = (u32)(CLAMP(a * all, 0, 1) * 256), w = 256 - m;
+            p[x] = ((crb * m + (p[x] & 0xff00ff) * w) >> 8 & 0xff00ff) | ((cg * m + (p[x] & 0x00ff00) * w) >> 8 & 0x00ff00);
+        }
+    }
+    mem_free(map);
+}
+static void phase_place(const Viewer *v, const Contour *c, double *x, double *y) {
+    double away = 9 * ui_scale;
+    *x = v->canvas.x + (c->ax - v->ox) * v->zoom + c->nx * away * 1.15; *y = v->canvas.y + (c->ay - v->oy) * v->zoom + c->ny * away;
+}
+
 /* A line with a soft glow around it. The light is gathered in one map first, so that it is even where parts of the line meet. */
 static void (*place)(double x, double y, double level, double *sx, double *sy);      /* the 3D view: where a point lies in the window; NULL: flat */
 static u8 *glow;
@@ -266,6 +382,49 @@ static void glow_draw(const Viewer *v, const Outline *o, double alpha, double wi
     glow_level(v, o, alpha, wide, c, 1);
 }
 
+static i32 lit_mark(const i32 *l, int n) { for (int i = 0; i < n; i++) if (l[i] && l[i] == hovered) return l[i]; return 0; }
+bool cells_mark(Viewer *v, i32 label, i32 other, Color c, double alpha) {
+    const Cells *cs = cells_of_view(v);
+    const Cell *a = cell_find(cs, label), *b = cell_find(cs, other);
+    if (!a && !b) return false;
+    Layer *cl = mask(v, CELLS, I32), *phases = viewer_find(v, "cell cycle");
+    i32 both[2] = { a ? label : 0, b ? other : 0 };
+    double near = ui_ease(ui_id("mark") ^ (Id)label * 2654435761u ^ (Id)other * 40503u, lit_mark(both, 2) != 0, 0.14);
+    if (place) {                                               /* the 3D view: on the floor, around the foot of the cell */
+        for (int i = 0; i < 2; i++) { Contour *q = both[i] ? contour_of(v, both[i]) : NULL; if (q) glow_level(v, &q->o, alpha * (0.6 + 0.4 * near), 0.2, c, 0); }
+        return true;
+    }
+    if (a) contour_of(v, label);                               /* made first: the list may move when one is added */
+    if (b) contour_of(v, other);
+    Contour *q[2];
+    int n = 0;
+    for (int i = 0; i < 2; i++) if (both[i] && (q[n] = contour_of(v, both[i]))) n++;
+    if (!n) return true;
+    Look k = { .at = CLAMP(4 * v->zoom, 2.2, 4.5) * ui_scale, .line = (1.15 + 0.35 * near) * ui_scale, .reach = CLAMP(9 * v->zoom, 5, 8.5) * ui_scale,
+               .glow = 0.34 + 0.2 * near, .alpha = alpha * (0.85 + 0.15 * near), .c = c };
+    for (int i = 0; i < n && phases && phases->visible && phases->opacity > 0; i++) {
+        const Cell *x = cell_find(cs, q[i]->label);
+        if (x && x->phase) { phase_place(v, q[i], &k.gx, &k.gy); k.gap = 7 * ui_scale; }
+    }
+    contour_draw(v, cl, q, n, &k);
+    return true;
+}
+bool cells_phase(Viewer *v, i32 label, const char *phase, double alpha, Rect *at) {
+    Contour *c = contour_of(v, label);
+    Layer *cl = mask(v, CELLS, I32);
+    if (!c || place) return false;
+    double x, y, size = 0;
+    phase_place(v, c, &x, &y);
+    const Cell *cell = cell_find(&I.c, label);
+    if (cell) size = MAX(cell->x1 - cell->x0, cell->y1 - cell->y0) * v->zoom;
+    /* the edge of the cell takes the colour of its phase there, and fades back into its own */
+    Look k = { .line = 2.1 * ui_scale, .alpha = alpha, .c = viewer_phase_color(phase), .near = CLAMP(size * 0.5, 9 * ui_scale, 34 * ui_scale) };
+    k.nx = v->canvas.x + (c->ax - v->ox) * v->zoom; k.ny = v->canvas.y + (c->ay - v->oy) * v->zoom;
+    contour_draw(v, cl, &c, 1, &k);
+    *at = viewer_phase(x, y, phase, alpha);
+    return true;
+}
+
 /* ================================================================================== the lights */
 typedef struct { i32 label; int part; long edits; const void *cells; Outline o; double a, want; Color c; } Light;
 static Light light[16];
@@ -317,7 +476,8 @@ void cells_choose(Viewer *v, i32 label, bool go) {
 void cells_forget(void) {
     for (int i = 0; i < COUNT(light); i++) { outline_free(&light[i].o); memset(&light[i], 0, sizeof light[i]); }
     for (int i = 0; i < COUNT(flash); i++) { outline_free(&flash[i].o); flash[i].since = 0; }
-    chosen = asked = card_label = focus.label = 0; focus.a = 0;
+    contours_free(); contours.cells = NULL;
+    chosen = asked = card_label = hovered = focus.label = 0; focus.a = 0;
     I.ok = false;
 }
 static int flash_slot(void) {
@@ -428,13 +588,14 @@ static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int pa
     int bold = FONT_NORMAL | FONT_BOLD, lh = S(18), w = text_width(head, bold) + (*what ? S(10) + text_width(what, FONT_NORMAL) : 0);
     for (int k = 0; k < cs->channels; k++) w = MAX(w, S(14) + text_width(cs->channel[k].name, FONT_NORMAL) + S(48));
     char flag[80];
-    snprintf(flag, sizeof flag, "%.*s", c->flag ? c->flag_len : 0, c->flag ? c->flag : "");
+    snprintf(flag, sizeof flag, "%s", c->flag ? c->flag : "");
     if (*flag) w = MAX(w, text_width(flag, FONT_NORMAL));
+    if (c->check) w = MAX(w, text_width(c->check, FONT_SMALL));
     bool back = focus.a > 0 && c->label == focus.label;      /* how to leave the focus */
     static const char way[] = "Esc: show all cells again";
     if (back) w = MAX(w, text_width(way, FONT_SMALL));
     w += S(20);
-    int h = S(12) + lh * (1 + cs->channels + (*flag != 0) + back);
+    int h = S(12) + lh * (1 + cs->channels + (*flag != 0) + (c->check != NULL) + back);
     double k = v->zoom;
     int left = (int)(r.x + (c->x0 - v->ox) * k), right = (int)(r.x + (c->x1 - v->ox) * k), y = (int)(r.y + (c->y0 - v->oy) * k);
     if (place) {                                           /* beside the box around the cell as it is seen */
@@ -464,6 +625,7 @@ static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int pa
         draw_text_in(row, t, FONT_NORMAL, color_alpha(T.text, a), ALIGN_RIGHT);
     }
     if (*flag) draw_text_in(cut_top(&in, lh), flag, FONT_NORMAL, color_alpha(c->flag_color, a), ALIGN_LEFT);
+    if (c->check) draw_text_in(cut_top(&in, lh), c->check, FONT_SMALL, color_alpha(T.text_dim, a), ALIGN_LEFT);
     if (back) draw_text_in(cut_top(&in, lh), way, FONT_SMALL, color_alpha(T.text_off, a), ALIGN_LEFT);
 }
 
@@ -484,6 +646,7 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
     }
     const Cells *cs = label > 0 || chosen ? cells_of_view(v) : NULL;
     const Cell *under = cell_find(cs, label);
+    if (hovered != (under ? label : 0)) { hovered = under ? label : 0; ui_moving(); }
     if (under) light_cell(v, cs, label, part, 1);
     double pulse = chosen ? ui_since(chosen_since + 0.18, 0.9) : 1;
     if (chosen && !cell_find(cs, chosen)) chosen = 0;
@@ -532,6 +695,12 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
         if (c && c->x1 > v->ox && c->y1 > v->oy && c->x0 < v->ox + r.w / v->zoom && c->y0 < v->oy + r.h / v->zoom) card(v, r, cs, c, WHOLE, ui_smooth(focus.a));
     }
     clip_pop();
+}
+bool cells_mark_3d(Viewer *v, i32 label, i32 other, Color c, double alpha, void (*at)(double x, double y, double level, double *sx, double *sy)) {
+    place = at;
+    bool done = cells_mark(v, label, other, c, alpha);
+    place = NULL;
+    return done;
 }
 void cells_canvas_3d(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x, void (*at)(double x, double y, double level, double *sx, double *sy)) {
     place = at;
