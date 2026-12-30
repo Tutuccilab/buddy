@@ -80,6 +80,8 @@ void pipeline_open_review(void);                           /* step 4: the result
 bool pipeline_running(void);
 bool pipeline_busy(void);                                  /* idem, or another step follows */
 void pipeline_run_all(void);                               /* Run 1-3 */
+extern bool pipeline_away;
+void pipeline_queue_add(const char *folder);                 /* one more folder for steps 1-3, or all experiments in it */
 double pipeline_run_seconds(void);                         /* since the start of the last run */
 void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);

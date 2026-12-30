@@ -4,7 +4,7 @@
 #include "app.h"
 
 typedef struct { float z, y, x, v; } Peak;                  /* a candidate: where, and its LoG value or Glint's score */
-EngineLook *stage_start(bool glint, const char *channel, Color c, int h, int w);      /* a detection starts; NULL: nothing is shown (movement off).
+EngineLook *stage_start(bool glint, const char *channel, Color c, Area part);      /* a detection starts; NULL: nothing is shown (movement off).
                                                               The detection has its own hold on it: engine_look_release when it is ready */
 void stage_result(const Peak *peak, int n, double cut);    /* it is ready; peak: the highest first, stays the caller's and must stay there until the next start or end */
 void stage_end(void);

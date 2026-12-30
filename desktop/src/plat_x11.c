@@ -155,6 +155,7 @@ void plat_progress(double f) {
     percent = p;
     show_title();
 }
+void plat_keep_awake(bool on) { (void)on; }
 void plat_attention(void) {
     Window has;
     int revert;

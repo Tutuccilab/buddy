@@ -99,6 +99,7 @@ int engine_done_counts(const char *outputdir, int done[STEP_COUNT]);
 typedef struct { char *name, *colormap; Arr stack; } EngineChannel;
 typedef struct { Arr dic; EngineChannel *channel; int n; } EngineRead;
 EngineRead engine_read_image(const char *cfg_file, const char *image_file, const char *dic_file);   /* the channels of the config, in its order */
+Arr engine_read_channel(const char *cfg_file, const char *image_file, const char *channel);         /* only this one */
 void engine_read_free(EngineRead *r);
 Arr engine_filter(Arr stack, const double sigma[3]);                                /* background removed; same type and size */
 /* What a detection has worked out so far, for the window to draw while it goes on. A thread of its own copies it from the

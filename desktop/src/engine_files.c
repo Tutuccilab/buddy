@@ -688,7 +688,7 @@ EnginePlan engine_plan_todo(const char *cfg_file, const char *inputdir, const ch
 }
 
 /* ---- spot tuning: reading one image ---- */
-EngineRead engine_read_image(const char *cfg_file, const char *image_file, const char *dic_file) {
+static EngineRead read_image(const char *cfg_file, const char *image_file, const char *dic_file, const char *only) {      /* only: this channel, without DIC; NULL: all */
     EngineRead r = {0};
     if (!cfg_file || !file_exists(cfg_file)) fail("Choose a config file first (it says which channels the image has).");
     if (!image_file || !file_exists(image_file)) fail("Choose the microscope image (.vsi or a TIFF stack) first.");
@@ -697,6 +697,7 @@ EngineRead engine_read_image(const char *cfg_file, const char *image_file, const
     if (str_endsi(image_file, ".tif") || str_endsi(image_file, ".tiff")) {
         StackRead st = read_stack_memory(image_file, c.channels, c.flat);
         for (int i = 0; i < st.names.n; i++) {
+            if (only && !str_eq(st.names.v[i], only)) { arr_free(&st.stacks[i]); continue; }
             const char *colormap = "gray";
             for (int k = 0; k < c.channels->n; k++)
                 if (str_eq(c.channels->keys[k], st.names.v[i]) || str_eq(json_text(json_get(c.channels->v[k], "mrna"), ""), st.names.v[i]))
@@ -717,6 +718,7 @@ EngineRead engine_read_image(const char *cfg_file, const char *image_file, const
             const Json *found = NULL;
             for (int k = 0; k < c.channels->n; k++) if (str_eq(json_text(json_get(c.channels->v[k], "filter"), ""), filters.v[i])) found = c.channels->v[k];
             if (!found) { log_line("..ignoring channel '%s' (not a \"filter\" in the config)", filters.v[i]); continue; }
+            if (only && !str_eq(json_text(json_get(found, "mrna"), filters.v[i]), only)) continue;
             check_cancel();
             EngineChannel ch = { str_dup(json_text(json_get(found, "mrna"), filters.v[i])), str_dup(json_text(json_get(found, "colormap"), "gray")), vsi_read(v, i) };
             r.channel = mem_grow(r.channel, sizeof ch * (size_t)r.n, sizeof ch * (size_t)(r.n + 1));
@@ -725,6 +727,7 @@ EngineRead engine_read_image(const char *cfg_file, const char *image_file, const
         vsi_close(v);
         if (!r.n) fail("%s: none of its channels (%s) is a \"filter\" of the config", path_name(image_file), vsi_series(v));
     }
+    if (only) { arr_free(&r.dic); return r; }
     /* the DIC image: the aligned copy of an earlier run when there is one */
     char *stem = stem_of(path_name(image_file)), *folder = path_join(c.outputdir, stem), *aligned = path_join(folder, "aligned_DIC.tif");
     if (r.dic.p) ;                                              /* the DIC channel of the stack */
@@ -737,6 +740,12 @@ EngineRead engine_read_image(const char *cfg_file, const char *image_file, const
     }
     mem_free(stem); mem_free(folder); mem_free(aligned);
     return r;
+}
+EngineRead engine_read_image(const char *cfg_file, const char *image_file, const char *dic_file) { return read_image(cfg_file, image_file, dic_file, NULL); }
+Arr engine_read_channel(const char *cfg_file, const char *image_file, const char *channel) {
+    EngineRead r = read_image(cfg_file, image_file, NULL, channel);
+    if (!r.n) fail("%s has no channel %s", path_name(image_file), channel);
+    return r.channel[0].stack;
 }
 void engine_read_free(EngineRead *r) {
     arr_free(&r->dic);

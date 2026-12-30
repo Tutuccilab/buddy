@@ -6,6 +6,7 @@
 #include <math.h>
 #include "app.h"
 #include "stage.h"
+#include "check.h"
 #include "imgproc.h"
 
 typedef struct {
@@ -15,11 +16,12 @@ typedef struct {
     u32 *above;                                 /* above[t]: how many spots there are above threshold t (COUNT_FROM..65535) */
     Peak *peak; int peaks;                      /* those spots, the brightest first */
     Peak *glint; int candidates; double cut;    /* idem of Glint: all candidates with their score, and the cut it set */
+    const void *filtered; Area done;            /* this filtered stack is only filled in there (see "an area") */
 } Meta;
 static struct {
     char vsi[2048], dic[2048], status[900];
     bool bad, started;
-    int image, points;                          /* the chosen layers (index in the lists below) */
+    int to_filter, image, points;                          /* the chosen layers (index in the lists below) */
     int detector;                               /* Detect: 0 = threshold, 1 = Glint */
     double sigma_z, sigma_yx, threshold, scale_z, scale_yx, radius_z, radius_yx, threshold2, alpha, beta, gamma;
     Meta meta[24];
@@ -60,7 +62,7 @@ static Meta *meta_of(const char *channel) {
 typedef struct { int a, b; u16 v; } Join;
 enum { COUNT_FROM = 4 };                                    /* below this there is only noise: millions of maxima, no use counting them */
 static int root_of(int *up, int i) { while (up[i] != i) { up[i] = up[up[i]]; i = up[i]; } return i; }
-static u32 *counts_above(Arr log, Arr maxima, Peak **peak, int *peaks) {
+u32 *tuning_counts_above(Arr log, Arr maxima, Peak **peak, int *peaks) {
     if (log.type != U16 || maxima.type != U8) return NULL;
     struct { size_t *v; int n, cap; } at = {0};
     const u16 *v = log.p;
@@ -114,6 +116,50 @@ static Color channel_color(const char *channel) {
     Layer *image = viewer_find(A.viewer, channel);
     return viewer_marker_color(image && image->kind == LAYER_IMAGE ? image->cmap : viewer_colormap("cyan"), true);
 }
+
+/* ---- an area drawn over the image: only that part is computed. The stacks keep the size of the image, with nothing
+   outside the area, so that every position and layer stays as it is. A filter also needs what lies just around the area:
+   with this margin the spots in it are the same as those of the whole image ---- */
+enum { MARGIN = 48 };
+static Area whole_of(Arr a) { return (Area){ 0, 0, a.h, a.w }; }
+static Area wider(Area a, int by, Arr in) { return (Area){ MAX(a.y0 - by, 0), MAX(a.x0 - by, 0), MIN(a.y1 + by, in.h), MIN(a.x1 + by, in.w) }; }
+static bool inside(Area a, Area b) { return a.y0 >= b.y0 && a.x0 >= b.x0 && a.y1 <= b.y1 && a.x1 <= b.x1; }
+static Area area_now(Arr in) { Area a = whole_of(in); return A.viewer->area_on && inside(A.viewer->area, a) ? A.viewer->area : a; }
+static void copy_part(Arr from, Arr to, Area part, int from_y, int from_x, int to_y, int to_x) {      /* part: in pixels of the image; the corners: where the pictures lie in it */
+    size_t s = (size_t)type_size(from.type), n = (size_t)(part.x1 - part.x0) * s;
+    for (int z = 0; z < from.d; z++) for (int y = part.y0; y < part.y1; y++)
+        memcpy((char *)to.p + (((size_t)z * (size_t)to.h + (size_t)(y - to_y)) * (size_t)to.w + (size_t)(part.x0 - to_x)) * s,
+               (const char *)from.p + (((size_t)z * (size_t)from.h + (size_t)(y - from_y)) * (size_t)from.w + (size_t)(part.x0 - from_x)) * s, n);
+}
+static bool all_of(Arr in, Area a) { return !a.y0 && !a.x0 && a.y1 == in.h && a.x1 == in.w; }
+static Arr cut_out(Arr in, Area a) {                        /* the whole image: the stack itself */
+    if (all_of(in, a)) return in;
+    Arr out = arr_new(in.type, in.d, a.y1 - a.y0, a.x1 - a.x0);
+    copy_part(in, out, a, 0, 0, a.y0, a.x0);
+    return out;
+}
+static Arr put_back(Arr part, Area lies, Area keep, int h, int w) {      /* `part` lies there in the image; only `keep` of it counts */
+    if (part.h == h && part.w == w && keep.y1 - keep.y0 == h && keep.x1 - keep.x0 == w) return part;
+    Arr out = arr_new(part.type, part.d, h, w);
+    copy_part(part, out, keep, lies.y0, lies.x0, 0, 0);
+    arr_free(&part);
+    return out;
+}
+static bool in_area(Area a, double y, double x) { return y >= a.y0 && y < a.y1 && x >= a.x0 && x < a.x1; }
+static void area_row(Rect *col, Arr in) {
+    Viewer *v = A.viewer;
+    static bool was;
+    if (was && !v->area_on && !v->area_drag) set_status(false, "The whole image again: press Run.");
+    was = v->area_on;
+    Rect r = app_field(col, "area"), all = r;
+    char t[60] = "whole image";
+    if (v->area_on && in.p) snprintf(t, sizeof t, "%d x %d pixels", v->area.x1 - v->area.x0, v->area.y1 - v->area.y0);
+    Rect b = cut_right(&r, S(138));
+    draw_text_in(r, t, FONT_NORMAL, T.text, ALIGN_LEFT);
+    if (v->area_on && !v->area_wanted) { if (ui_button(b, "Whole image", 0)) v->area_on = false; }
+    else if (ui_button(b, v->area_wanted ? "Drag over the image" : "Select an area", !in.p ? UI_DISABLED : v->area_wanted ? UI_ON : 0)) v->area_wanted = !v->area_wanted;
+    ui_tooltip(all, "Drag over the image: only that part is computed, which is much faster.\nShift + drag does it at once. The pipeline always takes the whole image.");
+}
 static void live_count(Rect *col, const char *channel, double threshold, double hi, const double *scale, const double *radius) {
     Meta *m = meta_of(channel);
     char *name = str_fmt("%s LoG filtered", channel);
@@ -156,6 +202,25 @@ static void live_count(Rect *col, const char *channel, double threshold, double 
         draw_text_in(why, w2, FONT_SMALL, T.text_dim, ALIGN_LEFT);
     }
     cut_top(col, S(4));
+    check_threshold(channel, threshold);
+    if (check_shows(channel) || !N.vsi[0]) return;
+    Rect other = cut_top(col, ROW);
+    cut_left(&other, S(128));
+    if (ui_button(cut_left(&other, S(210)), "Try it on other images", A.jobs || pipeline_running() ? UI_DISABLED : 0)) {
+        CheckSettings s = { .threshold = threshold, .color = channel_color(channel), .sigma = { N.sigma_z, N.sigma_yx, N.sigma_yx } };
+        snprintf(s.cfg, sizeof s.cfg, "%s", A.cfg_file);
+        snprintf(s.image, sizeof s.image, "%s", N.vsi);
+        snprintf(s.channel, sizeof s.channel, "%s", channel);
+        char *filtered = str_fmt("%s background filtered", channel);
+        Layer *f = viewer_find(A.viewer, filtered);
+        if (f && f->kind == LAYER_IMAGE) s.bright = f->auto_hi;
+        mem_free(filtered);
+        memcpy(s.scale, m->scale, sizeof s.scale);
+        memcpy(s.radius, m->radius, sizeof s.radius);
+        check_start(&s);
+    }
+    ui_tooltip(other, "Shows three other images of the same folder below this one. Their spots follow the slider.");
+    cut_top(col, GAP);
 }
 static void list_layers(LayerKind kind) {
     Viewer *v = A.viewer;
@@ -302,6 +367,7 @@ static void vsi_chosen(void) {
 }
 /* an image file was dropped on the window (or given at the start): it is read into Spot tuning */
 void tuning_open_file(const char *path) {
+    start_once();                             /* else the first look at the panel would put its own values over those of the config */
     snprintf(N.vsi, sizeof N.vsi, "%s", path);
     N.dic[0] = 0;
     vsi_chosen();
@@ -324,26 +390,39 @@ static void read_tab(Rect *col) {
 }
 
 /* ---- Filter ---- */
-typedef struct { Arr in; Viewer *nv; double sigma[3]; char name[200], channel[48]; int cmap; } FilterJob;
+typedef struct { Arr in; Area area, done; const void *out; Viewer *nv; double sigma[3]; char name[200], channel[48]; int cmap; } FilterJob;
 static void filter_work(void *ctx) {
     FilterJob *j = ctx;
-    Arr out = engine_filter(j->in, j->sigma);
+    j->done = wider(j->area, MARGIN, j->in);
+    Area lies = wider(j->done, (int)ceil(4 * j->sigma[1]) + 2, j->in);
+    Arr part = cut_out(j->in, lies), out = engine_filter(part, j->sigma);
+    if (part.p != j->in.p) arr_free(&part);
+    Arr top = max_project_all_cores(out);
+    double limits[2], full[2];
+    bool contrast = app_auto_contrast(out, "filtered", NULL, limits, full);
+    out = put_back(out, lies, j->done, j->in.h, j->in.w);
+    j->out = out.p;
     char *name = str_fmt("%s background filtered", j->name);
     j->nv = viewer_new();
     Layer *l = viewer_add_image(j->nv, name, out, viewer_colormaps[j->cmap]);
     snprintf(l->channel, sizeof l->channel, "%s", j->channel);
     snprintf(l->group, sizeof l->group, "filtered");
-    double limits[2], full[2];
-    if (app_auto_contrast(l->data, "filtered", NULL, limits, full)) {
+    l->proj = put_back(top, lies, j->done, j->in.h, j->in.w);
+    if (contrast) {
         l->range_lo = full[0]; l->range_hi = full[1];
         l->lo = l->auto_lo = limits[0]; l->hi = l->auto_hi = limits[1];
     }
-    projections_of(j->nv);
     mem_free(name);
 }
+static void filter_show(const FilterJob *j);
 static void filter_done(void *ctx, const char *error) {
     FilterJob *j = ctx;
     if (error) { set_status(true, "%.800s", error); app_error("Background filter", error); free(j); return; }
+    filter_show(j);
+    set_status(false, "%s background filtered made (sigma %g, %g, %g).", j->name, j->sigma[0], j->sigma[1], j->sigma[2]);
+    free(j);
+}
+static void filter_show(const FilterJob *j) {
     char *name = str_fmt("%s background filtered", j->name);
     drop_layer(name);
     viewer_add_from(A.viewer, j->nv);
@@ -351,9 +430,20 @@ static void filter_done(void *ctx, const char *error) {
     Layer *raw = viewer_find(A.viewer, j->name);               /* it would lie over the result; its box in the list brings it back */
     if (raw && str_eq(raw->group, "raw")) raw->visible = false;
     viewer_wipe();
-    set_status(false, "%s made (sigma %g, %g, %g).", name, j->sigma[0], j->sigma[1], j->sigma[2]);
+    list_layers(LAYER_IMAGE);                                  /* Detect goes on with the result, Filter keeps the channel it has */
+    for (int i = 0; i < N.count; i++) {
+        if (str_eq(N.layers[i]->name, name)) N.image = i;
+        if (str_eq(N.layers[i]->name, j->name)) N.to_filter = i;
+    }
+    Meta *m = meta_of(j->channel);
+    m->filtered = j->out; m->done = j->done;
     mem_free(name);
-    free(j);
+}
+static void filter_fill(FilterJob *j, const Layer *l) {
+    j->in = l->data; j->area = area_now(l->data);
+    j->sigma[0] = N.sigma_z; j->sigma[1] = j->sigma[2] = N.sigma_yx; j->cmap = l->cmap;
+    snprintf(j->name, sizeof j->name, "%s", l->name);
+    snprintf(j->channel, sizeof j->channel, "%s", l->name);
 }
 static void write_config(const char *what, const char *block, const char *key, Json *value) {
     Guard g;
@@ -366,16 +456,20 @@ static void write_config(const char *what, const char *block, const char *key, J
     } else { set_status(true, "Not written: %.700s", g.message); app_error("The config file could not be changed", g.message); }
 }
 static Json *triple(double z, double yx) { double v[3] = { z, yx, yx }; return json_ints(v, 3); }
+static bool go_for_area(const Layer *l) {                    /* an area was drawn: at work at once */
+    if (!A.viewer->area_new || !l || busy()) return false;
+    A.viewer->area_new = false;
+    return true;
+}
 static void filter_tab(Rect *col) {
-    Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.image);
+    Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.to_filter);
     slider_row(col, "sigma z", "Width of the background filter along z, in planes", &N.sigma_z, 0, 5, 0.05, 2);
     slider_row(col, "sigma yx", "Width of the background filter in the plane, in pixels", &N.sigma_yx, 0, 5, 0.05, 2);
+    area_row(col, l ? l->data : (Arr){0});
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
+    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l)) {
         FilterJob *j = calloc(1, sizeof *j);
-        j->in = l->data; j->sigma[0] = N.sigma_z; j->sigma[1] = j->sigma[2] = N.sigma_yx; j->cmap = l->cmap;
-        snprintf(j->name, sizeof j->name, "%s", l->name);
-        snprintf(j->channel, sizeof j->channel, "%s", l->name);
+        filter_fill(j, l);
         app_job("Filtering the background\xe2\x80\xa6", filter_work, filter_done, j);
     }
     cut_left(&row, GAP);
@@ -385,12 +479,28 @@ static void filter_tab(Rect *col) {
 }
 
 /* ---- Detect ---- */
-typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; Peak *peak; int peaks; EngineLook *look; Viewer *nv; } DetectJob;
+typedef struct { Arr in; Area area; FilterJob filter; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; Peak *peak; int peaks; EngineLook *look; Viewer *nv; } DetectJob;
 static void detect_work(void *ctx) {
     DetectJob *j = ctx;
-    j->out = engine_detect(j->in, j->scale, j->radius, j->look);
+    if (j->filter.in.p) { filter_work(&j->filter); j->in = j->filter.nv->layers.v[0]->data; }      /* this area has not been filtered yet */
+    Area lies = wider(j->area, MARGIN, j->in);
+    int h = j->in.h, w = j->in.w;
+    Arr part = cut_out(j->in, lies);
+    j->out = engine_detect(part, j->scale, j->radius, j->look);
+    if (part.p != j->in.p) {
+        arr_free(&part);
+        for (int z = 0; z < j->out.maxima.d; z++) for (int y = lies.y0; y < lies.y1; y++) for (int x = lies.x0; x < lies.x1; x++)      /* spots of the margin do not count */
+            if (!in_area(j->area, y, x)) ((u8 *)j->out.maxima.p)[((size_t)z * (size_t)part.h + (size_t)(y - lies.y0)) * (size_t)part.w + (size_t)(x - lies.x0)] = 0;
+    }
     j->spots = engine_threshold(j->out.log, j->out.maxima, j->threshold);
-    j->above = counts_above(j->out.log, j->out.maxima, &j->peak, &j->peaks);
+    j->above = tuning_counts_above(j->out.log, j->out.maxima, &j->peak, &j->peaks);
+    for (int i = 0; i < j->spots.n; i++) { i64 *row = j->spots.v + (size_t)i * (size_t)j->spots.cols; row[1] += lies.y0; row[2] += lies.x0; }
+    for (int i = 0; i < j->peaks; i++) { j->peak[i].y += (float)lies.y0; j->peak[i].x += (float)lies.x0; }
+    if (j->out.log_projection.p) j->out.log_projection = put_back(j->out.log_projection, lies, j->area, h, w);
+    j->out.log = put_back(j->out.log, lies, j->area, h, w);
+    Arr maxima_top = max_project_all_cores(j->out.maxima);
+    maxima_top = put_back(maxima_top, lies, j->area, h, w);
+    j->out.maxima = put_back(j->out.maxima, lies, j->area, h, w);
     /* the LoG image and the local maxima are kept (hidden), so that Threshold need not compute them again */
     char *log_name = str_fmt("%s LoG filtered", j->channel), *max_name = str_fmt("%s local maxima", j->channel);
     j->nv = viewer_new();
@@ -399,6 +509,7 @@ static void detect_work(void *ctx) {
     snprintf(l->channel, sizeof l->channel, "%s", j->channel);
     l->visible = false;
     l = viewer_add_labels(j->nv, max_name, j->out.maxima, COLORS_RANDOM);
+    l->proj = maxima_top;
     snprintf(l->channel, sizeof l->channel, "%s", j->channel);
     l->visible = false;
     projections_of(j->nv);
@@ -418,6 +529,7 @@ static void detect_done(void *ctx, const char *error) {
         if (str_starts(v->layers.v[i]->name, prefix)) viewer_remove(v, v->layers.v[i]);
         mem_free(prefix);
     }
+    if (j->filter.in.p) filter_show(&j->filter);
     viewer_add_from(v, j->nv);
     spots_layer(name, j->channel, j->spots, SYM_DISC, 10);
     Meta *m = meta_of(j->channel);
@@ -437,11 +549,29 @@ static void detect_done(void *ctx, const char *error) {
     free(j);
 }
 /* Glint: the network sees the raw stack of the channel and those of the other spot channels */
-typedef struct { Arr in[8]; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; EngineLook *look; Peak *peak; } GlintJob;
+typedef struct { Arr in[8]; Area area; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; EngineLook *look; Peak *peak; } GlintJob;
 static int by_score(const void *a, const void *b) { float x = ((const Peak *)a)->v, y = ((const Peak *)b)->v; return (x < y) - (x > y); }
 static void glint_work(void *ctx) {
     GlintJob *j = ctx;
-    j->out = engine_glint(j->in, j->n, j->target, NULL, j->look);
+    Area lies = wider(j->area, MARGIN, j->in[0]);
+    Arr part[8];
+    for (int i = 0; i < j->n; i++) part[i] = cut_out(j->in[i], lies);
+    j->out = engine_glint(part, j->n, j->target, NULL, j->look);
+    for (int i = 0; i < j->n; i++) if (part[i].p != j->in[i].p) arr_free(&part[i]);
+    int kept = 0;
+    for (int i = 0; i < j->out.spots.n; i++) {              /* the cut came from the margin too; the spots there do not count */
+        i64 *row = j->out.spots.v + (size_t)i * (size_t)j->out.spots.cols;
+        row[1] += lies.y0; row[2] += lies.x0;
+        if (in_area(j->area, (double)row[1], (double)row[2])) memmove(j->out.spots.v + (size_t)kept++ * (size_t)j->out.spots.cols, row, sizeof(i64) * (size_t)j->out.spots.cols);
+    }
+    j->out.spots.n = kept;
+    kept = 0;
+    for (int i = 0; i < j->out.candidates; i++) {
+        EngineCandidate c = j->out.all[i];
+        c.y += (float)lies.y0; c.x += (float)lies.x0;
+        if (in_area(j->area, c.y, c.x)) j->out.all[kept++] = c;
+    }
+    j->out.candidates = kept;
     j->peak = NEW(Peak, j->out.candidates + 1);
     for (int i = 0; i < j->out.candidates; i++) { const EngineCandidate *c = &j->out.all[i]; j->peak[i] = (Peak){ c->z, c->y, c->x, c->score }; }
     qsort(j->peak, (size_t)j->out.candidates, sizeof *j->peak, by_score);
@@ -462,9 +592,11 @@ static void glint_done(void *ctx, const char *error) {
     stage_result(m->glint, m->candidates, m->cut);
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
-    if (j->out.no_valley) set_status(true, "Glint found no clear gap between spots and background in %s, so it kept almost nothing (%d spots). Look at this channel by eye.", j->channel, j->out.spots.n);
-    else set_status(false, "Glint found %d spot(s) in %s, cut %.3f set by the %d candidates of this image (%s).", j->out.spots.n, j->channel, j->out.cut,
-                    j->out.candidates, j->out.on_card ? "graphics card" : "processor");
+    bool part = !all_of(j->in[0], j->area);
+    if (j->out.no_valley && part) set_status(true, "Glint found no clear gap between spots and background here, so it kept almost nothing (%d spots). Take a larger area, with cells in it.", j->out.spots.n);
+    else if (j->out.no_valley) set_status(true, "Glint found no clear gap between spots and background in %s, so it kept almost nothing (%d spots). Look at this channel by eye.", j->channel, j->out.spots.n);
+    else set_status(false, "Glint found %d spot(s) in %s, cut %.3f set by the %d candidates of this %s (%s).", j->out.spots.n, j->channel, j->out.cut,
+                    j->out.candidates, part ? "area" : "image", j->out.on_card ? "graphics card" : "processor");
     mem_free(name); mem_free(prefix); mem_free(j->out.spots.v);
     free(j);
 }
@@ -482,8 +614,9 @@ static bool glint_inputs(GlintJob *j, const char *channel) {
     return j->target >= 0;
 }
 static void detect_glint(Rect *col, Layer *l) {
+    area_row(col, l ? l->data : (Arr){0});
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
+    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l)) {
         GlintJob *j = calloc(1, sizeof *j);
         snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
         j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
@@ -491,7 +624,8 @@ static void detect_glint(Rect *col, Layer *l) {
         if (str_eq(j->channel, "DAPI")) { set_status(true, "DAPI is not a spot channel: choose a FISH channel."); free(j); }
         else if (!glint_inputs(j, j->channel)) { set_status(true, "Glint needs the raw z-stacks of the spot channels: read the image again (Read image tab) and do not remove its channels."); free(j); }
         else {
-            j->look = stage_start(true, j->channel, channel_color(j->channel), j->in[0].h, j->in[0].w);
+            j->area = area_now(j->in[0]);
+            j->look = stage_start(true, j->channel, channel_color(j->channel), wider(j->area, MARGIN, j->in[0]));
             app_job("Glint is looking for spots\xe2\x80\xa6", glint_work, glint_done, j);
         }
     }
@@ -530,7 +664,9 @@ static void detect_tab(Rect *col) {
     ui_combo(choice, "detector", DETECTORS, 2, &N.detector, 0);
     Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.image);
     if (N.detector == 1) { detect_glint(col, l); return; }
+    area_row(col, l ? l->data : (Arr){0});
     slider_row(col, "threshold", "Spots are the local maxima of the LoG-filtered image above this value", &N.threshold, 0, 200, 1, 0);
+    bool drawn = false;
     double scale[2] = { N.scale_z, N.scale_yx }, radius[2] = { N.radius_z, N.radius_yx };
     if (l) live_count(col, channel_of(l), N.threshold, 200, scale, radius);
     slider_row(col, "scale z", "Size of a voxel along z in nm", &N.scale_z, 0, 2000, 5, 1);
@@ -538,7 +674,7 @@ static void detect_tab(Rect *col) {
     slider_row(col, "spot radius z", "Expected radius of a spot along z in nm", &N.radius_z, 0, 2000, 10, 1);
     slider_row(col, "spot radius yx", "Expected radius of a spot in the plane in nm", &N.radius_yx, 0, 2000, 10, 1);
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
+    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || (drawn = go_for_area(l))) {
         if (N.scale_z <= 0 || N.scale_yx <= 0 || N.radius_z <= 0 || N.radius_yx <= 0) set_status(true, "scale and spot radius must be above 0.");
         else {
             DetectJob *j = calloc(1, sizeof *j);
@@ -546,7 +682,12 @@ static void detect_tab(Rect *col) {
             j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
             j->radius[0] = N.radius_z; j->radius[1] = j->radius[2] = N.radius_yx;
             snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
-            j->look = stage_start(false, j->channel, channel_color(j->channel), j->in.h, j->in.w);
+            j->area = area_now(j->in);
+            const Meta *m = meta_of(j->channel);
+            Layer *raw = viewer_find(A.viewer, j->channel);
+            bool missing = m->filtered && m->filtered == l->data.p && !inside(j->area, m->done);
+            if (raw && raw->kind == LAYER_IMAGE && raw->data.d > 1 && (missing || (drawn && l == raw))) filter_fill(&j->filter, raw);
+            j->look = stage_start(false, j->channel, channel_color(j->channel), wider(j->area, MARGIN, j->in));
             app_job("Detecting spots\xe2\x80\xa6", detect_work, detect_done, j);
         }
     }
@@ -607,8 +748,18 @@ static void threshold_tab(Rect *col) {
 }
 
 /* ---- Decompose ---- */
-typedef struct { Arr in; Table spots; EngineDecompose out; double scale[3], radius[3], alpha, beta, gamma, threshold; char channel[48]; } DecomposeJob;
-static void decompose_work(void *ctx) { DecomposeJob *j = ctx; j->out = engine_decompose(j->in, j->spots, j->scale, j->radius, j->alpha, j->beta, j->gamma); }
+typedef struct { Arr in; Area area; Table spots; EngineDecompose out; double scale[3], radius[3], alpha, beta, gamma, threshold; char channel[48]; } DecomposeJob;
+static void move_rows(Table t, i64 y, i64 x) { for (int i = 0; i < t.n; i++) { i64 *row = t.v + (size_t)i * (size_t)t.cols; row[1] += y; row[2] += x; } }
+static void decompose_work(void *ctx) {
+    DecomposeJob *j = ctx;
+    Area lies = wider(j->area, MARGIN, j->in);
+    Arr part = cut_out(j->in, lies);
+    move_rows(j->spots, -lies.y0, -lies.x0);
+    j->out = engine_decompose(part, j->spots, j->scale, j->radius, j->alpha, j->beta, j->gamma);
+    if (part.p != j->in.p) arr_free(&part);
+    move_rows(j->out.spots, lies.y0, lies.x0);
+    move_rows(j->out.regions, lies.y0, lies.x0);
+}
 static void decompose_done(void *ctx, const char *error) {
     DecomposeJob *j = ctx;
     mem_free(j->spots.v);
@@ -643,6 +794,8 @@ static void decompose_tab(Rect *col) {
             j->spots.n = l->points.n; j->spots.cols = 3;
             j->spots.v = NEW(i64, (size_t)l->points.n * 3 + 1);
             for (int i = 0; i < l->points.n; i++) { j->spots.v[3 * i] = (i64)l->points.v[i].z; j->spots.v[3 * i + 1] = (i64)l->points.v[i].y; j->spots.v[3 * i + 2] = (i64)l->points.v[i].x; }
+            j->area = area_now(j->in);
+            for (int i = 0; i < j->spots.n; i++) if (!in_area(j->area, (double)j->spots.v[3 * i + 1], (double)j->spots.v[3 * i + 2])) j->area = whole_of(j->in);      /* spots of another run */
             app_job("Decomposing dense regions\xe2\x80\xa6", decompose_work, decompose_done, j);
         }
     }

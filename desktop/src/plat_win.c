@@ -365,6 +365,7 @@ void plat_progress(double f) {
     t->lpVtbl->SetProgressState(t, W.w, TBPF_NORMAL);
     t->lpVtbl->SetProgressValue(t, W.w, (ULONGLONG)(CLAMP(f, 0, 1) * 1000), 1000);
 }
+void plat_keep_awake(bool on) { SetThreadExecutionState(on ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS); }
 void plat_attention(void) {
     if (!W.w || GetForegroundWindow() == W.w) return;
     FLASHWINFO f = { sizeof f, W.w, FLASHW_TRAY, 1, 0 };

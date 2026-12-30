@@ -66,6 +66,20 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   live view in `src/live.c`, its pictures `EnginePreview` in
   `src/engine.h` and `preview_...` in `src/pipeline.c`.
 
+## Several folders in one go
+- `+  Add folder...` below the Run button adds another folder with images (or a folder with several experiments in it: all of them). `Run 1-3` then
+  does one folder after the other, each with its own output folder next to the first one. A click on a row shows and changes its folders and config.
+- All questions come before the first folder. A folder or image that goes wrong turns red and the others go on; the row says why under the mouse.
+  "Stop after this image" stops the whole queue. Windows does not fall asleep during a run.
+- Code: "the queue" in `src/app_pipeline.c`.
+
+## Spot tuning on an area, and on other images
+- Filter and Detect: "Select an area", then drag over the image (or hold Shift and drag). Only that part is computed, at once. LoG detection finds the same
+  spots there as with the whole image; Glint sets its cut from the candidates in the area, so its result can differ. The cross at the corner, or
+  "Whole image", takes the area away. The pipeline always takes whole images. Code: "an area" in `src/app_tuning.c`, `area_draw` in `src/viewer.c`.
+- Detect, after Run: "Try it on other images" shows three other images of the folder below this one. Their spots follow the threshold slider.
+  Code: `src/check.c`.
+
 ## The 3D view
 Below an image that has z-stacks: **3D** (or the key 3). It is for looking; corrections are made in the flat image, and choosing a tool
 such as paint goes back to it. Nothing in the results depends on the 3D view.

@@ -49,6 +49,8 @@ typedef struct Layer {
     struct { VShape *v; int n, cap; } shapes;
 } Layer;
 
+typedef struct { int y0, x0, y1, x1; } Area;               /* pixels y0..y1-1, x0..x1-1 */
+
 typedef struct Change Change;
 typedef struct Viewer {
     struct { Layer **v; int n, cap; } layers;      /* the first is drawn first (at the bottom) */
@@ -68,6 +70,9 @@ typedef struct Viewer {
     int fit_w, fit_h;              /* the canvas and the view of the last fit: while the view is still that one, */
     double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
     Tool tool;
+    bool areas;                    /* Spot tuning is in view: an area can be drawn, by area_wanted (the next drag) or with Shift */
+    bool area_wanted, area_on, area_drag, area_new;      /* area_new: just drawn, for the panel to see */
+    Area area;
     Layer *lines;                  /* the shapes layer the line tool draws in */
     long emptied;                  /* counts how often it was cleared: the same number means the same image */
     long edits;                    /* counts every change to a mask or a drawn line */

@@ -6,6 +6,7 @@
 #include "app.h"
 #include "figure.h"
 #include "cells.h"
+#include "check.h"
 #include "intro.h"
 #include "view3d.h"
 
@@ -373,6 +374,7 @@ static void right_dock(Rect r) {
     ui_tabs(cut_top(&in, S(30)), panels, 3, &A.panel);
     cut_top(&in, S(8));
     Rect p = app_page_begin("panel", A.panel, in);
+    if (A.panel != 0) pipeline_away = true;
     if (A.panel == 0) pipeline_panel(p);
     else if (A.panel == 1) tuning_panel(p);
     else review_panel(p);
@@ -404,6 +406,9 @@ static void frame(void) {
     /* the counts of the run stay below its result, until the image is opened for corrections */
     int lines = A.viewer->w > 0 && A.panel != 0 ? 0 : live_caption_height(body);
     if (lines) live_caption(cut_bottom(&body, lines));
+    A.viewer->areas = A.panel == 1 && (A.sub[1] == 1 || A.sub[1] == 2);     /* Filter and Detect: an area can be drawn */
+    int row = A.panel == 1 ? check_height(body) : 0;             /* Spot tuning: other images at the same threshold */
+    if (row) check_draw(cut_bottom(&body, row));
     view3d_beside_step(pipeline_running());
     viewer_canvas(A.viewer, body);
     app_canvas_messages(body);

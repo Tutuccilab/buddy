@@ -20,6 +20,7 @@ static struct {
     const Peak *peak; int n;       /* the brightest first */
     double cut, top;
     char channel[48];
+    int oy, ox;                    /* where the look lies in the image: it can be of an area */
 } Q;
 static struct { const Peak *peak; int n; double set, level; Color color; } P;       /* a threshold that is being tried, for this frame */
 
@@ -29,14 +30,14 @@ static void drop(void) {
     memset(&Q, 0, sizeof Q);
     viewer_no_fade = false;
 }
-EngineLook *stage_start(bool glint, const char *channel, Color c, int h, int w) {
+EngineLook *stage_start(bool glint, const char *channel, Color c, Area part) {
     drop();
     viewer_over = stage_draw;
     if (!ui_motion) return NULL;
-    Q.look = engine_look_new(h, w, glint);
+    Q.look = engine_look_new(part.y1 - part.y0, part.x1 - part.x0, glint);
     if (!Q.look) return NULL;
     if (glint) Q.born = calloc((size_t)Q.look->bh * (size_t)Q.look->bw + 1, sizeof(double));
-    Q.kind = glint ? GLINT : LOG;
+    Q.kind = glint ? GLINT : LOG; Q.oy = part.y0; Q.ox = part.x0;
     viewer_no_fade = true;
     __atomic_add_fetch(&Q.look->refs, 1, __ATOMIC_ACQ_REL);
     Q.color = c; Q.as = A.viewer->emptied; Q.started = now();
@@ -194,10 +195,19 @@ void stage_draw(Viewer *v, Rect r) {
     if (Q.done_at || t - Q.pic_at < 1 || t < Q.last_born + 0.7) ui_moving();
     Rect c = rect_and(r, clip_now());
     int pw;
+    Viewer moved = *v;                                      /* the same view, counted from the corner of the look */
+    moved.oy -= Q.oy; moved.ox -= Q.ox;
+    const Viewer *whole = v;
+    v = &moved;
     Paint j = { .v = v, .r = r, .step = CLAMP((int)ceil(1 / v->zoom - 0.05), 1, 4), .t = t };
     j.px = ui_pixels(&pw); j.pw = pw;
     j.x0 = MAX(c.x, (int)floor(r.x - v->ox * v->zoom)); j.y0 = MAX(c.y, (int)floor(r.y - v->oy * v->zoom));
     j.x1 = MIN(c.x + c.w, (int)ceil(r.x + (k->w - v->ox) * v->zoom)); j.y1 = MIN(c.y + c.h, (int)ceil(r.y + (k->h - v->oy) * v->zoom));
+    if (whole->areas && whole->area_on) {                   /* an area: not what was computed around it */
+        Area f = whole->area;
+        j.x0 = MAX(j.x0, (int)ceil(sx(whole, r, f.x0 - 0.5))); j.y0 = MAX(j.y0, (int)ceil(sy(whole, r, f.y0 - 0.5)));
+        j.x1 = MIN(j.x1, (int)floor(sx(whole, r, f.x1 - 0.5))); j.y1 = MIN(j.y1, (int)floor(sy(whole, r, f.y1 - 0.5)));
+    }
     if (j.x1 <= j.x0 || j.y1 <= j.y0) return;
     int *col = malloc(sizeof(int) * (size_t)(j.x1 - j.x0));
     if (!col) return;
@@ -223,6 +233,7 @@ void stage_draw(Viewer *v, Rect r) {
         return;
     }
     /* the candidates and the cut */
+    const Viewer *at = whole;
     double level = level_at(t), rad = dot_size(v), sweep = CLAMP((t - sweep_start()) / (SWEEP_MS / 1000.0), 0, 1), hold = CLAMP((t - sweep_start() - SWEEP_MS / 1000.0) / 0.4, 0, 1);
     Color light = color_mix(Q.color, 0xffffffff, 0.35);
     int kept = over(Q.cut);
@@ -244,7 +255,7 @@ void stage_draw(Viewer *v, Rect r) {
             if (sweep >= 1) fresh *= 1 - hold;
             s = 0.75 + 0.25 * fresh; big = 1 + 0.9 * fresh;
         }
-        if (s > 0.01) glow(&c, px, pw, sx(v, r, q->x), sy(v, r, q->y), rad * big, dot, s * shown);
+        if (s > 0.01) glow(&c, px, pw, sx(at, r, q->x), sy(at, r, q->y), rad * big, dot, s * shown);
     }
     int above = over(level);
     if (Q.kind == GLINT) snprintf(text, sizeof text, sweep < 1 ? "%d candidates in all planes: %d above score %.2f" : "%d candidates in all planes: %d spots above score %.2f, the cut Glint chose", Q.n, above, level);

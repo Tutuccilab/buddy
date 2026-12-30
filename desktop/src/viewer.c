@@ -100,6 +100,7 @@ void viewer_clear(Viewer *v) {
     v->layers.n = 0; v->selected = NULL; v->lines = NULL;
     v->stroke = v->lining = v->panning = false; v->grab = -1;
     v->edits = 0; v->fit = true; v->tool = TOOL_PAN; v->go_since = 0; v->emptied++;
+    v->area_on = v->area_wanted = v->area_drag = v->area_new = false;
     v->projections = v->want_stacks = false;
     cells_forget();
     mem_free(v->touched); v->touched = NULL;
@@ -1157,6 +1158,35 @@ static void ghost_draw(const Viewer *v) {
 }
 bool (*viewer_empty)(Rect r);
 void (*viewer_over)(Viewer *v, Rect r);
+static Area area_between(const Viewer *v, double y0, double x0, double y1, double x1) {
+    Area a = { CLAMP((int)floor(MIN(y0, y1)), 0, v->h), CLAMP((int)floor(MIN(x0, x1)), 0, v->w), CLAMP((int)ceil(MAX(y0, y1)), 0, v->h), CLAMP((int)ceil(MAX(x0, x1)), 0, v->w) };
+    return a;
+}
+static double area_cross_x(const Viewer *v) { return CLAMP(sx_of(v, v->area.x1), v->canvas.x + 12 * ui_scale, v->canvas.x + v->canvas.w - 12 * ui_scale); }
+static double area_cross_y(const Viewer *v) { return CLAMP(sy_of(v, v->area.y0), v->canvas.y + 12 * ui_scale, v->canvas.y + v->canvas.h - 12 * ui_scale); }
+/* the image around it is darker; a cross at its corner takes it away */
+static void area_draw(const Viewer *v, Area a, bool drag) {
+    int x0 = (int)floor(sx_of(v, a.x0)), y0 = (int)floor(sy_of(v, a.y0)), x1 = (int)ceil(sx_of(v, a.x1)), y1 = (int)ceil(sy_of(v, a.y1));
+    int l = (int)floor(sx_of(v, 0)), t = (int)floor(sy_of(v, 0)), r = (int)ceil(sx_of(v, v->w)), b = (int)ceil(sy_of(v, v->h));
+    double k = ui_scale;
+    Color dark = 0x80000000;
+    draw_rect(rect(l, t, r - l, y0 - t), dark);
+    draw_rect(rect(l, y1, r - l, b - y1), dark);
+    draw_rect(rect(l, y0, x0 - l, y1 - y0), dark);
+    draw_rect(rect(x1, y0, r - x1, y1 - y0), dark);
+    draw_box(x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5, 1.5 * k, 0xffffffff);
+    if (drag) {
+        char size[40];
+        snprintf(size, sizeof size, "%d x %d", a.x1 - a.x0, a.y1 - a.y0);
+        viewer_text(x0 + S(5), y0 + S(4), size, 0xffffffff);
+        return;
+    }
+    double cx = area_cross_x(v), cy = area_cross_y(v), d = 3.6 * k;
+    bool on = hypot(ui_mouse_x() - cx, ui_mouse_y() - cy) <= 11 * k;
+    draw_disc(cx, cy, 9 * k, on ? T.accent_hover : 0xffffffff);
+    draw_line(cx - d, cy - d, cx + d, cy + d, 1.6 * k, on ? 0xffffffff : 0xff181b21);
+    draw_line(cx - d, cy + d, cx + d, cy - d, 1.6 * k, on ? 0xffffffff : 0xff181b21);
+}
 bool viewer_no_fade;
 void viewer_canvas(Viewer *v, Rect r) {
     ghost_catch(v, r);
@@ -1179,6 +1209,7 @@ void viewer_canvas(Viewer *v, Rect r) {
     if (v->go_since && ((ui_hovered(r) && ui_wheel() != 0) || v->panning)) v->go_since = 0;      /* the hand on the mouse wins */
     go_glide(v);
     zoom_glide(v);
+    if (v->three && v->area_wanted) view3d_leave(v, true);
     if (v->three && v->tool != TOOL_PAN) view3d_leave(v, true);     /* 3D is for looking: who takes a tool gets the flat image at once */
     if (view3d_canvas(v, r)) { ghost_draw(v); return; }
     Touch t = v->w > 0 ? ui_touch(id, r) : (Touch){0};       /* without an image the clicks are for the card in the middle */
@@ -1196,6 +1227,17 @@ void viewer_canvas(Viewer *v, Rect r) {
         if (ui_mods() & MOD_CTRL) v->z = CLAMP(v->z + (ui_wheel() > 0 ? 1 : -1), 0, v->nz - 1), viewer_changed(v);
         else zoom_by_wheel(v, pow(1.25, ui_wheel()), mx, my);
         ui_use_wheel();
+        ui_refresh();
+    }
+    /* the area of Spot tuning: drawn like a selection anywhere, from corner to corner */
+    if (!v->areas) v->area_wanted = v->area_drag = false;
+    bool take_area = v->areas && v->w > 0 && (v->area_wanted || (ui_mods() & MOD_SHIFT));
+    if (v->areas && v->area_on && t.pressed && hypot(mx - area_cross_x(v), my - area_cross_y(v)) <= 11 * ui_scale) { v->area_on = false; t.pressed = false; ui_refresh(); }
+    else if (take_area && t.pressed) { v->area_drag = true; v->line_y = iy; v->line_x = ix; v->want_zoom = v->zoom_t = v->go_since = 0; t.pressed = false; }
+    if (v->area_drag && !ui_mouse_down(0)) {
+        Area a = area_between(v, v->line_y, v->line_x, iy, ix);
+        v->area_drag = false;
+        if (a.y1 - a.y0 >= 8 && a.x1 - a.x0 >= 8) { v->area = a; v->area_on = v->area_new = true; v->area_wanted = false; }
         ui_refresh();
     }
     bool pan_button = (hover && !ui_is_active(id) && (ui_mouse_pressed(1) || ui_mouse_pressed(2))) || (t.pressed && tool == TOOL_PAN);
@@ -1293,7 +1335,8 @@ void viewer_canvas(Viewer *v, Rect r) {
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
     if (viewer_over && v->w > 0) { clip_push(r); viewer_over(v, r); clip_pop(); }
-    cells_canvas(v, r, hover && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
+    if (v->areas && v->w > 0 && (v->area_drag || v->area_on)) area_draw(v, v->area_drag ? area_between(v, v->line_y, v->line_x, iy, ix) : v->area, v->area_drag);
+    cells_canvas(v, r, hover && !v->area_drag && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
     ghost_draw(v);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
     if (tool == TOOL_LINE && !v->lining && !v->panning && (hover || v->grab >= 0)) {
@@ -1311,7 +1354,7 @@ void viewer_canvas(Viewer *v, Rect r) {
         draw_ring(mx, my, rad + MAX(ui_scale, 1), MAX(ui_scale, 1), 0x80000000);
     }
     clip_pop();
-    if (hover) ui_cursor(v->panning ? CUR_MOVE : tool == TOOL_PAN ? CUR_ARROW : CUR_CROSS);
+    if (hover) ui_cursor(v->panning ? CUR_MOVE : tool == TOOL_PAN && !take_area && !v->area_drag ? CUR_ARROW : CUR_CROSS);
     if (tip && hover) ui_tooltip_now(tip);
 
     /* what is under the mouse */
@@ -1717,6 +1760,7 @@ void viewer_keys(Viewer *v) {
     if (ok && ui_key('5', 0)) v->tool = TOOL_PICK;
     if (ui_key('6', 0)) v->tool = TOOL_PAN;
     if (ui_key('N', 0)) cells_check_next(v);
+    if ((v->area_wanted || v->area_drag) && ui_key(KEY_ESCAPE, 0)) v->area_wanted = v->area_drag = false;
     if (cells_chosen() && ui_key(KEY_ESCAPE, 0)) cells_choose(v, 0, false);
     if (l && l->kind == LAYER_LABELS && l->editable) {
         if (ui_key('[', 0)) l->brush = MAX(l->brush - (l->brush > 10 ? 2 : 1), 1);
