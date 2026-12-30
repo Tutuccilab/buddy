@@ -109,6 +109,8 @@ void viewer_take(Viewer *v, Viewer *from) {
     v->layers = from->layers;
     v->selected = from->selected; v->lines = from->lines;
     mem_free(from);
+    /* another image: its points pop up now, but the rows of the list do not light up (all of them are new) */
+    for (int i = 0; i < v->layers.n; i++) { v->layers.v[i]->born = now(); v->layers.v[i]->lit = 0; }
     extent(v);
     if (had && v->w == w && v->h == h) { v->zoom = zoom; v->ox = ox; v->oy = oy; v->fit = false; }      /* same size: the view stays */
     viewer_changed(v);
@@ -117,6 +119,7 @@ void viewer_take(Viewer *v, Viewer *from) {
 static Layer *add(Viewer *v, LayerKind kind, const char *name) {
     Layer *l = NEW(Layer, 1);
     l->name = str_dup(name); l->kind = kind; l->visible = true; l->opacity = 1; l->wanted = -1; l->brush = 10; l->selected = 1; l->z_range = 2;
+    l->born = l->lit = now();
     PUSH(v->layers, l);
     if (!v->selected) v->selected = l;
     return l;
@@ -162,7 +165,7 @@ void viewer_point(Layer *l, double z, double y, double x, double size, Color c, 
     PUSH(l->points, p);
 }
 void viewer_shape(Layer *l, ShapeKind kind, double y0, double x0, double y1, double x1, Color edge, Color face, double width) {
-    VShape s = { kind, (float)y0, (float)x0, (float)y1, (float)x1, edge, face, (float)width };
+    VShape s = { kind, (float)y0, (float)x0, (float)y1, (float)x1, edge, face, (float)width, 0 };
     PUSH(l->shapes, s);
 }
 void viewer_points_clear(Layer *l) {
@@ -461,7 +464,7 @@ static void composite(Viewer *v) {
     if (j.x1 <= j.x0 || j.y1 <= j.y0) return;
     int rows = j.y1 - j.y0;
     j.rows = rows * (j.x1 - j.x0) < 100000 ? rows : MAX(rows / (cpu_count() * 4) + 1, 16);
-    parallel_for((rows + j.rows - 1) / j.rows, comp_rows, &j);
+    parallel_draw((rows + j.rows - 1) / j.rows, comp_rows, &j);
     v->mips_old = true;
 }
 /* smaller copies for when the image is shown much smaller than it is (every pixel is the mean of 2 x 2) */
@@ -511,6 +514,22 @@ static void fit(Viewer *v, Rect r) {
     v->ox = v->w / 2.0 - r.w / 2.0 / v->zoom;
     v->oy = v->h / 2.0 - r.h / 2.0 / v->zoom;
 }
+static void zoom_at(Viewer *v, double factor, int mx, int my);
+/* the wheel sets where the zoom goes; it glides there in about 0.15 s, the point under the mouse stays where it is */
+static void zoom_by_wheel(Viewer *v, double factor, int mx, int my) {
+    if (!ui_motion) { zoom_at(v, factor, mx, my); return; }
+    v->want_zoom = CLAMP((v->want_zoom > 0 ? v->want_zoom : v->zoom) * factor, 0.02, 64);
+    v->zoom_mx = mx; v->zoom_my = my;
+    if (!v->zoom_t) v->zoom_t = ui_time() - 1 / 60.0;
+}
+static void zoom_glide(Viewer *v) {
+    if (v->want_zoom <= 0) return;
+    double dt = CLAMP(ui_time() - v->zoom_t, 0, 0.1), left = log(v->want_zoom / v->zoom);
+    v->zoom_t = ui_time();
+    if (fabs(left) < 0.004) { zoom_at(v, v->want_zoom / v->zoom, v->zoom_mx, v->zoom_my); v->want_zoom = v->zoom_t = 0; ui_moving(); return; }
+    zoom_at(v, exp(left * (1 - exp(-dt / 0.045))), v->zoom_mx, v->zoom_my);
+    ui_moving();
+}
 static void zoom_at(Viewer *v, double factor, int mx, int my) {
     double ix = v->ox + (mx - v->canvas.x) / v->zoom, iy = v->oy + (my - v->canvas.y) / v->zoom;
     double z = CLAMP(v->zoom * factor, 0.02, 64);
@@ -538,13 +557,16 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 double x0 = sx_of(v, s->x0 + 0.5), y0 = sy_of(v, s->y0 + 0.5), x1 = sx_of(v, s->x1 + 0.5), y1 = sy_of(v, s->y1 + 0.5);
                 if (MAX(x0, x1) < r.x - 50 || MIN(x0, x1) > r.x + r.w + 50 || MAX(y0, y1) < r.y - 50 || MIN(y0, y1) > r.y + r.h + 50) continue;
                 double width = MAX(s->width * v->zoom, thin);
-                Color edge = color_alpha(s->edge, l->opacity), face = color_alpha(s->face, l->opacity);
+                double t = s->born ? ui_since(s->born + (k % 16) * 0.015, 0.45) : 1, g = ui_smooth(t);
+                if (t <= 0) continue;
+                Color edge = color_alpha(s->edge, l->opacity * g), face = color_alpha(s->face, l->opacity * g);
+                if (s->kind == SHAPE_LINE) { x1 = x0 + (x1 - x0) * g; y1 = y0 + (y1 - y0) * g; }
                 if (s->kind == SHAPE_LINE) draw_line(x0, y0, x1, y1, width, edge);
                 else if (s->kind == SHAPE_ELLIPSE) draw_ellipse((x0 + x1) / 2, (y0 + y1) / 2, fabs(x1 - x0) / 2, fabs(y1 - y0) / 2, width, edge, face);
                 else draw_box(MIN(x0, x1), MIN(y0, y1), MAX(x0, x1), MAX(y0, y1), width, edge);
             }
         } else if (l->kind == LAYER_POINTS) {
-            bool by_z = l->has_z && !v->max_proj && v->nz > 1;
+            bool by_z = l->has_z && !v->max_proj && v->nz > 1, fresh = ui_since(l->born, 0.95) < 1;
             for (int k = 0; k < l->points.n; k++) {
                 VPoint *p = &l->points.v[k];
                 double alpha = l->opacity;
@@ -556,6 +578,15 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 double x = sx_of(v, p->x + 0.5), y = sy_of(v, p->y + 0.5);
                 double half = p->size * v->zoom / 2;
                 if (x + half < r.x - 20 || x - half > r.x + r.w + 20 || y + half < r.y - 20 || y - half > r.y + r.h + 20) continue;
+                if (fresh) {
+                    /* new spots pop up one after the other, in no particular order, each with a ring that runs out */
+                    double t = (ui_time() - l->born - ((u32)k * 2654435761u >> 16) / 65536.0 * 0.6) / 0.3;
+                    if (t <= 0) continue;
+                    if (t < 1) {
+                        if (l->symbol != SYM_TEXT) draw_ring(x, y, half + 9 * ui_scale * ui_smooth(t), MAX(1.2 * ui_scale, 1), color_alpha(p->color, alpha * 0.6 * (1 - t)));
+                        half *= ui_spring(t); alpha *= ui_smooth(t);
+                    }
+                }
                 Color c = color_alpha(p->color, alpha);
                 bool inside = false;
                 switch (l->symbol) {
@@ -698,7 +729,46 @@ static int line_under(const Viewer *v, int mx, int my, int *part) {
 }
 /* Mask layers that can be painted and the line layer stay: other parts of the program work on them. */
 static bool can_remove(const Viewer *v, const Layer *l) { return l && !(l->kind == LAYER_LABELS && l->editable) && l != v->lines; }
+/* When layers are shown, hidden or opened, the picture before goes over into the new one. The buffer of the window
+   still holds the last frame when the canvas is drawn, so nothing has to be kept while nothing changes. */
+static struct { u32 *px; Rect r; int cap; double since, zoom, ox, oy; u32 shown; bool drawn; } G;
+static u32 what_is_shown(const Viewer *v) {
+    u32 k = 2166136261u;
+    for (int i = 0; i < v->layers.n; i++) {
+        const Layer *l = v->layers.v[i];
+        if (l->visible && (l->data.p || l->points.n)) k = (k ^ (u32)(uintptr_t)l ^ (u32)(l->born * 1000) ^ (u32)((uintptr_t)l->data.p >> 6 ^ (uintptr_t)l->points.v >> 4) ^ (u32)i) * 16777619u;
+    }
+    return (k ^ (u32)v->max_proj) * 16777619u ^ (u32)v->w * 31u ^ (u32)v->h;
+}
+static void ghost_catch(Viewer *v, Rect r) {
+    u32 shown = what_is_shown(v);
+    int pw;
+    const u32 *px = ui_pixels(&pw);
+    if (shown != G.shown && G.drawn && ui_motion && r.w == G.r.w && r.h == G.r.h && r.x == G.r.x && r.y == G.r.y && r.w > 0 && r.h > 0) {
+        if (G.cap < r.w * r.h) { mem_free(G.px); G.cap = r.w * r.h; G.px = NEW_RAW(u32, G.cap); }
+        for (int y = 0; y < r.h; y++) memcpy(G.px + (size_t)y * (size_t)r.w, px + (size_t)(r.y + y) * (size_t)pw + r.x, sizeof(u32) * (size_t)r.w);
+        G.since = ui_time();
+    } else if (shown != G.shown || r.w != G.r.w || r.h != G.r.h || r.x != G.r.x) G.since = 0;
+    G.shown = shown; G.r = r; G.drawn = true;
+}
+static void ghost_draw(const Viewer *v) {
+    double t = ui_since(G.since, 0.2);
+    /* a view that moves in the meantime would leave the ghost behind: it goes at once */
+    if (G.since == ui_time()) { G.zoom = v->zoom; G.ox = v->ox; G.oy = v->oy; }
+    if (t >= 1 || (v->w > 0 && (v->zoom != G.zoom || v->ox != G.ox || v->oy != G.oy))) { G.since = 0; return; }
+    int pw;
+    u32 *px = ui_pixels(&pw);
+    u32 a = (u32)(256 * (1 - ui_smooth(t))), b = 256 - a;
+    for (int y = 0; y < G.r.h; y++) {
+        u32 *p = px + (size_t)(G.r.y + y) * (size_t)pw + G.r.x;
+        const u32 *q = G.px + (size_t)y * (size_t)G.r.w;
+        for (int x = 0; x < G.r.w; x++)
+            p[x] = (((q[x] & 0xff00ff) * a + (p[x] & 0xff00ff) * b) >> 8 & 0xff00ff) | (((q[x] & 0x00ff00) * a + (p[x] & 0x00ff00) * b) >> 8 & 0x00ff00);
+    }
+}
+bool (*viewer_empty)(Rect r);
 void viewer_canvas(Viewer *v, Rect r) {
+    ghost_catch(v, r);
     if (v->doomed) {
         Layer *gone = v->doomed;
         v->doomed = NULL;
@@ -710,10 +780,12 @@ void viewer_canvas(Viewer *v, Rect r) {
     /* a view that still is as "fit" left it follows the size of the window */
     if (!v->fit && v->w > 0 && (r.w != v->fit_w || r.h != v->fit_h) && v->zoom == v->fit_zoom && v->ox == v->fit_ox && v->oy == v->fit_oy) v->fit = true;
     if (v->fit && r.w > 0 && r.h > 0 && v->w > 0) {
+        v->want_zoom = v->zoom_t = 0;
         fit(v, r);
         v->fit = false;
         v->fit_w = r.w; v->fit_h = r.h; v->fit_zoom = v->zoom; v->fit_ox = v->ox; v->fit_oy = v->oy;
     }
+    zoom_glide(v);
     Touch t = v->w > 0 ? ui_touch(id, r) : (Touch){0};       /* without an image the clicks are for the card in the middle */
     bool hover = ui_hovered(r);
     int mx = ui_mouse_x(), my = ui_mouse_y();
@@ -727,12 +799,12 @@ void viewer_canvas(Viewer *v, Rect r) {
     /* zoom and pan */
     if (hover && ui_wheel() != 0) {
         if (ui_mods() & MOD_CTRL) v->z = CLAMP(v->z + (ui_wheel() > 0 ? 1 : -1), 0, v->nz - 1), viewer_changed(v);
-        else zoom_at(v, pow(1.25, ui_wheel()), mx, my);
+        else zoom_by_wheel(v, pow(1.25, ui_wheel()), mx, my);
         ui_use_wheel();
         ui_refresh();
     }
     bool pan_button = (hover && !ui_is_active(id) && (ui_mouse_pressed(1) || ui_mouse_pressed(2))) || (t.pressed && tool == TOOL_PAN);
-    if (pan_button && !v->stroke && !v->lining) { v->panning = true; v->pan_x = mx; v->pan_y = my; ui_set_active(id); }
+    if (pan_button && !v->stroke && !v->lining) { v->panning = true; v->pan_x = mx; v->pan_y = my; v->want_zoom = v->zoom_t = 0; ui_set_active(id); }
     if (v->panning) {
         if (!ui_mouse_down(0) && !ui_mouse_down(1) && !ui_mouse_down(2)) v->panning = false;
         else {
@@ -780,7 +852,7 @@ void viewer_canvas(Viewer *v, Rect r) {
     if (v->lining && !ui_mouse_down(0)) {
         v->lining = false;
         if (v->lines && hypot(iy - v->line_y, ix - v->line_x) >= 1.5) {
-            Change c = { CHANGE_LINE, v->lines, 0, 0, NULL, NULL, NULL, { SHAPE_LINE, (float)(v->line_y - 0.5), (float)(v->line_x - 0.5), (float)(iy - 0.5), (float)(ix - 0.5), 0xffffff00, 0, 4 }, {0} };
+            Change c = { CHANGE_LINE, v->lines, 0, 0, NULL, NULL, NULL, { SHAPE_LINE, (float)(v->line_y - 0.5), (float)(v->line_x - 0.5), (float)(iy - 0.5), (float)(ix - 0.5), 0xffffff00, 0, 4, 0 }, {0} };
             PUSH(v->lines->shapes, c.shape);
             record(v, c);
         }
@@ -804,15 +876,17 @@ void viewer_canvas(Viewer *v, Rect r) {
         if (j.xmap && j.px) {
             for (int x = 0; x < cl.w; x++) { int sx = (int)floor(j.ox + (x + 0.5) / j.zoom); j.xmap[x] = sx < 0 || sx >= j.sw ? -1 : sx; }
             j.rows = MAX(cl.h / (cpu_count() * 2) + 1, 32);
-            parallel_for((cl.h + j.rows - 1) / j.rows, blit_rows, &j);
+            parallel_draw((cl.h + j.rows - 1) / j.rows, blit_rows, &j);
         }
         free(j.xmap);
         /* a thin frame around the image, so its edge shows on the black canvas */
         draw_box(floor(sx_of(v, 0)) - 0.5, floor(sy_of(v, 0)) - 0.5, ceil(sx_of(v, v->w)) + 0.5, ceil(sy_of(v, v->h)) + 0.5, 1, 0xff30333a);
+    } else if (viewer_empty && viewer_empty(r)) {
+        /* the live view of the pipeline (live.c) */
     } else {
         draw_rect(r, T.canvas);
         /* the empty canvas says what to do next */
-        int cw = MIN(r.w - S(40), S(520)), ch = S(166);
+        int cw = MIN(r.w - S(40), S(520)), ch = S(192);
         Rect card = rect(r.x + (r.w - cw) / 2, r.y + (r.h - ch) / 2, cw, ch);
         draw_round(card, S(10), T.panel);
         draw_round_frame(card, S(10), 1, T.border);
@@ -823,8 +897,15 @@ void viewer_canvas(Viewer *v, Rect r) {
         bool on = json_true(viewer_setting("start_animation"), true);
         int aw = text_width(animation, FONT_NORMAL) + S(28);
         if (ui_check(rect(card.x + (card.w - aw) / 2, card.y + S(122), aw, S(24)), animation, &on, 0)) viewer_setting_set("start_animation", json_bool(on));
+        static const char movement[] = "movement in the window";
+        aw = text_width(movement, FONT_NORMAL) + S(28);
+        Rect mr = rect(card.x + (card.w - aw) / 2, card.y + S(148), aw, S(24));
+        bool moves = ui_motion;
+        if (ui_check(mr, movement, &moves, 0)) { ui_motion = moves; viewer_setting_set("movement", json_bool(moves)); }
+        ui_tooltip(mr, "Buttons, lists and zooming glide, and results appear one after the other. Off: everything is there at once.");
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
+    ghost_draw(v);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
     if (tool == TOOL_LINE && !v->lining && !v->panning && (hover || v->grab >= 0)) {
         /* what a press would take hold of: rings on the ends of the line under the mouse, the taken end filled in */
@@ -935,7 +1016,9 @@ static void layer_row(Viewer *v, Rect *col, int i, int indent) {
     Rect eye = rect(row.x + S(4) + indent, row.y, S(22), row.h);
     Rect rest = rect(row.x + S(26) + indent, row.y, row.w - S(26) - indent, row.h);
     if (ui_selectable(rest, "select", l == v->selected)) viewer_select(v, l);
-    if (l == v->selected) draw_rect(rect(row.x, row.y, S(26) + indent, row.h), T.select);
+    double on = ui_ease(ui_id("lead"), l == v->selected, 0.16), fresh = 1 - ui_smooth(ui_since(l->lit, 1.4));
+    if (on > 0) draw_rect(rect(row.x, row.y, S(26) + indent, row.h), color_alpha(T.select, on));
+    if (fresh > 0) draw_rect(row, color_alpha(T.accent, 0.45 * fresh));                 /* a new layer: seen at once in a long list */
     bool vis = l->visible;
     if (ui_check(eye, "##visible", &vis, 0)) { l->visible = vis; l->wanted = -1; viewer_changed(v); }
     ui_pop_id();
@@ -970,8 +1053,10 @@ void viewer_layer_list(Viewer *v, Rect r) {
             ui_pop_id();
             /* a small arrow: down when open, right when folded */
             double ax = title.x + S(8), ay = title.y + title.h / 2.0, k = 3.5 * ui_scale;
-            if (list_folded[g]) { draw_line(ax - k / 2, ay - k, ax + k / 2, ay, 1.5 * ui_scale, T.text_dim); draw_line(ax + k / 2, ay, ax - k / 2, ay + k, 1.5 * ui_scale, T.text_dim); }
-            else { draw_line(ax - k, ay - k / 2, ax, ay + k / 2, 1.5 * ui_scale, T.text_dim); draw_line(ax, ay + k / 2, ax + k, ay - k / 2, 1.5 * ui_scale, T.text_dim); }
+            double turn = -1.5707963 * ui_ease(ui_id(LIST_GROUPS[g].title), list_folded[g], 0.16), co = cos(turn), si = sin(turn);
+            double px[3] = { -k, 0, k }, py[3] = { -k / 2, k / 2, -k / 2 }, qx[3], qy[3];
+            for (int i = 0; i < 3; i++) { qx[i] = ax + px[i] * co - py[i] * si; qy[i] = ay + px[i] * si + py[i] * co; }
+            for (int i = 0; i < 2; i++) draw_line(qx[i], qy[i], qx[i + 1], qy[i + 1], 1.5 * ui_scale, T.text_dim);
             char label[64];
             snprintf(label, sizeof label, "%s", LIST_GROUPS[g].title);
             draw_text_in(rect(title.x + S(20), title.y, title.w - S(60), title.h), label, FONT_SMALL | FONT_BOLD, T.text_dim, ALIGN_LEFT);
@@ -1149,7 +1234,7 @@ void viewer_keys(Viewer *v) {
     }
     if (ui_key(KEY_HOME, 0) || ui_key('R', MOD_CTRL)) { v->fit = true; ui_refresh(); }
     if (v->canvas.w > 0) {
-        if (ui_key('=', MOD_CTRL)) zoom_at(v, 1.25, v->canvas.x + v->canvas.w / 2, v->canvas.y + v->canvas.h / 2);
-        if (ui_key('-', MOD_CTRL)) zoom_at(v, 0.8, v->canvas.x + v->canvas.w / 2, v->canvas.y + v->canvas.h / 2);
+        if (ui_key('=', MOD_CTRL)) zoom_by_wheel(v, 1.25, v->canvas.x + v->canvas.w / 2, v->canvas.y + v->canvas.h / 2);
+        if (ui_key('-', MOD_CTRL)) zoom_by_wheel(v, 0.8, v->canvas.x + v->canvas.w / 2, v->canvas.y + v->canvas.h / 2);
     }
 }

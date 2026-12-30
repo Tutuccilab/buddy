@@ -27,6 +27,7 @@ void dialog_message(const char *title, const char *text, const char *details, co
 void dialog_error(const char *text, const char *details) { dialog_message("Error", text, details, "OK", NULL, NULL); }
 bool dialog_open(void) { return messages.n > 0 || P.open; }
 
+static int rise;                                    /* how far below its place the dialog still is */
 static void message_frame(Rect win) {
     Message m = messages.v[0];
     int w = MIN(S(m.details ? 560 : 460), win.w - S(40));
@@ -34,7 +35,7 @@ static void message_frame(Rect win) {
     int details_h = m.details ? MIN(S(180), win.h / 3) : 0;
     text_h = MIN(text_h, win.h - details_h - S(160));
     int h = S(20) + S(24) + S(10) + text_h + (m.details ? details_h + S(12) : 0) + S(16) + ROW + S(16);
-    Rect r = rect(win.x + (win.w - w) / 2, win.y + MAX((win.h - h) * 2 / 5, 0), w, h);
+    Rect r = rect(win.x + (win.w - w) / 2, win.y + MAX((win.h - h) * 2 / 5, 0) + rise, w, h);
     draw_shadow(r, S(14));
     draw_round(r, S(8), T.panel);
     draw_round_frame(r, S(8), 1, T.border_strong);
@@ -193,7 +194,7 @@ static void accept(void) {
 
 static void pick_frame(Rect win) {
     int w = MIN(S(680), win.w - S(40)), h = MIN(S(520), win.h - S(40));
-    Rect r = rect(win.x + (win.w - w) / 2, win.y + (win.h - h) / 2, w, h);
+    Rect r = rect(win.x + (win.w - w) / 2, win.y + (win.h - h) / 2 + rise, w, h);
     draw_shadow(r, S(14));
     draw_round(r, S(8), T.panel);
     draw_round_frame(r, S(8), 1, T.border_strong);
@@ -292,9 +293,20 @@ static void pick_frame(Rect win) {
     }
 }
 
+static bool shown_before;
+static double dark_since;
 void dialog_frame(Rect win) {
-    if (!dialog_open()) return;
-    draw_rect(win, 0x90000000);
+    if (!dialog_open()) { shown_before = false; return; }
+    /* a new dialog comes up a little from below while the window behind it goes dark */
+    const void *top = messages.n ? (const void *)messages.v[0].title : (const void *)&P;
+    static const void *was;
+    static double born;
+    if (!shown_before) { was = NULL; dark_since = ui_time(); }
+    if (top != was) { was = top; born = ui_time(); }
+    shown_before = true;
+    double t = ui_smooth(ui_since(born, 0.18));
+    rise = (int)(S(14) * (1 - t) + 0.5);
+    draw_rect(win, color_alpha(0x90000000, ui_smooth(ui_since(dark_since, 0.18))));
     if (messages.n) {
         if (P.open) { ui_block(true); pick_frame(win); ui_block(false); draw_rect(win, 0x60000000); }
         message_frame(win);

@@ -20,6 +20,10 @@ static struct {
     double waiting_since;
     struct { char **v; int n, cap; } log;
     char counted_for[2048];
+    int images, images_done[STEP_COUNT];       /* of the output folder */
+    bool failed[STEP_COUNT];
+    double line_time;                          /* the newest lines of the log are lit for a moment */
+    int line_first;
     EnginePlan plan;
 } P;
 
@@ -40,6 +44,8 @@ static void format_seconds(char out[32], double s) {
 }
 
 void pipeline_log(const char *line) {
+    if (now() - P.line_time > 0.25) P.line_first = P.log.n;
+    P.line_time = now();
     for (const char *p = line; *p;) {
         const char *e = strchr(p, '\n');
         size_t n = e ? (size_t)(e - p) : strlen(p);
@@ -47,6 +53,7 @@ void pipeline_log(const char *line) {
             for (int i = 0; i < 2000; i++) mem_free(P.log.v[i]);
             memmove(P.log.v, P.log.v + 2000, sizeof(char *) * 2000);
             P.log.n = 2000;
+            P.line_first = MAX(P.line_first - 2000, 0);
         }
         char stamp[32];
         time_stamp(stamp, "%H:%M:%S");
@@ -63,6 +70,8 @@ static void show_done(void) {
     int done[STEP_COUNT] = {0};
     volatile int n = 0;
     if (TRY(&g)) { n = engine_done_counts(A.outputdir, done); guard_ok(&g); }
+    P.images = n;
+    memcpy(P.images_done, done, sizeof done);
     for (int s = 0; s < 3; s++) {
         if (P.running && P.step == (EngineStep)s) continue;
         if (n) snprintf(P.step_status[s], sizeof P.step_status[s], "%d of %d image(s) done", done[s], (int)n);
@@ -104,6 +113,8 @@ static void start_now(void *ctx) {
         return;
     }
     P.running = true; P.stop_asked = false; P.progress = false; P.waiting[0] = 0;
+    P.failed[step] = false;
+    live_start();
     P.done = 0; P.total = 1;
     set_status(false, "%s: %d image(s)", STEP_NAME[step], todo);
 }
@@ -140,6 +151,7 @@ static void run(EngineStep step, bool all) {
 
 void pipeline_event(const EngineEvent *e) {
     if (e->kind != ENGINE_WAITING) P.waiting[0] = 0;
+    live_event(e);
     switch (e->kind) {
     case ENGINE_PROGRESS: {
         double left = MAX(e->total - e->done, 1);
@@ -159,6 +171,7 @@ void pipeline_event(const EngineEvent *e) {
         P.running = false;
         if (P.progress && e->failed >= 0 && !P.stop_asked) P.done = P.total;
         set_status(e->failed != 0, "%s", e->text);
+        P.failed[e->step] = e->failed != 0;
         show_done();
         review_results_changed();
         if (e->failed < 0) { P.chained = 0; app_error("The step stopped with an error", e->text); }
@@ -177,6 +190,7 @@ void pipeline_tick(void) {
 }
 
 static void review_go(void *ctx) { (void)ctx; A.panel = 2; A.sub[2] = 0; review_open_experiment(); }
+void pipeline_open_review(void) { app_leave_image(review_go, NULL); }
 static void open_output(void) { if (dir_exists(A.outputdir)) plat_open_folder(A.outputdir); }
 
 /* "bud_classification": {"enabled": ...} of the chosen config file, shown and changed right in this panel: with it off
@@ -211,6 +225,25 @@ static void bud_setting_write(bool enabled) {
     B.file[0] = 0;                                              /* read again */
 }
 
+/* at the right end of a step's button: done for all images (check mark), at work, waiting for its turn, failed */
+static void step_sign(Rect b, int step, bool busy) {
+    double cx = b.x + b.w - S(15), cy = b.y + b.h / 2.0, k = ui_scale;
+    bool queued = false;
+    for (int i = 0; busy && i < P.chained; i++) queued |= (int)P.chain[i] == step;
+    bool done = step < 3 && P.images > 0 && P.images_done[step] >= P.images && !(busy && (int)P.step == step) && !queued;
+    ui_push_id("step sign", step);
+    double t = ui_ease(ui_id("done"), done, 0.35);
+    ui_pop_id();
+    if (busy && (int)P.step == step) ui_spinner(cx, cy, 6 * k, T.accent_hover);
+    else if (queued) for (int i = -1; i <= 1; i++) draw_disc(cx + 5 * k * i, cy, 1.6 * k, T.text_dim);
+    else if (P.failed[step]) { draw_line(cx - 4 * k, cy - 4 * k, cx + 4 * k, cy + 4 * k, 1.8 * k, T.error); draw_line(cx - 4 * k, cy + 4 * k, cx + 4 * k, cy - 4 * k, 1.8 * k, T.error); }
+    else if (done) ui_tick(cx, cy, 16 * k, t, T.ok);
+    if (busy && (int)P.step == step) {                          /* the step at work stands out from the ones that cannot be pressed now */
+        draw_round_frame(b, S(6), 1, T.accent);
+        draw_text_in(rect_inset(b, S(6)), STEP_BUTTON[step], FONT_NORMAL, T.text, ALIGN_LEFT);
+    }
+}
+
 static void pipeline_tab(Rect r) {
     bool busy = P.running;
     Rect col = ui_scroll_begin("pipeline tab", r);
@@ -239,6 +272,7 @@ static void pipeline_tab(Rect r) {
         }
         int step = s < 3 ? s : STEP_REASSIGN;
         if (ui_button(b, STEP_BUTTON[step], (busy ? UI_DISABLED : 0) | UI_LEFT)) run((EngineStep)step, false);
+        step_sign(b, step, busy);
         if (P.step_status[step][0]) {
             Rect st = cut_top(&col, S(20));
             draw_text_in(rect(st.x + S(8), st.y, st.w - S(8), st.h), P.step_status[step], FONT_SMALL, busy && P.step == (EngineStep)step ? T.text : T.text_dim, ALIGN_LEFT);
@@ -263,7 +297,7 @@ static void pipeline_tab(Rect r) {
         double part = busy && P.per_unit > 0 ? MIN((now() - P.since) / P.per_unit, 0.95) : 0;
         f = (P.done + (P.done < P.total ? part : 0)) / P.total;
     }
-    ui_progress(cut_top(&col, S(16)), f, NULL);
+    ui_progress(cut_top(&col, S(16)), f, busy, NULL);
     cut_top(&col, S(8));
     row = cut_top(&col, ROW);
     if (ui_button(cut_left(&row, S(190)), P.stop_asked && busy ? "Stopping after this image\xe2\x80\xa6" : "Stop after this image", busy && !P.stop_asked ? 0 : UI_DISABLED)) {
@@ -290,15 +324,17 @@ static void pipeline_tab(Rect r) {
     Rect lines = ui_scroll_begin("pipeline log", rect_inset(box, S(4)));
     Rect clip = clip_now();
     int lh = line_height(FONT_SMALL) + S(2);
+    double lit = 1 - ui_smooth(ui_since(P.line_time, 1.6));
     if (!P.log.n) draw_text_in(cut_top(&lines, S(24)), " What the steps report appears here.", FONT_SMALL, T.text_off, ALIGN_LEFT);
     for (int i = 0; i < P.log.n; i++) {
         /* long lines are wrapped: a log that cuts its lines off hides the part that matters */
         bool is_long = text_width(P.log.v[i], FONT_SMALL) > lines.w - S(4);
         int h = is_long ? draw_text_wrap(rect(0, 0, lines.w - S(4), 0), P.log.v[i], FONT_SMALL, 0, false) + S(2) : lh;
+        Color c = i >= P.line_first ? color_mix(T.text_dim, T.text, lit) : T.text_dim;
         Rect line = cut_top(&lines, h);
         if (line.y + h < clip.y || line.y > clip.y + clip.h) continue;
-        if (is_long) draw_text_wrap(rect(line.x + S(2), line.y + S(1), line.w - S(4), h), P.log.v[i], FONT_SMALL, T.text_dim, true);
-        else draw_text_in(rect(line.x + S(2), line.y, line.w - S(4), line.h), P.log.v[i], FONT_SMALL, T.text_dim, ALIGN_LEFT);
+        if (is_long) draw_text_wrap(rect(line.x + S(2), line.y + S(1), line.w - S(4), h), P.log.v[i], FONT_SMALL, c, true);
+        else draw_text_in(rect(line.x + S(2), line.y, line.w - S(4), line.h), P.log.v[i], FONT_SMALL, c, ALIGN_LEFT);
     }
     ui_scroll_end(lines);
     ui_scroll_end(col);
@@ -308,5 +344,7 @@ void pipeline_panel(Rect r) {
     static const char *const tabs[] = { "Pipeline", "Config" };
     ui_tabs(cut_top(&r, S(28)), tabs, 2, &A.sub[0]);
     cut_top(&r, S(8));
-    if (A.sub[0] == 0) pipeline_tab(r); else config_panel(r);
+    Rect p = app_page_begin("pipeline page", A.sub[0], r);
+    if (A.sub[0] == 0) pipeline_tab(p); else config_panel(p);
+    app_page_end(r);
 }

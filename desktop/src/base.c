@@ -247,10 +247,17 @@ static Mutex pool_user =
     { PTHREAD_MUTEX_INITIALIZER };
 #endif
 
-void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx) {
+static bool pool_take(bool wait) {
+    if (wait) { mutex_lock(&pool_user); return true; }
+#ifdef _WIN32
+    return TryAcquireSRWLockExclusive(&pool_user.l);
+#else
+    return !pthread_mutex_trylock(&pool_user.l);
+#endif
+}
+static void parallel(int n, void (*fn)(void *ctx, int i), void *ctx, bool wait) {
     if (n <= 0) return;
-    if (n == 1 || in_pool || cpu_count() == 1) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
-    mutex_lock(&pool_user);
+    if (n == 1 || in_pool || cpu_count() == 1 || !pool_take(wait)) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
     if (!pool.lock) {
         pool.lock = mutex_new();
         pool.threads = cpu_count() - 1;
@@ -275,6 +282,8 @@ void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx) {
     mutex_unlock(&pool_user);
     if (bad) fail("%s", text);
 }
+void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx) { parallel(n, fn, ctx, true); }
+void parallel_draw(int n, void (*fn)(void *ctx, int i), void *ctx) { parallel(n, fn, ctx, false); }
 
 /* ================================================================================================= strings */
 char *str_dupn(const char *s, size_t n) { char *p = mem_raw(n + 1); memcpy(p, s, n); p[n] = 0; return p; }

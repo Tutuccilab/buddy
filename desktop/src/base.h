@@ -121,6 +121,8 @@ void mutex_lock(Mutex *m);
 void mutex_unlock(Mutex *m);
 void thread_start(void (*fn)(void *), void *arg);
 void parallel_for(int n, void (*fn)(void *ctx, int i), void *ctx);   /* i = 0..n-1 on all cores */
+void parallel_draw(int n, void (*fn)(void *ctx, int i), void *ctx);  /* the same for the window: when the analysis uses the cores it
+                                                                        does not wait for them but works alone. fn may not fail() */
 int cpu_count(void);
 double now(void);                                          /* seconds */
 void sleep_ms(int ms);

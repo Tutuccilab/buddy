@@ -13,9 +13,9 @@ static const char *shot_path;
 static int shots;
 
 /* ---- messages from other threads: handled by the window's thread when it wakes up ---- */
-typedef enum { MSG_JOB, MSG_ENGINE, MSG_LOG } MsgKind;
+typedef enum { MSG_JOB, MSG_ENGINE, MSG_LOG, MSG_PREVIEW } MsgKind;
 typedef struct Job { JobFn fn; JobDone done; void *ctx; bool failed; char error[2048]; } Job;
-typedef struct { MsgKind kind; Job *job; EngineEvent event; char *text; } Msg;
+typedef struct { MsgKind kind; Job *job; EngineEvent event; char *text; EnginePreview *preview; } Msg;
 static struct { Msg *v; int n, cap; } inbox;               /* malloc, not mem: filled by other threads */
 static Mutex *inbox_lock;
 
@@ -37,25 +37,30 @@ static void job_thread(void *arg) {
     Guard g;
     if (TRY(&g)) { j->fn(j->ctx); guard_ok(&g); }
     else { j->failed = true; memcpy(j->error, g.message, sizeof j->error); }
-    Msg m = { MSG_JOB, j, {0}, NULL };
+    Msg m = { .kind = MSG_JOB, .job = j };
     post(m);
 }
+static double job_since;
 void app_job(const char *what, JobFn fn, JobDone done, void *ctx) {
     Job *j = calloc(1, sizeof *j);
     j->fn = fn; j->done = done; j->ctx = ctx;
-    A.jobs++;
+    if (!A.jobs++) job_since = now();
     app_status("%s", what);
     thread_start(job_thread, j);
 }
 static void engine_notify(const EngineEvent *e, void *user) {
     (void)user;
-    Msg m = { MSG_ENGINE, NULL, *e, copy_text(e->text) };
+    Msg m = { .kind = MSG_ENGINE, .event = *e, .text = copy_text(e->text) };
     m.event.text = NULL;
     post(m);
 }
 EngineNotify app_engine_notify(void) { return engine_notify; }
 static void log_to_window(const char *line) {
-    Msg m = { MSG_LOG, NULL, {0}, copy_text(line) };
+    Msg m = { .kind = MSG_LOG, .text = copy_text(line) };
+    post(m);
+}
+static void preview_to_window(EnginePreview *p) {
+    Msg m = { .kind = MSG_PREVIEW, .preview = p };
     post(m);
 }
 static void read_inbox(void) {
@@ -73,7 +78,8 @@ static void read_inbox(void) {
         } else if (m.kind == MSG_ENGINE) {
             m.event.text = m.text ? m.text : "";
             pipeline_event(&m.event);
-        } else pipeline_log(m.text ? m.text : "");
+        } else if (m.kind == MSG_PREVIEW) live_take(m.preview);
+        else pipeline_log(m.text ? m.text : "");
         free(m.text);
     }
 }
@@ -93,6 +99,69 @@ void app_status(const char *fmt, ...) {
     vsnprintf(A.status, sizeof A.status, fmt, a);
     va_end(a);
     ui_refresh();
+}
+
+/* ---- over the image: a background job is running; something is done ---- */
+static struct { char text[300]; bool bad; double since; } toast;
+void app_toast(bool bad, const char *fmt, ...) {
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(toast.text, sizeof toast.text, fmt, a);
+    va_end(a);
+    toast.bad = bad; toast.since = now();
+    ui_refresh();
+}
+static Rect pill(Rect canvas, int w, int y, double alpha) {
+    w = MIN(w, canvas.w - S(24));
+    Rect p = rect(canvas.x + (canvas.w - w) / 2, y, w, S(34));
+    draw_round(p, S(17), color_alpha(0xf0202329, alpha));
+    draw_round_frame(p, S(17), 1, color_alpha(T.border_strong, alpha));
+    return p;
+}
+void app_canvas_messages(Rect c) {
+    clip_push(c);
+    if (A.jobs && A.status[0] && now() - job_since > 0.25) {      /* a job that is done at once needs no sign */
+        char text[660], t[16] = "";
+        int s = (int)(now() - job_since);
+        if (s >= 2) snprintf(t, sizeof t, "   %d s", s);
+        snprintf(text, sizeof text, "%s%s", A.status, t);
+        double a = ui_smooth(ui_since(job_since + 0.25, 0.2));
+        /* as wide as with three digits, so that it does not jump every second */
+        Rect p = pill(c, text_width(A.status, FONT_NORMAL) + text_width("   000 s", FONT_NORMAL) + S(56), c.y + S(14) - (int)(S(8) * (1 - a)), a);
+        ui_spinner(p.x + S(20), p.y + p.h / 2.0, 6.5 * ui_scale, color_alpha(T.accent_hover, a));
+        draw_text_in(rect(p.x + S(38), p.y, p.w - S(50), p.h), text, FONT_NORMAL, color_alpha(T.text, a), ALIGN_LEFT);
+    } else if (A.jobs) ui_ticking();
+    double age = now() - toast.since, stay = toast.bad ? 6 : 3;
+    if (toast.text[0] && age < stay + (ui_motion ? 0.3 : 0)) {
+        double in = ui_since(toast.since, 0.3), a = ui_smooth(in) * (ui_motion ? CLAMP((stay + 0.3 - age) / 0.3, 0, 1) : 1);
+        Rect p = pill(c, text_width(toast.text, FONT_NORMAL) + S(56), c.y + c.h - S(34) - S(16) + (int)(S(14) * (1 - ui_spring(in))), a);
+        double cx = p.x + S(20), cy = p.y + p.h / 2.0, r = 8 * ui_scale;
+        draw_disc(cx, cy, r, color_alpha(toast.bad ? T.error : T.ok, a));
+        if (toast.bad) { draw_line(cx, cy - r * 0.5, cx, cy + r * 0.1, 1.8 * ui_scale, 0xff101215); draw_disc(cx, cy + r * 0.5, 1.1 * ui_scale, 0xff101215); }
+        else ui_tick(cx, cy, 2 * r * 0.9, ui_since(toast.since + 0.12, 0.3), color_alpha(0xff101215, a));
+        draw_text_in(rect(p.x + S(38), p.y, p.w - S(50), p.h), toast.text, FONT_NORMAL, color_alpha(T.text, a), ALIGN_LEFT);
+        if (age > stay) ui_moving(); else ui_wake_in(stay - age);
+    }
+    clip_pop();
+}
+static struct { double t; Rect r; } page[4];
+static int pages;
+Rect app_page_begin(const char *name, int which, Rect r) {
+    static struct { Id id; int page; double since; } seen[8];
+    Id id = ui_id(name);
+    int i = 0;
+    while (i < COUNT(seen) - 1 && seen[i].id && seen[i].id != id) i++;
+    if (seen[i].id != id) { seen[i].id = id; seen[i].page = which; seen[i].since = 0; }
+    if (seen[i].page != which) { seen[i].page = which; seen[i].since = ui_time(); }
+    double t = ui_smooth(ui_since(seen[i].since, 0.2));
+    if (pages < COUNT(page)) { page[pages].t = t; page[pages].r = r; }
+    pages++;
+    clip_push(r);
+    return rect(r.x, r.y + (int)(S(10) * (1 - t) + 0.5), r.w, r.h);
+}
+void app_page_end(Rect r) {
+    clip_pop();
+    if (--pages < COUNT(page) && page[pages].t < 1) draw_rect(r, color_alpha(T.panel, 1 - page[pages].t));
 }
 
 /* ---- rows of a form ---- */
@@ -228,17 +297,18 @@ static void right_dock(Rect r) {
     static const char *const panels[] = { "buddy pipeline", "Spot tuning", "Correct images" };
     ui_tabs(cut_top(&in, S(30)), panels, 3, &A.panel);
     cut_top(&in, S(8));
-    if (A.panel == 0) pipeline_panel(in);
-    else if (A.panel == 1) tuning_panel(in);
-    else review_panel(in);
+    Rect p = app_page_begin("panel", A.panel, in);
+    if (A.panel == 0) pipeline_panel(p);
+    else if (A.panel == 1) tuning_panel(p);
+    else review_panel(p);
+    app_page_end(in);
 }
 static void open_folder_picked(const char *path, void *ctx) { (void)ctx; review_open_folder(path); }
 
 static void frame(void) {
     ui_begin(pixels, win_w, win_h);
     Rect win = rect(0, 0, win_w, win_h);
-    draw_rect(win, T.window);
-    ui_block(dialog_open());
+    ui_block(dialog_open());                /* the four parts below cover the whole window; the canvas still holds the last picture, see viewer.c */
     Rect body = win;
     Rect status = cut_bottom(&body, S(24));
     int max_side = MAX((int)(win_w / ui_scale) - 300, 500);
@@ -251,7 +321,9 @@ static void frame(void) {
     ui_splitter("right splitter", rect(right.x - S(3), right.y, S(6), right.h), &A.right_w, 340, 760, -1);
     Rect dims = cut_bottom(&body, S(34));
     draw_rect(dims, T.window);
+    if (A.viewer->w > 0 && !pipeline_running()) live_clear();
     viewer_canvas(A.viewer, body);
+    app_canvas_messages(body);
     viewer_dims(A.viewer, rect(dims.x + S(12), dims.y + S(4), dims.w - S(24), ROW));
     /* the status bar: what is under the mouse on the left, what the program is doing on the right */
     draw_rect(status, 0xff17181c);
@@ -338,6 +410,9 @@ int app_main(int argc, char **argv) {
     A.left_w = 300; A.right_w = 404; A.panel = 0;           /* a new session starts at the pipeline */
     config_defaults();
     log_hook = log_to_window;
+    engine_preview = preview_to_window;
+    viewer_empty = live_canvas;
+    ui_motion = json_true(viewer_setting("movement"), true);
     plat_live_redraw(live_redraw);
     resize();
     if (open) {
@@ -348,12 +423,20 @@ int app_main(int argc, char **argv) {
     }
     int kind = choose_film(film);
     if (kind >= 0) intro_start(kind);
-    double shown = 0;
+    double shown = 0, cost = 0;
     bool first = true;
     while (!A.quit) {
         PlatEvent e = {0};
         double wake = ui_next_wake();
         if (pipeline_running()) wake = wake < 0 ? 0.5 : MIN(wake, 0.5);
+        double gap = ui_motion_wait();
+        bool busy = pipeline_running() || A.jobs;
+        if (gap >= 0) {
+            /* beside the analysis the window draws less often: it may take a tenth of one core at most */
+            if (busy) gap = MAX(gap, MAX(1 / 30.0, cost * 9));
+            gap = MAX(shown + gap - now(), 0);
+            wake = wake < 0 ? gap : MIN(wake, gap);
+        }
         if (intro_active()) wake = 0;
         bool got = first ? false : plat_event(&e, wake < 0 ? -1 : (int)(wake * 1000) + 1);
         first = false;
@@ -386,9 +469,13 @@ int app_main(int argc, char **argv) {
             first = !intro_active();                             /* the first picture of the program itself comes at once */
             continue;
         }
-        int frames = got && e.type == PE_MOVE ? 1 : 2;           /* the second one shows what the first one changed */
+        double tic = now();
+        int frames = !got || e.type == PE_MOVE || e.type == PE_WAKE ? 1 : 2;     /* the second one shows what the first one changed */
         for (int i = 0; i < 4; i++) { frame(); if (i + 1 >= frames && !ui_again()) break; }
         plat_present(pixels, win_w, win_h);
+        shown = now();
+        cost = cost * 0.8 + (shown - tic) * 0.2;
+        if (!got && !busy && ui_motion_wait() >= 0 && ui_motion_wait() < 0.02 && plat_vsync()) shown = 0;     /* in step with the screen */
         if (got && e.type == PE_KEY && e.key == KEY_F12) save_ppm();
     }
     viewer_settings_save();

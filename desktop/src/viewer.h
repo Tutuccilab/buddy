@@ -14,7 +14,7 @@ typedef enum { COLORS_RANDOM, COLORS_BUDS } LabelColors;       /* a colour per l
 typedef enum { TOOL_PAN, TOOL_PAINT, TOOL_ERASE, TOOL_FILL, TOOL_PICK, TOOL_LINE } Tool;
 
 typedef struct { float z, y, x, size; Color color; char *tip, *text; } VPoint;       /* position of the centre, in pixels of the image */
-typedef struct { ShapeKind kind; float y0, x0, y1, x1; Color edge, face; float width; } VShape;
+typedef struct { ShapeKind kind; float y0, x0, y1, x1; Color edge, face; float width; double born; } VShape;    /* born: see Layer */
 
 typedef struct Layer {
     char *name;
@@ -23,6 +23,7 @@ typedef struct Layer {
     double opacity;
     Blend blend;
     char group[16], channel[48];   /* for the layer groups of the Correct images panel */
+    double born, lit;              /* when it came into view: its points pop up (born), its row in the list lights up (lit). 0: long ago */
     int wanted;                    /* visibility before a group check box hid it (-1: not hidden that way) */
     /* images and labels: d planes of h x w. Images are U8, U16 or F32; labels U8 or I32 */
     Arr data, proj;                /* proj: maximum projection, made when it is first shown */
@@ -54,6 +55,8 @@ typedef struct Viewer {
     int z;
     bool max_proj;
     double zoom, ox, oy;           /* pixel of the image at the top left corner of the canvas */
+    double want_zoom, zoom_t;      /* the wheel: the zoom that is on its way, around this point of the window. 0: none */
+    int zoom_mx, zoom_my;
     bool fit;                      /* fit the image in the canvas at the next frame */
     int fit_w, fit_h;              /* the canvas and the view of the last fit: while the view is still that one, */
     double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
@@ -125,6 +128,7 @@ void viewer_forget_undo(Viewer *v);
 void viewer_lines_clear(Viewer *v);                        /* removes the drawn lines (v->lines) */
 
 /* the parts of the window */
+extern bool (*viewer_empty)(Rect r);                       /* draws the canvas while no image is open; false: the card with the first steps */
 void viewer_canvas(Viewer *v, Rect r);
 void viewer_dims(Viewer *v, Rect r);                       /* the z slider and "max projection" */
 void viewer_layer_list(Viewer *v, Rect r);

@@ -483,6 +483,8 @@ void tuning_panel(Rect r) {
     static const char *const tabs[] = { "Read image", "Filter", "Detect", "Threshold", "Decompose" };
     ui_tabs(cut_top(&r, S(28)), tabs, 5, &A.sub[1]);
     cut_top(&r, S(8));
+    Rect whole = r;
+    r = app_page_begin("tuning page", A.sub[1], r);
     Rect col = ui_scroll_begin("tuning tab", r);
     switch (A.sub[1]) {
     case 0: read_tab(&col); break;
@@ -494,4 +496,5 @@ void tuning_panel(Rect r) {
     ui_separator(&col);
     app_note(&col, N.status, N.bad);
     ui_scroll_end(col);
+    app_page_end(whole);
 }

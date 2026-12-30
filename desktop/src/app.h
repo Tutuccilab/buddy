@@ -44,6 +44,11 @@ typedef void (*JobDone)(void *ctx, const char *error);     /* in the window's th
 void app_job(const char *what, JobFn fn, JobDone done, void *ctx);
 void app_error(const char *what, const char *message);     /* a dialog */
 void app_status(const char *fmt, ...) PRINTF(1, 2);
+void app_toast(bool bad, const char *fmt, ...) PRINTF(2, 3);   /* a short message over the image that goes away by itself */
+void app_canvas_messages(Rect canvas);                     /* that message, and the sign that a background job runs */
+/* what a tab holds comes in with a short slide when another tab is chosen: before drawing it, and after */
+Rect app_page_begin(const char *name, int page, Rect r);
+void app_page_end(Rect r);
 Rect app_field(Rect *col, const char *label);              /* a row: the label on the left, the returned rectangle for the field */
 bool app_path_row(Rect *col, const char *label, char *buf, int cap, PickMode mode, const char *ext, const char *title);   /* true when it changed */
 void app_note(Rect *col, const char *text, bool bad);
@@ -52,11 +57,19 @@ void app_set_config(const char *path);                     /* a config file was 
 void app_leave_image(void (*go)(void *ctx), void *ctx);
 EngineNotify app_engine_notify(void);                      /* hands the events of the engine to pipeline_event() in the window thread */
 
+/* ---- live.c: the picture in the middle while the steps run ---- */
+void live_take(EnginePreview *p);                          /* takes it over */
+void live_start(void);                                     /* a step starts */
+void live_event(const EngineEvent *e);
+bool live_canvas(Rect r);                                  /* draws it; false: nothing to show */
+void live_clear(void);
+
 /* ---- the panels ---- */
 void pipeline_panel(Rect r);                               /* app_pipeline.c */
 void pipeline_tick(void);
 void pipeline_event(const EngineEvent *e);
 void pipeline_log(const char *line);
+void pipeline_open_review(void);                           /* step 4: the results in Correct images */
 bool pipeline_running(void);
 void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);

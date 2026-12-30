@@ -18,6 +18,18 @@ example image field_A. Any key or click skips it. To turn it off: the check box 
 chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division`, `segmentation`, `count`, `landscape`, `burst`, `cycle`, `petri`,
 `hunt`, `catch`, `school`, `fireworks`, `chase`, `lantern`, `lock`, `none`). Code: `src/intro.c`; `tests/check_intro.c` draws single frames and times them.
 
+## Movement in the window
+- While steps 1-3 run, the middle of the window shows the image the step works on: the channels fade in, the cells and nuclei light
+  up when they are found, cells that the clean-up takes out fade away, spots pop up per channel with their number below the picture,
+  and the masks slide to where the alignment puts them. The pictures are small copies of what the step has in memory; nothing
+  in the results depends on them. The log says what they cost (`....seconds: pictures for the live view`).
+- Buttons, tabs, lists, the zoom and new results glide or fade in. A click always does its work at once, the movement follows.
+- The window draws only while something moves, and beside a running step it uses at most about a tenth of one processor core.
+  An idle window uses nothing.
+- To turn it off: "movement in the window" in the middle of the empty window (`"movement": false` in `.buddy-desktop/settings.json`).
+- Code: `ui_ease`, `ui_since` and `ui_motion_wait` in `src/ui.c`, the live view in `src/live.c`, its pictures `EnginePreview` in
+  `src/engine.h` and `preview_...` in `src/pipeline.c`.
+
 ## Command line (no window)
     buddy.exe --run config.json --step all --outputdir D:\test_out
 Steps: read, segment, spots, reassign, all. The log is also written to `<output folder>\buddy_log.txt`.

@@ -69,6 +69,26 @@ typedef void (*EngineNotify)(const EngineEvent *e, void *user);        /* called
    Everything else is reported through notify (and log_line(), see log_hook in base.h). Fails when a step is running. */
 void engine_start(const char *cfg_file, const char *inputdir, const char *outputdir, EngineStep step, bool overwrite,
                   EngineNotify notify, void *user);
+/* What the running step sees and finds, small enough to draw: for the live view of the window (live.c). Only made when
+   somebody asks for it (the command line does not), from arrays the step has in memory anyway; it changes no result. */
+typedef enum {
+    PREVIEW_IMAGE,                 /* the step goes on to this image: what was there of another one is over */
+    PREVIEW_PICTURE,               /* a channel (name, colormap; "DIC" in gray), its maximum projection: pic */
+    PREVIEW_CELLS, PREVIEW_NUCLEI, /* the masks: labels; n of them */
+    PREVIEW_SPOTS,                 /* of one channel (name): x, y in xy; n */
+    PREVIEW_SHIFT,                 /* the DIC image and the cells are moved by dy, dx */
+    PREVIEW_BUDS                   /* pixels of the buds: labels (1 = bud); n mother-bud pairs. In the place of the moved cells */
+} PreviewKind;
+typedef struct {
+    PreviewKind kind;
+    char image[160], name[64], colormap[32];
+    int w, h, step;                /* pixels of pic / labels; one is step x step pixels of the image. xy, dy and dx count small ones too */
+    u8 *pic; i32 *labels; float *xy;
+    int n;
+    double dy, dx;
+} EnginePreview;
+extern void (*engine_preview)(EnginePreview *p);       /* called from the engine's thread; the receiver frees it */
+void engine_preview_free(EnginePreview *p);
 void engine_stop_after_image(void);                   /* the running step ends after the image it is working on */
 bool engine_running(void);
 /* How many images of the output folder each step has done (from img.json -> last_run); returns the number of images. */

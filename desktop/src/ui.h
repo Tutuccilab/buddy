@@ -14,6 +14,7 @@
 #include "plat.h"
 
 typedef struct { int x, y, w, h; } Rect;
+typedef u32 Id;                                /* of a widget */
 static inline Rect rect(int x, int y, int w, int h) { Rect r = { x, y, w, h }; return r; }
 static inline bool rect_has(Rect r, int x, int y) { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
 Rect rect_inset(Rect r, int d);
@@ -73,6 +74,24 @@ void ui_end(void);                             /* draws the open drop-down list 
 bool ui_again(void);                           /* something changed while drawing: draw one more frame */
 void ui_refresh(void);
 double ui_next_wake(void);                     /* seconds until a frame is needed without an event (tooltip), < 0: never */
+
+/* ---- movement ----
+   A widget asks every frame for the value it moves; as long as one of them is under way the program keeps drawing, and
+   when all have arrived it stops: an idle window still does nothing. Movement only shows what happens; what a click
+   does happens at once, never after an animation. */
+extern bool ui_motion;                         /* false: everything jumps to its end at once ("movement" in the settings) */
+double ui_time(void);                          /* the time of this frame */
+double ui_ease(Id id, double target, double seconds);   /* follows target; it is there after about `seconds`. The first time: at once */
+void ui_ease_set(Id id, double value);         /* start from this value */
+double ui_since(double start, double seconds); /* 0..1 in `seconds` from start on (draws on until 1); start 0: 1 */
+double ui_smooth(double t);                    /* 0..1 to 0..1, slowing down at the end */
+double ui_spring(double t);                    /* idem, a little beyond 1 on the way */
+void ui_moving(void);                          /* something moves: the next frame as soon as the screen can show it */
+void ui_ticking(void);                         /* something shows that work goes on: some 25 frames a second */
+double ui_motion_wait(void);                   /* seconds between this frame and the next one, < 0: nothing moves */
+void ui_wake_in(double seconds);               /* a frame is needed then, whatever happens */
+void ui_spinner(double cx, double cy, double radius, Color c);          /* "working": a turning tail of dots */
+void ui_tick(double cx, double cy, double size, double t, Color c);     /* a check mark, drawn as far as t (0..1) */
 void ui_block(bool on);                        /* on: the widgets that follow do not react (a dialog is open above them) */
 int ui_mouse_x(void);
 int ui_mouse_y(void);
@@ -91,7 +110,6 @@ void ui_focus_none(void);
 void ui_cursor(PlatCursor c);                 /* the mouse pointer of this frame */
 
 /* ---- widgets ---- */
-typedef u32 Id;
 Id ui_id(const char *name);
 void ui_push_id(const char *name, int n);      /* widgets with the same name in a loop: push the row number */
 void ui_pop_id(void);
@@ -114,7 +132,7 @@ bool ui_text_committed(void);                                                   
 bool ui_number(Rect r, const char *name, double *value, double lo, double hi, double step, int decimals, int flags);
 bool ui_slider(Rect r, const char *name, double *value, double lo, double hi, int flags);
 bool ui_range(Rect r, const char *name, double *a, double *b, double lo, double hi, int flags);
-void ui_progress(Rect r, double fraction, const char *text);
+void ui_progress(Rect r, double fraction, bool busy, const char *text);        /* busy: light runs along the bar */
 bool ui_selectable(Rect r, const char *name, bool selected);                   /* a row of a list: background + click; draw the text yourself */
 void ui_tooltip(Rect r, const char *text);                                     /* shown when the mouse rests on r */
 void ui_tooltip_now(const char *text);                                         /* shown at the mouse in this frame */

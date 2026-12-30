@@ -148,10 +148,15 @@ static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
     Layer *links = viewer_find(v, LINKS);
     if (!links) {
         links = viewer_add_shapes(v, LINKS);
+        links->lit = 0;
         snprintf(links->group, sizeof links->group, "masks");
         viewer_move_after(v, links, bl);
         group_arrived(links);
     }
+    /* links that were not there before grow from the mother to the bud */
+    int n_old = links->shapes.n;
+    VShape *old = NEW(VShape, n_old + 1);
+    if (n_old) memcpy(old, links->shapes.v, sizeof(VShape) * (size_t)n_old);
     viewer_shapes_clear(links);
     i32 top = max_label(cells, n);
     double *my = NEW(double, (size_t)top + 1), *mx = NEW(double, (size_t)top + 1);
@@ -188,6 +193,13 @@ static void update_links(Viewer *v, int *pairs_out, int *orphans_out) {
         }
         mem_free(q->under.v);
     }
+    for (int i = 0; i < links->shapes.n; i++) {
+        VShape *s = &links->shapes.v[i];
+        bool there = false;
+        for (int k = 0; k < n_old && !there; k++) there = fabsf(old[k].y1 - s->y1) < 1.5f && fabsf(old[k].x1 - s->x1) < 1.5f && old[k].kind == s->kind && old[k].edge == s->edge;
+        if (!there) s->born = now();
+    }
+    mem_free(old);
     mem_free(my); mem_free(mx); mem_free(mn); mem_free(key); mem_free(cc); mem_free(b);
     if (pairs_out) *pairs_out = pairs;
     if (orphans_out) *orphans_out = orphans;
@@ -846,6 +858,7 @@ static bool save_now(void) {
                R.stem, pairs, (int)newly, orphans, orphans ? " - see the white circles" : "", applied ? applied : "", now() - tic);
     snprintf(R.bud_status, sizeof R.bud_status, "%d bud(s) linked to a mother, %d without mother.", pairs, orphans);
     log_line("%s", R.status);
+    app_toast(false, "Corrected masks of %s saved", R.stem);
     mem_free(applied);
     return true;
 }
@@ -1036,7 +1049,7 @@ void review_panel(Rect r) {
     viewer_group_shown = list_group_shown; viewer_group_show = list_group_show;
     ui_tabs(cut_top(&r, S(28)), tabs, 2, &A.sub[2]);
     cut_top(&r, S(8));
-    if (A.sub[2] == 0) images_tab(r);
-    else if (A.sub[2] == 1) buds_tab(r);
-
+    Rect p = app_page_begin("review page", A.sub[2], r);
+    if (A.sub[2] == 0) images_tab(p); else buds_tab(p);
+    app_page_end(r);
 }

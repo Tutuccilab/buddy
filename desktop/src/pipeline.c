@@ -80,6 +80,101 @@ static void report(const char *stem, const char *what) {
     emit(ENGINE_DETAIL, -1, text);
     check_cancel();
 }
+
+/* ---- small pictures for the live view (see engine.h). malloc, not mem: they go to another thread ---- */
+void (*engine_preview)(EnginePreview *p);
+static double preview_seconds;                              /* what the pictures cost, for the log */
+void engine_preview_free(EnginePreview *p) { if (p) { free(p->pic); free(p->labels); free(p->xy); free(p); } }
+enum { PREVIEW_MOST = 768 };                                /* pixels along the longest side */
+static EnginePreview *preview_new(PreviewKind kind, const char *stem, const char *name, int h, int w) {
+    EnginePreview *p = engine_preview && !cancel_requested ? calloc(1, sizeof *p) : NULL;
+    if (!p) return NULL;
+    p->kind = kind;
+    snprintf(p->image, sizeof p->image, "%s", stem);
+    snprintf(p->name, sizeof p->name, "%s", name);
+    p->step = MAX((MAX(h, w) + PREVIEW_MOST - 1) / PREVIEW_MOST, 1);
+    p->w = w / p->step; p->h = h / p->step;
+    return p;
+}
+static void preview_image(const char *stem) { EnginePreview *p = preview_new(PREVIEW_IMAGE, stem, "", 0, 0); if (p) engine_preview(p); }
+static int by_value(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+/* a: one plane. The brightest pixel of every block for fluorescence (spots stay visible), the first one for DIC */
+static void preview_picture(const char *stem, const char *name, const char *colormap, Arr a) {
+    if (!engine_preview || !a.p || (a.type != U16 && a.type != F32 && a.type != U8)) return;
+    EnginePreview *p = preview_new(PREVIEW_PICTURE, stem, name, a.h, a.w);
+    if (!p) return;
+    size_t n = (size_t)p->w * (size_t)p->h;
+    float *v = malloc(sizeof(float) * (n + 1)), *some = malloc(sizeof(float) * (n / 16 + 2));
+    p->pic = malloc(n + 1);
+    if (!v || !some || !p->pic || !n) { free(v); free(some); engine_preview_free(p); return; }
+    snprintf(p->colormap, sizeof p->colormap, "%s", colormap);
+    bool dic = str_eq(name, "DIC"), dapi = str_eq(name, "DAPI");
+    int s = p->step;
+    for (int y = 0; y < p->h; y++) for (int x = 0; x < p->w; x++) {
+        float best = -1e30f;
+        for (int b = 0; b < (dic ? 1 : s); b++) {
+            size_t at = (size_t)(y * s + b) * (size_t)a.w + (size_t)(x * s);
+            for (int c = 0; c < (dic ? 1 : s); c++) {
+                float q = a.type == U16 ? ((const u16 *)a.p)[at + (size_t)c] : a.type == F32 ? ((const float *)a.p)[at + (size_t)c] : ((const u8 *)a.p)[at + (size_t)c];
+                if (q > best) best = q;
+            }
+        }
+        v[(size_t)y * (size_t)p->w + (size_t)x] = best;
+    }
+    int m = 0;
+    for (size_t i = 0; i < n; i += 17) some[m++] = v[i];
+    qsort(some, (size_t)m, sizeof(float), by_value);
+    double lo = some[(int)(m * (dic ? 0.005 : dapi ? 0.6 : 0.7))], hi = some[MIN((int)(m * (dic ? 0.998 : 0.999)), m - 1)];
+    if (hi <= lo) hi = lo + 1;
+    for (size_t i = 0; i < n; i++) { double t = (v[i] - lo) / (hi - lo); p->pic[i] = (u8)(CLAMP(t, 0, 1) * 255 + 0.5); }
+    free(v); free(some);
+    engine_preview(p);
+}
+static void preview_file(const char *stem, const char *name, const char *colormap, const char *path) {
+    if (!engine_preview || !file_exists(path)) return;
+    Guard g;                                                 /* only a picture: whatever is wrong with the file, the step goes on */
+    if (TRY(&g)) { Arr a = tiff_read(path); if (a.d == 1) preview_picture(stem, name, colormap, a); arr_free(&a); guard_ok(&g); }
+}
+static void preview_masks(PreviewKind kind, const char *stem, const i32 *labels, const u8 *buds, int h, int w, int count) {
+    EnginePreview *p = preview_new(kind, stem, "", h, w);
+    if (!p) return;
+    p->labels = malloc(sizeof(i32) * ((size_t)p->w * (size_t)p->h + 1));
+    if (!p->labels) { engine_preview_free(p); return; }
+    for (int y = 0; y < p->h; y++) for (int x = 0; x < p->w; x++) {
+        size_t i = (size_t)(y * p->step) * (size_t)w + (size_t)(x * p->step);
+        p->labels[(size_t)y * (size_t)p->w + (size_t)x] = buds ? buds[i] == BUD : labels[i];
+    }
+    p->n = count;
+    if (count < 0) {                                         /* how many there are: the clean-up leaves gaps in the numbers */
+        i32 top = max_label(labels, (size_t)h * (size_t)w);
+        u8 *seen = calloc((size_t)MAX(top, 0) + 1, 1);
+        p->n = 0;
+        for (size_t i = 0; seen && i < (size_t)h * (size_t)w; i++) if (labels[i] > 0 && !seen[labels[i]]) { seen[labels[i]] = 1; p->n++; }
+        free(seen);
+    }
+    engine_preview(p);
+}
+/* v: z, y, x and perhaps more columns */
+static void preview_spots(const char *stem, const char *channel, const i64 *v, int n, int cols, int h, int w) {
+    EnginePreview *p = preview_new(PREVIEW_SPOTS, stem, channel, h, w);
+    if (!p) return;
+    p->xy = malloc(sizeof(float) * 2 * ((size_t)n + 1));
+    if (!p->xy) { engine_preview_free(p); return; }
+    for (int i = 0; i < n; i++) {
+        p->xy[2 * i] = ((float)v[(size_t)i * (size_t)cols + 2] + 0.5f) / (float)p->step;
+        p->xy[2 * i + 1] = ((float)v[(size_t)i * (size_t)cols + 1] + 0.5f) / (float)p->step;
+    }
+    p->n = n;
+    engine_preview(p);
+}
+static void preview_shift(const char *stem, int dy, int dx, int h, int w) {
+    EnginePreview *p = preview_new(PREVIEW_SHIFT, stem, "", h, w);
+    if (!p) return;
+    p->dy = (double)dy / p->step; p->dx = (double)dx / p->step;
+    engine_preview(p);
+}
+/* only when somebody looks; the time is added up */
+#define PREVIEW(call) do { if (engine_preview) { double t_ = now(); call; preview_seconds += now() - t_; } } while (0)
 static void need(const char *path, const char *step) {
     if (!file_exists(path)) fail("%s is missing: it is written by %s - run that step for this image first", path, step);
 }
@@ -372,6 +467,8 @@ static void segment_image(const Config *c, const char *folder) {
     json_set(seg, "cells", json_dict()); json_set(seg, "dapi", json_dict());
     json_set(im.meta, "segmentation", seg);
 
+    PREVIEW(preview_picture(im.stem, "DIC", "gray", (Arr){ F32, 1, h, w, dic }));
+
     /* cells */
     report(im.stem, "segmenting cells (Omnipose)");
     double tic = now();
@@ -380,6 +477,8 @@ static void segment_image(const Config *c, const char *folder) {
     log_line("segmenting cells (Omnipose %s, tile=%s)", M.cells_name, sc.tile ? "True" : "False");
     i32 *cells = omnipose_run(M.cells, NULL, dic, h, w, &sc);
     log_line("..found %d cells", (int)max_label(cells, (size_t)h * (size_t)w));
+    PREVIEW(preview_masks(PREVIEW_CELLS, im.stem, cells, NULL, h, w, -1));
+    PREVIEW(preview_picture(im.stem, "DAPI", "blue", (Arr){ F32, 1, h, w, dapi }));
     Json *rec = json_copy(pc);
     json_set(rec, "model_type", json_str(M.cells_name));
     json_set(seg, "cells", rec);
@@ -394,6 +493,7 @@ static void segment_image(const Config *c, const char *folder) {
     log_line("segmenting nuclei (Omnipose %s, tile=%s)", M.nuclei_name, sn.tile ? "True" : "False");
     i32 *nuclei = omnipose_run(M.nuclei, dapi, NULL, h, w, &sn);
     log_line("..found %d nuclei", (int)max_label(nuclei, (size_t)h * (size_t)w));
+    PREVIEW(preview_masks(PREVIEW_NUCLEI, im.stem, nuclei, NULL, h, w, -1));
     rec = json_copy(pn);
     json_set(rec, "model_type", json_str(M.nuclei_name));
     json_set(seg, "dapi", rec);
@@ -424,6 +524,8 @@ static void segment_image(const Config *c, const char *folder) {
     clean_up_masks(cells, nuclei, h, w, &cu);
     log_line("....%d cell(s) without DAPI signal removed, %d smaller than %d px, %d touching the image edge; %d DAPI mask(s) without a cell removed",
              cu.without_dapi, cu.too_small, cu.min_cell_area, cu.edge_cells_removed, cu.nuclei_without_cell);
+    PREVIEW(preview_masks(PREVIEW_CELLS, im.stem, cells, NULL, h, w, -1));
+    PREVIEW(preview_masks(PREVIEW_NUCLEI, im.stem, nuclei, NULL, h, w, -1));
     Json *pp = json_dict();
     json_set(pp, "min_cell_area", json_int(cu.min_cell_area));
     json_set(pp, "expand_px", json_int(cu.expand_px));
@@ -575,6 +677,7 @@ static void align_spots(const Config *c, Image *im, Table spots, Arr *moved) {
     Arr aligned_masks = {0}, aligned_dic = {0};
     if (align_image(&files, spots, had ? &previous : NULL, true, &as, &record, &aligned_masks, &aligned_dic)) {
         json_set(im->results, "alignment", alignment_json(&record));
+        PREVIEW(preview_shift(im->stem, record.mask_shift[0], record.mask_shift[1], record.target_h, record.target_w));
         json_set(json_get(im->results, "alignment"), "shift_masks", json_str(!shift_masks ? "pp" : str_eq(which, "all") ? "all" : "pp+edge"));
     } else log_line("..no spots or no cell masks: nothing aligned");
     if (moved) *moved = aligned_masks; else arr_free(&aligned_masks);
@@ -613,6 +716,7 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
         json_set(r, "colormap", json_copy(json_get(json_get(c->channels, ch), "colormap")));
         stack[k] = read_u16(in2(folder, ch, ".tif"));
         report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
+        PREVIEW(preview_file(im->stem, ch, json_text(json_get(json_get(c->channels, ch), "colormap"), "gray"), in2(in(folder, "projections"), ch, "_max.tif")));
         double t = now();
         Focus f = find_focus(stack[k], py, px, (int)patch[0], (int)patch[1]);
         focus_record(r, ch, &f);
@@ -684,6 +788,7 @@ static void spots_image_glint(const Config *c, Image *im, const SpotSettings *se
         json_set(r, "glint", g);
         npy_write(in2(folder, ch, "_spots.npy"), spots);
         write_spots_csv(in2(folder, ch, "_spots.csv"), spots);
+        PREVIEW(preview_spots(im->stem, ch, spots.v, spots.n, 5, h, w));
         json_set(r, "nr_spots", json_int(spots.n));
         log_line("..channel %s: Glint found %d spots, cut %.3f (set by the image), %d of %d tiles with cells", ch, spots.n, cut, found[k].tiles_run, found[k].tiles);
         if (no_valley) log_line("..channel %s: WARNING - Glint found no clear gap between spots and background in this image, so it kept almost nothing; look at this channel by eye", ch);
@@ -795,6 +900,12 @@ static void spots_image(const Config *c, Image *im) {
     int py, px;
     log_line("finding focus");
     densest_patch(mask, (int)patch[0], (int)patch[1], &py, &px);
+    if (engine_preview) {
+        PREVIEW(preview_file(im->stem, "DIC", "gray", in(folder, "DIC.tif")));
+        i32 *cells = labels_from(mask);
+        PREVIEW(preview_masks(PREVIEW_CELLS, im->stem, cells, NULL, mask.h, mask.w, -1));
+        mem_free(cells);
+    }
     arr_free(&mask);
     if (uses_glint(c)) { spots_image_glint(c, im, &s, py, px, patch); return; }
 
@@ -813,6 +924,7 @@ static void spots_image(const Config *c, Image *im) {
         Arr stack = read_u16(in2(folder, ch, ".tif"));
         double t_read = now() - tic_read;
         double tic = now();
+        PREVIEW(preview_file(im->stem, ch, json_text(json_get(cfg_ch, "colormap"), "gray"), in2(in(folder, "projections"), ch, "_max.tif")));
         report(im->stem, str_fmt("finding the in-focus slices (%s)", ch));
         Focus f = find_focus(stack, py, px, (int)patch[0], (int)patch[1]);
         focus_record(r, ch, &f);
@@ -843,6 +955,7 @@ static void spots_image(const Config *c, Image *im) {
         log_line("..channel %s: found %d spots, threshold=%s", ch, d.spots.n, thr_text.v);
         log_line("....seconds: reading %.1f, focus %.1f, background filter %.1f, LoG filter %.1f, local maxima %.1f, threshold and spots %.1f, saving %.1f",
                  t_read, t_focus, t_background, spot_seconds[0], spot_seconds[1], spot_seconds[2], now() - tic2);
+        PREVIEW(preview_spots(im->stem, ch, d.spots.v, d.spots.n, d.spots.cols, stack.h, stack.w));
         for (int i = 0; i < d.spots.n; i++) for (int q = 0; q < 3; q++) PUSH(all, d.spots.v[(size_t)i * (size_t)d.spots.cols + (size_t)q]);
         t_detect += now() - tic;
 
@@ -918,6 +1031,7 @@ static void classify_buds(const Config *c, Image *im) {
     }
     float *dic = as_float(dic_a), *dapi = as_float(dapi_a), *ash = ash_a.p ? as_float(ash_a) : NULL;
     BudResult r = buds_classify(&M.bud, dic, dic_a.h, dic_a.w, dapi, dapi_a.h, dapi_a.w, ash, ash_a.h, ash_a.w, cells, h, w);
+    PREVIEW(preview_masks(PREVIEW_BUDS, im->stem, NULL, r.bud_masks, r.h, r.w, r.n_pairs));
     mem_free(dic); mem_free(dapi); mem_free(ash); mem_free(cells);
     arr_free(&dic_a); arr_free(&dapi_a); arr_free(&ash_a);
 
@@ -989,6 +1103,13 @@ static void read_image(const Config *c, const EngineImage *e) {
     for (int i = 0; i < r.channels.n; i++)
         if (!str_eq(r.channels.v[i], "DAPI")) json_set(im.results, r.channels.v[i], json_dict());
     if (r.dic_from_stack) json_set(meta, "cell_file", json_null());
+    if (engine_preview) {
+        PREVIEW(preview_file(im.stem, "DIC", "gray", in(im.folder, "DIC.tif")));
+        for (int i = 0; i < c->channels->n; i++) {
+            const char *ch = c->channels->keys[i];
+            PREVIEW(preview_file(im.stem, ch, json_text(json_get(json_get(c->channels, ch), "colormap"), "gray"), in2(in(im.folder, "projections"), ch, "_max.tif")));
+        }
+    }
     log_line("..%d channel(s), %d x %d x %d", r.channels.n, r.planes, r.height, r.width);
     set_time(&im, "01-configure", now() - tic);
     json_set(im.time, "processing_mode", json_str("serial"));
@@ -1089,6 +1210,7 @@ static int run_step(const PipelineRun *run) {
         const char *folder = todo.v[i];
         Guard g;
         volatile int phase = 0;
+        PREVIEW(preview_image(path_name(folder)));
         if (TRY(&g)) {
             if (step == STEP_READ) {
                 const EngineImage *e = NULL;
@@ -1110,6 +1232,8 @@ static int run_step(const PipelineRun *run) {
             guard_ok(&g);
             done++;
             log_line("..%s done (%d of %d)", path_name(folder), done + failed, todo.n);
+            if (engine_preview) log_line("....seconds: pictures for the live view %.2f", preview_seconds);
+            preview_seconds = 0;
         } else {
             if (cancel_requested) fail("stopped");
             failed++;
