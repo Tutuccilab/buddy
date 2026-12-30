@@ -16,12 +16,12 @@ typedef float V4 __attribute__((vector_size(16), aligned(16)));
 typedef struct { float x, y; } Pt;
 typedef struct { float r, g, b; } Rgb;
 const char *const intro_names[INTRO_KINDS] = { "dive", "fish", "escape", "colony", "stack", "microscope", "division",
-    "segmentation", "count", "landscape", "burst", "cycle", "petri", "hunt", "catch", "school", "fireworks" };
+    "segmentation", "count", "landscape", "burst", "cycle", "petri", "hunt", "catch", "school", "fireworks", "chase", "lantern", "lock" };
 
 /* ================================================================================================= the data */
 enum { PLANES = 5, MIPS = 4, MAX_LISTS = 64 };
 typedef struct { int x, y; float nx, ny; bool nucleus; } Cell;
-typedef struct { int x, y, z, channel; bool own; Pt to; float t0; } Spot;
+typedef struct { int x, y, z, channel; bool own; Pt to; float t0; bool lost; } Spot;               /* lost: in none of the whole cells */
 typedef struct { Pt *p; int n; float start; } Path;
 typedef struct { float x, y; int colour; Pt from, to; float angle, radius; } Scale;       /* one spot of the fish */
 static struct {
@@ -124,7 +124,7 @@ static void unpack(void) {
     X.cell = NEW(Cell, h->cells);
     for (int i = 0; i < h->cells; i++, n += 5) X.cell[i] = (Cell){ n[0], n[1], n[2] / 10.0f, n[3] / 10.0f, n[4] != 0 };
     X.spot = NEW(Spot, h->spots);
-    for (int i = 0; i < h->spots; i++, n += 4) X.spot[i] = (Spot){ n[0], n[1], n[2], n[3], false, { 0, 0 }, 0 };
+    for (int i = 0; i < h->spots; i++, n += 4) X.spot[i] = (Spot){ n[0], n[1], n[2], n[3], false, { 0, 0 }, 0, false };
     for (int i = 0; i < HERO_M; i++) X.mother[i] = *n++ / 100.0f;
     for (int i = 0; i < HERO_B; i++) X.bud[i] = *n++ / 100.0f;
     int lists = h->walls + h->routes;
@@ -197,7 +197,7 @@ static void unpack(void) {
 }
 
 /* ================================================================================================= the renderer */
-typedef enum { OP_GLOW, OP_CELL, OP_LINES, OP_TRAIL, OP_RING, OP_DISC, OP_PIE, OP_CORNER, OP_BODY, OP_SHEET, OP_MASK, OP_SHINE, OP_AREA } OpKind;
+typedef enum { OP_GLOW, OP_CELL, OP_LINES, OP_TRAIL, OP_RING, OP_DISC, OP_PIE, OP_CORNER, OP_BODY, OP_SHEET, OP_MASK, OP_SHINE, OP_AREA, OP_SOFT } OpKind;
 typedef struct { float x0, y0, x1, y1, strength, half; } Seg;
 typedef struct {
     OpKind kind;
@@ -220,8 +220,10 @@ static struct {
     V4 *texel; size_t texels, texel_cap;
     u32 *out;
     float light;                                           /* the first frames come up from the dark */
+    bool softened;                                         /* bright light is toned down, once in each frame, before the logo */
     double s, ox, oy, dpr;                                 /* the logo's units to pixels; the smallest spots grow with dpr */
 } R;
+static const float KNEE = .78f;
 enum { BAND = 32, STEPS = 512, SIZES = 12 };
 enum { GREEN, GOLD, MAGENTA, BLUE, RED, GLOWS };
 static const float GLOW_RGB[GLOWS][3] = { { 60, 255, 120 }, { 255, 196, 40 }, { 255, 70, 235 }, { 70, 130, 255 }, { 255, 50, 50 } };
@@ -330,7 +332,10 @@ static void draw_lines(const Op *o, Scratch *s, int y0, int y1, int bx0, int bx1
             if (trail) a = n[x] * o->a;
             else if (n[x] < far2) {
                 float d = sqrtf(n[x]);
-                for (int k = 0; k < 3; k++) a += o->alpha[k] * MIN(unit(o->half[k] + .5f - d), 2 * o->half[k]);
+                for (int k = 0; k < 3; k++) {
+                    if (k < 2 && o->alpha[k + 1] > 0) { float e = d / (o->half[k] + .5f); if (e < 1) { e = 1 - e * e; a += 1.5f * o->alpha[k] * e * e; } }          /* the light around a line fades out */
+                    else a += o->alpha[k] * MIN(unit(o->half[k] + .5f - d), 2 * o->half[k]);
+                }
             }
             if (a <= 0) continue;
             if (o->clip_r > 0) a *= unit(o->clip_r + .5f - hypotf((float)x + .5f - o->clip_x, (float)y + .5f - o->clip_y));
@@ -368,7 +373,12 @@ static void band_job(void *ctx, int band) {
     Scratch *s = scratch_get();
     int y0 = band * BAND, y1 = MIN(y0 + BAND, R.h);
     const V4 ground = { 3 / 255.0f, 4 / 255.0f, 8 / 255.0f, 0 };
-    for (int i = 0; i < R.w * (y1 - y0); i++) s->light[i] = ground;
+    const V4 night = { .012f, .030f, .068f, 0 };           /* a little light in the middle, as if there is water or glass */
+    for (int y = y0; y < y1; y++) {
+        V4 *row = s->light + (y - y0) * R.w;
+        float ey = ((float)y - .46f * (float)R.h) / (.80f * (float)R.h), ex = -.5f / .68f, d = 1 / (.68f * (float)R.w);
+        for (int x = 0; x < R.w; x++, ex += d) { float e = 1 - ex * ex - ey * ey; row[x] = e > 0 ? ground + night * v4(e * e) : ground; }
+    }
     for (int i = 0; i < R.op.n; i++) {
         const Op *o = &R.op.v[i];
         if (o->y1 <= (float)y0 || o->y0 >= (float)y1) continue;
@@ -409,6 +419,12 @@ static void band_job(void *ctx, int band) {
                 }
                 break;
             }
+            case OP_SOFT:                                  /* what is too bright keeps its colour, where it would turn white */
+                for (int x = bx0; x < bx1; x++) {
+                    float m = MAX(row[x][0], MAX(row[x][1], row[x][2]));
+                    if (m > KNEE) { float e = (m - KNEE) / (1 - KNEE); float top = KNEE + (1 - KNEE) * e / (1 + e); V4 q = row[x] * v4(top / m); row[x] = q + (v4(top) - q) * v4(m > 1 ? .8f * (m - 1) / (m + 1) : 0); }
+                }
+                break;
             case OP_AREA: draw_area(o, row, s->near, y, bx0, bx1); break;
             case OP_CELL: draw_cell(o, row, y, bx0, bx1); break;
             case OP_DISC:
@@ -457,7 +473,7 @@ static void band_job(void *ctx, int band) {
                     }
                     if (a <= 0) continue;
                     if (o->kind == OP_BODY) a *= unit(o->clip_r + .5f - d) * o->a;
-                    else { float e = fabsf(d - o->clip_r), l = 0; for (int k = 0; k < 3; k++) l += o->alpha[k] * unit(o->half[k] + .5f - e); a *= l; }
+                    else { float e = fabsf(d - o->clip_r), l = 0; for (int k = 0; k < 3; k++) { if (k < 2 && o->alpha[k + 1] > 0) { float g = e / (o->half[k] + .5f); if (g < 1) { g = 1 - g * g; l += 1.5f * o->alpha[k] * g * g; } } else l += o->alpha[k] * unit(o->half[k] + .5f - e); } a *= l; }
                     if (a > 0) paint(&row[x], c, a, o->add);
                 }
                 break;
@@ -488,12 +504,13 @@ static void mix_job(void *ctx, int i) {                    /* the three pictures
     V4 dic = { .62f * m->c, .82f * m->c, m->c, 0 };
     for (int k = 0; k < p * p; k++, q += PLANES) {
         V4 v = { q[0] * m->f, q[1] * m->f, q[2] * m->f, 0 };
-        if (q[3] > 0) { float g = q[3], g2 = g * g; v += (V4){ .42f * g2, .62f * g * sqrtf(g), g, 0 } * v4(m->d); }
+        if (q[3] > 0) { float g = q[3], g2 = g * g; v += (V4){ .30f * g2, .56f * g * sqrtf(g), g, 0 } * v4(m->d); }
         t[k] = v + dic * v4(q[4]);
     }
 }
 
 /* ---- adding things to the frame ---- */
+static void soften(void);
 static void op_add(Op o) {
     if (o.x1 <= 0 || o.y1 <= 0 || o.x0 >= (float)R.w || o.y0 >= (float)R.h) return;
     PUSH(R.op, o);
@@ -501,6 +518,11 @@ static void op_add(Op o) {
 static Op op_round(OpKind kind, double x, double y, double r, double a, Rgb c) {
     float e = (float)r + 1;
     return (Op){ .kind = kind, .x = (float)x, .y = (float)y, .r = (float)r, .a = (float)a, .colour = c, .x0 = (float)x - e, .y0 = (float)y - e, .x1 = (float)x + e, .y1 = (float)y + e };
+}
+static void soften(void) {
+    if (R.softened) return;
+    R.softened = true;
+    op_add((Op){ .kind = OP_SOFT, .x1 = (float)R.w, .y1 = (float)R.h });
 }
 static void glow(double x, double y, double r, int colour, double a) {
     if (a <= .004 || r <= 0) return;
@@ -629,7 +651,8 @@ static void marks(const Logo *l) {                         /* what lies in the m
     }
 }
 static void logo(const Logo *l, const Shape *sh) {
-    static const float W[3] = { 17, 9, 3.5f }, A[3] = { .10f, .22f, .95f };
+    soften();
+    static const float W[3] = { 26, 11, 3.5f }, A[3] = { .10f, .22f, .95f };
     double s = R.s;
     if (l->fill < 1) {                                     /* glowing lines, as in a dark image */
         for (int pass = 0; pass < 3; pass++) {
@@ -673,6 +696,7 @@ static double name_at;                                      /* how far the name 
 static void pen(double x, double y) { if (pen_down) seg(pen_x, pen_y, x, y, 1, 0); pen_x = x; pen_y = y; pen_down = true; }
 static void pen_arc(double x, double y, double r, double a, double b) { for (int i = 0; i <= 40; i++) { double e = mix(a, b, i / 40.0); pen(x + r * cos(e), y + r * sin(e)); } }
 static void word(void) {
+    soften();
     double k = name_at;
     if (k <= 0) return;
     static const char text[] = "buddy";
@@ -823,6 +847,12 @@ static double run_at(double t, double t0, double length, double end) {          
     double q = part(t, t0, t0 + length);
     return CLAMP(end * (q < .5 ? 1.8 * q * q + .1 * q : 1 - pow(1 - q, 1.5) * 1.32), 0, end);
 }
+/* along a way through the maze, with round corners */
+static Pt round_along(const Path *w, double u) {
+    double x = 0, y = 0;
+    for (int i = -3; i <= 3; i++) { Pt p = along(w->p, w->n, u + i * .0016); x += p.x; y += p.y; }
+    return (Pt){ (float)(x / 7), (float)(y / 7) };
+}
 static void escape(double t) {
     const Path *way = &X.list[intro_header.walls];
     double s0 = R.s, ox0 = R.ox, oy0 = R.oy, back = smooth(part(t, .5, 2.7)), hx = mix(R.w / 2.0, lx(LMX), back), hy = mix(R.h / 2.0, ly(LMY), back);
@@ -847,14 +877,14 @@ static void escape(double t) {
         Pt home = i < 6 ? BUD_DOT[i] : ROUTE_DOT[X.stop_at[i - 6]];
         if (t < t0) continue;
         double u = run_at(t, t0, length, end), o = part(t, t0 + length - .02, t0 + length + .55), e = o > 0 ? bounce(o) : 0, v = u - run_at(t - .16, t0, length, end);
-        Pt p = along(way->p, way->n, u);
+        Pt p = round_along(way, u);
         top.dot[top.dots++] = (Dot){ mix(p.x, home.x, e), mix(p.y, home.y, e), bounce(part(t, t0, t0 + .2)) };
         if (v > .0005) { tail[tails].from = MAX(0, u - MIN(v, .075)); tail[tails++].to = u; }
     }
     double q0 = start + .5;
     if (t > q0 && t < eaten) {                             /* one does not make it */
         double u = X.eaten * slow_end(part(t, q0, eaten - .25));
-        Pt p = along(way->p, way->n, u);
+        Pt p = round_along(way, u);
         top.dot[top.dots++] = (Dot){ p.x, p.y, 1 };
         tail[tails].from = MAX(0, u - .02 * (1 - part(t, q0, eaten - .3))); tail[tails++].to = u;
     }
@@ -873,7 +903,7 @@ static void escape(double t) {
     enum { BITS = 16 };
     for (int i = 0; i < tails; i++) for (int j = 0; j < BITS; j++) {                   /* comet tails: thinner and fainter to the end */
         double f = (j + 1.0) / BITS;
-        Pt p = along(way->p, way->n, mix(tail[i].from, tail[i].to, (double)j / BITS)), e = along(way->p, way->n, mix(tail[i].from, tail[i].to, f));
+        Pt p = round_along(way, mix(tail[i].from, tail[i].to, (double)j / BITS)), e = round_along(way, mix(tail[i].from, tail[i].to, f));
         seg(lx(p.x), ly(p.y), lx(e.x), ly(e.y), f * f, (4 + 12 * f) * s);
     }
     Op o = lines_from(first, (Rgb){ 1, .27f, .22f }, true);
@@ -888,6 +918,7 @@ static void escape(double t) {
 /* ================================================================================================= the later films
    u: the moment in the story (the logo starts at about 1); t: the clock of the eaters in the logo, that runs on at the pace of the first films */
 static void finish(double u, double at, double t) {        /* the logo builds up from the moment at */
+    soften();
     if (u < at) return;
     Shape sh = shape(1);
     Logo l = { .mother = smooth(part(u, at, at + .2)), .bud = smooth(part(u, at + .08, at + .24)), .maze = part(u, at, at + .27), .fill = smooth(part(u, at + .2, at + .44)),
@@ -970,7 +1001,7 @@ static void stack(double u, double t) {
     for (int i = 0; i < 10; i++) {                         /* nine planes, and the sheet of light */
         bool light = i == 9;
         if (planes <= 0 || (light && u >= .62)) continue;
-        double z = light ? sheet : (i - 4) / 8.0, lit = MAX(0, 1 - fabs(z - sheet) * 9), a = planes * (.28 + .9 * lit + flash), wide = (1 + lit) * R.dpr;
+        double z = light ? sheet : (i - 4) / 8.0, lit = MAX(0, 1 - fabs(z - sheet) * 9), a = (z > -.49 ? 1 - .92 * fall : 1) * planes * (.28 + .9 * lit + flash), wide = (1 + lit) * R.dpr;
         int first = R.seg.n;
         Seen p[4];
         bool seen = true;
@@ -992,7 +1023,7 @@ static void stack(double u, double t) {
     }
     for (int i = 0; i < h->spots; i++) {
         const Spot *p = &X.spot[i];
-        double a = p->own ? 1 - part(u, 1.12, 1.24) : others, z = CLAMP((p->z - 20) / 19.0 + (chance(i + 5) - .5) * .12, -.5, .5), on = part(-sheet, -z - .03, -z + .03);
+        double a = X.spot[i].lost ? 0 : p->own ? 1 - part(u, 1.12, 1.24) : others, z = CLAMP((p->z - 20) / 19.0 + (chance(i + 5) - .5) * .12, -.5, .5), on = part(-sheet, -z - .03, -z + .03);
         if (a <= 0 || on <= 0) continue;
         Seen e = project(&m, p->x, p->y, z * tall);
         if (e.z <= 0) continue;
@@ -1018,13 +1049,13 @@ static void scope(double u, double t) {
     double W = R.w, H = R.h, s = R.s, go = smooth(part(u, .70, 1.06)), wide = .455 * MIN(W, H), rim = mix(wide, RM * s, go), cx = mix(W / 2, lx(LMX), go), cy = mix(H / 2, ly(LMY), go), kk = RM / 33.5 * s;
     double z = exp(mix(log(wide / 236), log(kk), go)), aim = smooth(part(u, .68, .96)), tx = mix(256, h->hero[0], aim), ty = mix(256, h->hero[1], aim), roll = mix(h->rot - .4, h->rot, smooth(part(u, .66, 1.06))), c = cos(roll), q = sin(roll);
     double focus = u < .2 ? 30 * (1 - smooth(u / .2)) : u < .27 ? -8 * smooth((u - .2) / .07) : -8 * (1 - smooth(part(u, .27, .36))), soft = fabs(focus) * z;       /* a little too far, then back */
-    double out = 1 - smooth(part(u, 1.04, 1.22)), dic = mix(1, .3, part(u, .37, .43)), lamp = part(u, 0, .1) * (1 - part(u, .36, .42)) * 62 / 255, flash[4];
+    double out = 1 - smooth(part(u, 1.04, 1.22)), dic = mix(.8, .3, part(u, .37, .43)), lamp = part(u, 0, .1) * (1 - part(u, .36, .42)) * 62 / 255, flash[4];
     Op o = op_round(OP_DISC, cx, cy, rim, out, (Rgb){ (float)(lamp * .8), (float)(lamp * .95), (float)lamp });
     o.add = true;
     if (lamp > 0) op_add(o);
     for (int i = 0; i < 4; i++) {
         flash[i] = part(u, CLICK[i], CLICK[i] + .02) * (1 - part(u, CLICK[i] + .02, CLICK[i] + .16));
-        o.colour = TINT[i]; o.a = (float)(.2 * flash[i]);
+        o.colour = TINT[i]; o.a = (float)((i == 2 ? .08 : .13) * flash[i]);
         if (o.a > 0) op_add(o);
     }
     double dapi = part(u, .38, .41);
@@ -1048,7 +1079,7 @@ static void scope(double u, double t) {
         for (int i = 0; i < h->spots; i++) {
             const Spot *p = &X.spot[i];
             double t0 = CLICK[p->channel + 1] + .05 * chance(i), on = part(u, t0, t0 + .02), late = .06 * chance(i);
-            if (p->own != (own == 1) || on <= 0 || (own && in_bud(p) && u <= 1.03)) continue;
+            if (X.spot[i].lost || p->own != (own == 1) || on <= 0 || (own && in_bud(p) && u <= 1.03)) continue;
             double a = p->x - tx, b = p->y - ty, x = cx + (a * c - b * q) * z, y = cy + (a * q + b * c) * z, go_home = own ? smooth(part(u, 1.02 + late, 1.18 + late)) : 0;
             if (!own && hypot(x - cx, y - cy) > rim) continue;
             glow(mix(x, lx(p->to.x), go_home), mix(y, ly(p->to.y), go_home), CLAMP(z * 3.4, 4 * R.dpr, 34 * R.dpr) * (1 + 1.3 * (1 - part(u, t0, t0 + .13))), p->channel, on * .9 * (own ? 1 - part(u, 1.14, 1.26) : out));
@@ -1157,7 +1188,7 @@ static void shine(double x, double y, double r, Rgb c, double a) {              
     op_add(o);
 }
 static void neon(int first, double w, Rgb c, double a) {   /* the pieces since first, as a line of light, w pixels wide */
-    static const double K[3] = { 5, 2.6, 1 }, A[3] = { .10, .2, .95 };
+    static const double K[3] = { 9, 4, 1 }, A[3] = { .10, .2, .95 };
     if (a <= 0) return;
     Op o = lines_from(first, c, true);
     for (int k = 0; k < 3; k++) { o.half[k] = (float)(w * K[k] / 2); o.alpha[k] = (float)MIN(1, A[k] * a); }
@@ -1261,6 +1292,7 @@ static At on_way(int k, double v) {                        /* a smooth curve thr
     }
     return (At){ r[0], r[1] };
 }
+static double reach_at(int n, double dy, double dx) { return M.rim[n][((int)floor(atan2(dy, dx) / TAU * RIM + .5) + RIM) % RIM]; }
 static void make_more(void) {
     if (M.ready) return;
     if (!colony_plan.n) plan_colony();
@@ -1284,12 +1316,19 @@ static void make_more(void) {
         }
         for (int i = 0; i < RIM; i++) { float r = M.rim[n][i] = (calm[(i + RIM - 1) % RIM] + 2 * calm[i] + calm[(i + 1) % RIM]) / 4; most = MAX(most, r); sum += r; }
         M.odd[n] = sum / RIM < .62f * most;
+        bool all = chosen(n);
+        for (int i = 0; i < X.wholes; i++) all = all || X.whole[i] == n;
+        if (!all) M.odd[n] = true;
     }
     for (int i = 0; i < h->cells; i++) {
         if (X.cell[i].nucleus || M.odd[i]) continue;
         int best = -1; double d = 62;
         for (int j = 0; j < h->cells; j++) { double q = hypot(X.cell[i].x - X.cell[j].x, X.cell[i].y - X.cell[j].y); if (X.cell[j].nucleus && q < d) { d = q; best = j; } }
         if (best >= 0) { M.pair[M.pairs][0] = i == X.hero_bud ? X.hero : best; M.pair[M.pairs++][1] = i; }
+    }
+    for (int i = 0; i < h->spots; i++) {
+        X.spot[i].lost = !X.spot[i].own;
+        for (int n = 0; n < h->cells && X.spot[i].lost; n++) X.spot[i].lost = M.odd[n] || hypot(X.spot[i].x - X.cell[n].x, X.spot[i].y - X.cell[n].y) > 1.12 * reach_at(n, X.spot[i].y - X.cell[n].y, X.spot[i].x - X.cell[n].x);
     }
     int *list = NEW(int, h->spots);
     for (int i = 0; i < h->spots; i++) list[i] = i;
@@ -1312,6 +1351,14 @@ static void make_more(void) {
         int a = (X.spot[i].x + 2) / 4, b = (X.spot[i].y + 2) / 4;
         for (int y = b - 1; y <= b + 1; y++) for (int x = a - 1; x <= a + 1; x++) if (x >= 0 && x < LAND && y >= 0 && y < LAND) { float *to = &M.land[y * LAND + x]; *to = MIN(70, *to + (x == a && y == b ? 9 : 3)); }
     }
+    for (int pass = 0; pass < 6; pass++) {                 /* smooth hills */
+        int step = pass % 2 ? LAND : 1;
+        for (int j = 0; j < LAND; j++) {
+            float was = 0;
+            for (int i = 0; i < LAND; i++) { float *p = &M.land[pass % 2 ? i * LAND + j : j * LAND + i], v = *p, next = i + 1 < LAND ? p[step] : 0; *p = (was + 2 * v + next) / 4; was = v; }
+        }
+    }
+    for (int y = 0; y < LAND; y++) for (int x = 0; x < LAND; x++) { double e = MIN(MIN(x, y), LAND - 1 - MAX(x, y)); M.land[y * LAND + x] *= (float)(1.35 * smooth(part(e, 0, 14))); }
     /* five columns of cells, one for each eater; down and up in turn */
     int free_[64], n = 0;
     for (int i = 0; i < h->cells; i++) {
@@ -1345,9 +1392,8 @@ static double reach_of(int n, double least) { return MAX(least, colony_plan.reac
 
 /* 8. what buddy does first: the outline of every cell */
 static Rgb cell_colour(int n) {
-    double h = fmod(n * .618 + .55, 1) * 6; float v[3];
-    for (int i = 0; i < 3; i++) v[i] = (float)(.25 + .75 * clamp01(fabs(fmod(h + (i == 1 ? 4 : i == 2 ? 2 : 0), 6) - 3) - 1));
-    return (Rgb){ v[0], v[1], v[2] };
+    static const u32 SET[8] = { 0x4db4ff, 0xff5fc8, 0x3ce6b4, 0xffc24a, 0x8f7dff, 0x5ce1ff, 0xff8a70, 0xb4e650 };
+    return n == X.hero ? hex(0xff5fc8) : n == X.hero_bud ? hex(0x5ce1ff) : hex(SET[(n * 3 + n / 8) % 8]);
 }
 static void outline(int n, At p, const View *v, double part_) {
     At was = { 0, 0 };
@@ -1367,7 +1413,7 @@ static void segmentation(double u, double t) {
         if (M.odd[n] || a <= 0) continue;
         At p = view_at(&v, X.cell[n].x, X.cell[n].y);
         cell(n, p.x, p.y, v.z, v.roll, a * (.25 + .5 * part(u, .5, .85)), a * (.35 + .65 * part(u, .4, .8)), a * .5);
-        if (pop > 0) { int first = R.seg.n; outline(n, p, &v, 1); area(first, cell_colour(n), a * (.20 * pop + .5 * lit) * (1 - .8 * part(u, .72, .95)), true, 0); }
+        if (pop > 0) { int first = R.seg.n; outline(n, p, &v, 1); area(first, cell_colour(n), a * (.15 * pop + .26 * lit) * (1 - .8 * part(u, .72, .95)), true, 0); }
         if (q > 0) { int first = R.seg.n; outline(n, p, &v, q); neon(first, 1.7 * R.dpr * mix(1, 1.4, v.go), pop > 0 ? cell_colour(n) : hex(0xbfe6ff), a * (chosen(n) ? 1 - part(u, 1.0, 1.12) : 1)); }
         if (q > 0 && q < 1) { int i = (int)(RIM * q) % RIM; double b = i * TAU / RIM + v.roll, r = M.rim[n][i] * v.z; shine(p.x + r * cos(b), p.y + r * sin(b), 17 * R.dpr, hex(0x96d2ff), a); }
     }
@@ -1389,7 +1435,7 @@ static void segmentation(double u, double t) {
 static void count(double u, double t) {
     const IntroHeader *h = &intro_header;
     double W = R.w, H = R.h, size = MIN(W, H), out = 1 - smooth(part(u, 1.04, 1.22)), others = 1 - smooth(part(u, .86, 1.0)), step = 10 * pow(part(u, .03, .60), .9), show = part(u, .50, .72), born = part(u, 0, .08);
-    View v = close_up(u, .64, 1.02, size * .80 / 512, -.35, .42);
+    View v = close_up(u, .64, 1.02, size * .70 / 512, -.35, .41);
     int l = MIN(9, (int)step), total = h->spots, now_ = total;
     double f = smooth(clamp01(step - l)), pop = 0;
     if (show > 0) for (int n = 0; n < h->cells; n++) {
@@ -1402,7 +1448,7 @@ static void count(double u, double t) {
         for (int i = 0; i < M.knots[l + 1]; i++) {
             const Knot *d = &M.level[l + 1][i], *m = &M.level[l][d->up];
             At a = view_at(&v, m->x, m->y), b = view_at(&v, d->x, d->y);
-            glow(mix(W / 2, mix(a.x, b.x, f), tight) + sin(u * 24 + d->x) * size * .004 * loose, mix(H * .42, mix(a.y, b.y, f), tight), r, GOLD, born * mix(.62, 1, MIN(1, lv / 5)));
+            glow(mix(W / 2, mix(a.x, b.x, f), tight) + sin(u * 24 + d->x) * size * .004 * loose, mix(H * .41, mix(a.y, b.y, f), tight), r, GOLD, born * mix(.62, 1, MIN(1, lv / 5)));
         }
         now_ = CLAMP((int)(pow(total, step / 10) + .5), 1, total);
     } else {
@@ -1416,7 +1462,7 @@ static void count(double u, double t) {
     }
     char text[16];
     snprintf(text, sizeof text, "%d", now_);
-    letters(text, W / 2, H * .90, MIN(W * .16, H * .11) * (1 + .18 * pop), hex(0xffd76a), born * (1 - part(u, .8, .93)));
+    letters(text, W / 2, H * .915, MIN(W * .12, H * .08) * (1 + .18 * pop), hex(0xffd76a), born * (1 - part(u, .66, .76)));
     finish(u, 1.02, t);
 }
 
@@ -1439,15 +1485,16 @@ static void landscape(double u, double t) {
     m.D = exp(mix(log(m.f / (MIN(W, H * 1.4) / 300)), log(m.f / (RM / 33.5 * R.s)), k));
     m.tx = mix(262, h->hero[0], aim) - m.q * fly; m.ty = mix(262, h->hero[1], aim) + m.c * fly;
     double rise = bounce(part(u, .04, .42)) * high * 1.35, flat = 1 - smooth(part(u, .78, .96)), out = 1 - smooth(part(u, 1.04, 1.22)), show = smooth(part(u, .62, .86)), others = 1 - smooth(part(u, .84, 1.0));
-    enum { ROWS = 54, ACROSS = 120 };
+    enum { ROWS = 60, ACROSS = 200 };
+    static const u32 TOP[3] = { 0x3f8cff, 0x8c7bff, 0xff7ad2 };
     const double FAR = 330;
     if (flat > 0) for (int j = 0; j < ROWS; j++) {         /* lines over the land, from the back to the front; each hides what lies behind it */
         double v = mix(-FAR, FAR, (double)j / (ROWS - 1));
-        Seen p[ACROSS + 1];
+        Seen p[ACROSS + 1]; double tall[ACROSS + 1];
         int n = 0;
         for (int i = 0; i <= ACROSS; i++) {
             double a = mix(-FAR, FAR, (double)i / ACROSS), x = 256 + a * m.c + v * m.q, y = 256 - a * m.q + v * m.c;
-            if (x > 0 && y > 0 && x < 512 && y < 512) p[n++] = above(&m, x, y, height_at(x, y) * rise);
+            if (x > 0 && y > 0 && x < 512 && y < 512) { tall[n] = height_at(x, y); p[n] = above(&m, x, y, tall[n] * rise); n++; }
         }
         if (n < 2) continue;
         double drop = 40 * p[0].z * m.st + 2, near = CLAMP((p[n / 2].z * m.D / m.f - .55) / .8, 0, 1), late = .12 * (1 - (double)j / ROWS), on = part(u, late, .08 + late);
@@ -1455,14 +1502,16 @@ static void landscape(double u, double t) {
         for (int i = 0; i + 1 < n; i++) seg(p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, 1, 0);
         seg(p[n - 1].x, p[n - 1].y, p[n - 1].x, p[n - 1].y + drop, 1, 0); seg(p[n - 1].x, p[n - 1].y + drop, p[0].x, p[0].y + drop, 1, 0); seg(p[0].x, p[0].y + drop, p[0].x, p[0].y, 1, 0);
         area(first, (Rgb){ 3 / 255.0f, 4 / 255.0f, 8 / 255.0f }, flat, false, 0);
-        first = R.seg.n;
-        for (int i = 0; i + 1 < n; i++) seg(p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, 1, 0);
-        neon(first, 1.25 * R.dpr * mix(.8, 1.3, near), hex(0x4d9dff), flat * on * mix(.45, 1, near));
+        for (int c = 0; c < 3; c++) {                      /* by height: blue, violet, pink */
+            first = R.seg.n;
+            for (int i = 0; i + 1 < n; i++) { double z = (tall[i] + tall[i + 1]) / 2; if ((z > 13) + (z > 29) == c) seg(p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, 1, 0); }
+            if (R.seg.n > first) neon(first, 1.25 * R.dpr * mix(.8, 1.3, near), hex(TOP[c]), flat * on * mix(.45, 1, near));
+        }
         double v0 = v - FAR / ROWS, v1 = v + FAR / ROWS;   /* the peaks on this strip */
         for (int i = 0; i < h->spots; i++) {
             const Spot *s = &X.spot[i];
             double w = (s->x - 256) * m.q + (s->y - 256) * m.c;
-            if (w < v0 || w >= v1) continue;
+            if (w < v0 || w >= v1 || X.spot[i].lost) continue;
             Seen e = above(&m, s->x, s->y, height_at(s->x, s->y) * rise + 1);
             glow(e.x, e.y, CLAMP(e.z * 3, 3.6 * R.dpr, 16 * R.dpr), s->channel, (s->own ? flat : MIN(flat, others)) * part(u, .16, .32) * .95);
         }
@@ -1502,13 +1551,13 @@ static void burst(double u, double t) {
     if (dna > 0) for (int j = 0; j < 7; j++) {             /* threads of DNA */
         int first = R.seg.n;
         At was = { 0, 0 };
-        for (int i = 0; i <= 60; i++) {
-            double a = i / 60.0 * TAU + j * .9 + u * .7, r = 175 * (.60 + .28 * sin(a * 2 + j * 2.1) + .12 * sin(a * 5 + j)), b = a + j * 1.7;
-            At p = { lx(LMX + r * cos(b)), ly(LMY + r * .86 * sin(b + .3 * j)) };
+        for (int i = 0; i <= 140; i++) {
+            double a = i / 140.0 * TAU + j * .9 + u * .7, r = 178 * (.62 + .24 * sin(a * 3 + j * 2.1) + .13 * sin(a * 5 + j)), b = a * 2 + j * 1.7;
+            At p = { lx(LMX + r * cos(b)), ly(LMY + r * .92 * sin(b + .07 * j)) };
             if (i) seg(was.x, was.y, p.x, p.y, 1, 0);
             was = p;
         }
-        neon(first, 1.5 * R.dpr, hex(0x7fb4ff), dna * .6);
+        neon(first, 1.5 * R.dpr, hex(0x7fb4ff), dna * .42);
     }
     for (int i = 0; i < 3; i++) {
         At p = gene[i % 2];
@@ -1516,7 +1565,7 @@ static void burst(double u, double t) {
         if (e <= 0) continue;
         glow(p.x, p.y, 110 * s * (.5 + f), GOLD, f * on);
         shine(p.x, p.y, 240 * s * (.4 + e), hex(0xff823c), f * .8 * on);
-        circle(p.x, p.y, 250 * s * slow_end(e), 7 * s * (1 - e), hex(0xffd27a), .5 * (1 - e) * (1 - e) * on);
+        for (int k = 0; k < 5; k++) circle(p.x, p.y, 250 * s * slow_end(e), (6 + 13 * k) * s, hex(0xffb45a), .055 * (1 - e) * (1 - e) * on);
     }
     for (int i = 0; i < 2; i++) glow(gene[i].x, gene[i].y, 46 * s, GOLD, on * part(u, .08, .12) * (1 - part(u, .8, 1)));
     for (int i = 0; i < h->spots; i++) {
@@ -1525,7 +1574,7 @@ static void burst(double u, double t) {
         if (!p->own || e <= 0) continue;
         Pt end = in_hero(p, kk);
         At to = { end.x, end.y }, now_ = burst_path(gene[i % 3 % 2], to, slow_end(e), swing);
-        for (int j = 1; j < 9 && e < 1; j++) { At o = burst_path(gene[i % 3 % 2], to, slow_end(clamp01(e - j * .022)), swing); glow(o.x, o.y, mix(17, 9, view) * R.dpr * (1 - j / 10.0), p->channel, .5 * (1 - j / 9.0) * a); }
+        for (int j = 1; j < 24 && e < 1; j++) { At o = burst_path(gene[i % 3 % 2], to, slow_end(clamp01(e - j * .0075)), swing); glow(o.x, o.y, mix(17, 9, view) * R.dpr * (1 - j / 28.0), p->channel, .30 * (1 - j / 24.0) * a); }
         glow(mix(now_.x, lx(p->to.x), m), mix(now_.y, ly(p->to.y), m), mix(21, 11, view) * R.dpr * (1 + .5 * (1 - e)), p->channel, a);
     }
     R.s = s0; R.ox = ox0; R.oy = oy0;
@@ -1564,7 +1613,7 @@ static void cycle(double u, double t) {
         int n = last || !colony_plan.goods ? X.hero : colony_plan.good[(i * 5 + 2) % colony_plan.goods];
         double k = last ? exp(mix(log(k0 * 28 / 31), log(kk), go)) : k0 * 28 / reach_of(n, 16), x = cx + r * cos(a), y = cy + r * sin(a), un = last ? k * 33.5 / RM : k0 * 28 / RM;
         if (last) { x = mix(x, lx(LMX), go); y = mix(y, ly(LMY), go); }
-        double dir = last ? 0 : chance(i + 3) * 1.2 - .6, bud = i < 3 ? 0 : mix(.25, last ? 1 : .92, (i - 3.0) / (HOURS - 4)) * bounce(lit), dx = LBX - LMX, dy = LBY - LMY, d = bud > 0 ? mix(.80, 1, bud) : 0;
+        double dir = last ? 0 : chance(i + 3) * 1.2 - .6, bud = i < 3 ? 0 : mix(.25, last ? 1 : .92, (i - 3.0) / (HOURS - 4)) * bounce(lit), dx = LBX - LMX, dy = LBY - LMY, d = bud > 0 ? mix(last ? .62 : .60, last ? 1 : .90, bud) : 0;
         double bx = x + (dx * cos(dir) - dy * sin(dir)) * un * d, by = y + (dx * sin(dir) + dy * cos(dir)) * un * d, dim = .3 + .7 * lit;
         bool divides = i >= 9 && !last;
         if (flash > 0) glow(x, y, k0 * 70, BLUE, flash * vis * .8);
@@ -1584,6 +1633,7 @@ static void petri(double u, double t) {
     double cx = mix(W / 2 - PX * v0, lx(LMX), aim), cy = mix(H / 2 - PY * v0, ly(LMY), aim), plate = on * (1 - part(z * 16500, .30 * MIN(W, H), 1.1 * MAX(W, H))), px = cx + PX * z, py = cy + PY * z, pr = PLATE * z;
     if (plate > 0) {
         disc(px, py, pr, hex(0x0d1c2e), plate); disc(px, py, pr * .94, hex(0x12263c), plate);
+        for (int k = 0; k < 8; k++) disc(px - pr * .02 * k, py - pr * .025 * k, pr * (.86 - .1 * k), hex(0x2f6288), .055 * plate);
         circle(px, py, pr, 3 * dpr, hex(0x6fb0ff), .8 * plate); circle(px, py, pr * .94, 1.5 * dpr, hex(0x6fb0ff), .5 * plate); circle(px, py, pr, 14 * dpr, hex(0x6fb0ff), .10 * plate);
         static const double SHEEN[3][4] = { { -2.7, -2.0, .90, 5 }, { -1.9, -1.78, .90, 5 }, { .5, .95, .97, 3 } };
         for (int i = 0; i < 3; i++) {
@@ -1601,8 +1651,8 @@ static void petri(double u, double t) {
         double size = bounce(part(u, t0, t0 + .36)) * (i ? mix(4200, 10500, chance(i + 9)) : 16200) * z, x = cx + X0 * z, y = cy + Y0 * z, al = on * (i ? 1 : 1 - part(z * RM, 3.5 * dpr, 10 * dpr)) * (1 - part(u, .8, .95));
         disc(x + size * .12, y + size * .16, size, hex(0x04070d), al * .35);
         disc(x, y, size, hex(CREAM[i % 3]), al);
-        disc(x - size * .1, y - size * .12, size * .72, hex(0xf7f3e4), al * .5);
-        disc(x - size * .36, y - size * .4, size * .16, hex(0xffffff), al * .75);
+        for (int k = 1; k < 6; k++) disc(x - size * .02 * k, y - size * .024 * k, size * (1 - .13 * k), hex(0xf7f3e4), al * .13);
+        shine(x - size * .30, y - size * .34, size * .62, hex(0xfff6dc), al * .55);
     }
     if (cells > 0) {
         const double STEP = 1470;
@@ -1612,11 +1662,11 @@ static void petri(double u, double t) {
             double x = (i + (j & 1) / 2.0) * STEP, y = j * STEP * .866, d = hypot(x, y);
             int n = i * 31 + j * 17 + 700;
             if (d < 10 || d > 15600 + 700 * chance(n) || hypot(x - LBX + LMX, y - LBY + LMY) < 900) continue;
-            double a = cx + (x + 300 * (chance(n) - .5)) * z, b = cy + (y + 300 * (chance(n + 1) - .5)) * z;
+            double a = cx + (x + 620 * (chance(n) - .5)) * z, b = cy + (y + 620 * (chance(n + 1) - .5)) * z;
             if (a < -60 * kk || b < -60 * kk || a > W + 60 * kk || b > H + 60 * kk) continue;
             int w = some_cell(n + 3);
             double k = kk * 28 / reach_of(w, 14);
-            if (k * 30 < 6 * dpr) shine(a, b, k * 46, hex(0xaabedc), others * .9);
+            if (k * 30 < 6 * dpr) shine(a, b, kk * 58, hex(0xe6dcc0), others * .55);
             else cell(w, a, b, k, chance(n + 5) * 6, others * .7, others * .85, others * .4);
         }
         double a = cells * out;
@@ -1643,12 +1693,14 @@ static void hunt(double u, double t) {
     for (int n = 0; n < h->cells; n++) {
         double a = on * (chosen(n) ? out : others);
         At p = view_at(&v, X.cell[n].x, X.cell[n].y);
+        if (M.odd[n]) continue;
         cell(n, p.x, p.y, v.z, v.roll, a * .75 * (chosen(n) ? part(u, .7, .95) : .28), a * .8, a * .45);
     }
     double r = CLAMP(v.z * 4.4, 7.5 * dpr, 15 * dpr);
     for (int i = 0; i < h->spots; i++) {
         const Spot *p = &X.spot[i];
         double te = M.eaten[i], a = on * (p->own ? 1 : others);
+        if (X.spot[i].lost) continue;
         At e = view_at(&v, p->x, p->y);
         if (p->own && u > .98) { own_spot(u, 1.02, i, e, 1); continue; }
         if (u > te + .06 || a <= 0) continue;
@@ -1658,10 +1710,11 @@ static void hunt(double u, double t) {
         glow(mix(e.x, eat[M.eater[i]].x, pull), mix(e.y, eat[M.eater[i]].y, pull) + sin(u * 14 + i) * dpr, r * (1 - .5 * pull), p->channel, a * .95);
     }
     double seen = on * (1 - part(u, 1.40, 1.48));
-    for (int k = 0; k < 5; k++) shine(eat[k].x, eat[k].y, eat[k].r * 2.3, hex(0x28ff78), seen * .5 * (1 - part(u, 1.0, 1.2)));
+    for (int k = 0; k < 5; k++) shine(eat[k].x, eat[k].y, eat[k].r * 4.4, hex(0x28ff78), seen * 1.0 * (1 - part(u, 1.0, 1.2)));
     finish(u, 1.02, t);
     if (seen > 0) for (int k = 0; k < 5; k++) {
         Op o = op_round(OP_PIE, eat[k].x, eat[k].y, eat[k].r, seen, u < 1.2 ? hex(0x22c862) : EATS);
+        disc(eat[k].x, eat[k].y, eat[k].r, (Rgb){ 4 / 255.0f, 9 / 255.0f, 20 / 255.0f }, .8 * seen * (1 - part(u, 1.0, 1.2)));
         o.s = (float)(.78 * mix(.5 + .5 * cos(u * 34 + k * 2), .5 + .5 * cos(t * 9 + k * 1.7), part(u, .95, 1.1)));
         o.p = (float)cos(eat[k].dir); o.q = (float)sin(eat[k].dir); o.cx = cosf(o.s); o.cy = sinf(o.s);
         op_add(o);
@@ -1687,12 +1740,21 @@ static void fishing(double u, double t) {
     double W = R.w, H = R.h, dpr = R.dpr, on = part(u, 0, .12), out = 1 - smooth(part(u, 1.04, 1.22)), sea = on * (1 - smooth(part(u, .72, .95))), landx = lx(LBX), landy = ly(LBY), lowx = W * .47, lowy = H * .60;
     double pull = smooth(part(u, BITE + .08, .90)), sway = sin(u * 5) * W * .022 * (1 - pull), tug = u > BITE ? sin((u - BITE) * 28) * H * .012 * (1 - part(u, BITE, BITE + .2)) + H * .05 * sin(PI * part(u, BITE, BITE + .12)) : 0;
     double hx = mix(lowx, landx, pull) + sway, leave = smooth(part(u, .92, 1.06)), hy = mix(mix(-H * .12, lowy, slow_end(part(u, .04, .36))) + tug, landy, pull) - leave * H * .8, size = MIN(W, H * 1.2) * .042;
+    shine(W * .5, -H * .1, MAX(W, H) * .85, hex(0x1450b4), .22 * sea);
     for (int i = 0; i < 5; i++) {                          /* light from above */
-        double x = W * (.1 + .2 * i + .02 * sin(u * 3 + i)), w = W * (.03 + .04 * chance(i + 2)), low = H * .9;
-        int first = R.seg.n;
-        const At p[4] = { { x, 0 }, { x + w, 0 }, { x + w * 2.6 - W * .12, low }, { x - w * .6 - W * .12, low } };
-        for (int k = 0; k < 4; k++) seg(p[k].x, p[k].y, p[(k + 1) % 4].x, p[(k + 1) % 4].y, 1, 0);
-        area(first, hex(0x468cff), .15 * sea, true, low);
+        double x = W * (.1 + .2 * i + .02 * sin(u * 3 + i)), w = W * (.05 + .05 * chance(i + 2)), low = H * mix(.8, 1.1, chance(i + 6)), slant = W * .16;
+        for (int j = 0; j < 7; j++) {                      /* seven on top of each other, for a soft edge */
+            double e = w * j / 14, f = w * 3.0 * j / 14;
+            int first = R.seg.n;
+            const At p[4] = { { x + e, 0 }, { x + w - e, 0 }, { x + w * 2 - slant - f, low }, { x - w - slant + f, low } };
+            for (int k = 0; k < 4; k++) seg(p[k].x, p[k].y, p[(k + 1) % 4].x, p[(k + 1) % 4].y, 1, 0);
+            area(first, hex(0x3c8cff), .034 * sea, true, low);
+        }
+    }
+    for (int i = 0; i < 26; i++) {                         /* bubbles */
+        double v = fmod(chance(i + 80) + u * (.16 + .2 * chance(i + 81)), 1), r = MIN(W, H) * mix(.003, .010, chance(i + 82)), x = W * chance(i + 83) + sin(v * 14 + i) * r * 2, y = H * (1.05 - 1.1 * v);
+        circle(x, y, r, 1.3 * dpr, hex(0x9fd0ff), .38 * sea);
+        shine(x - r * .3, y - r * .3, r * .9, hex(0xc8e6ff), .5 * sea);
     }
     for (int i = 0; i < 22; i++) {
         double near = .4 + 1.3 * chance(i + 60) * chance(i + 60), x = W * (fmod(chance(i) * 1.3 + .10 * near * u, 1.3) - .15), y = H * chance(i + 9) * 1.05 + sin(u * 5 + i) * H * .01, a = sea * (near > 1.2 ? .35 : .75);
@@ -1723,7 +1785,7 @@ static void fishing(double u, double t) {
 }
 
 /* 16. the cells as a school of fish */
-static At school_way(double v) { double a = -.2 + 3.7 * v; return (At){ R.w * (.5 + .29 * sin(a * 1.05)), R.h * (.46 + .19 * sin(a * 2.0 + .5)) }; }
+static At school_way(double v) { double a = -.2 + 3.7 * v; return (At){ R.w * (.5 + .16 * sin(a * 1.05)), R.h * (.46 + .11 * sin(a * 2.0 + .5)) }; }
 static void school(double u, double t) {
     static const u32 TAIL[3] = { 0xff46eb, 0xffb428, 0x3cf08c };
     double W = R.w, H = R.h, s = R.s, out = 1 - smooth(part(u, 1.05, 1.26)), on = part(u, 0, .1);
@@ -1734,24 +1796,27 @@ static void school(double u, double t) {
         const Member *c = &colony_plan.m[i];
         double r = sqrt(chance(i + 7)), a0 = chance(i + 13) * TAU, late = .10 * chance(i + 19) + .10 * r * (.5 + .5 * cos(a0)), w = r * (1 + .22 * sin(u * 6 + i)), m0 = .12 * chance(i + 23), m = smooth(part(u, .54 + m0, .86 + m0)), depth = .75 + .5 * chance(i + 29);
         At p = school_way(u - late), q = school_way(u - late + .01);
-        double d = atan2(q.y - p.y, q.x - p.x), x = mix(p.x + w * cos(a0) * MIN(W, H * 1.5) * .27, lx(c->x), m), y = mix(p.y + w * sin(a0) * H * .27, ly(c->y), m);
-        double k = c->k * s * mix(.95 * depth, 1, m), dir = mix(d + .22 * sin(u * 14 + i), floor((d - c->turn) / TAU + .5) * TAU + c->turn, m), flash = pow(MAX(0, cos(d * 2 + 1.1)), 6) * (1 - m), a = on * out * mix(.55 * depth, 1, m), L = 62 * s * mix(depth, 1, m);
+        double d = atan2(q.y - p.y, q.x - p.x), x = mix(p.x + w * cos(a0) * MIN(W, H * 1.5) * .34, lx(c->x), m), y = mix(p.y + w * sin(a0) * H * .32, ly(c->y), m);
+        double k = c->k * s * mix(1.2 * depth, 1, m), dir = mix(d + .22 * sin(u * 14 + i), floor((d - c->turn) / TAU + .5) * TAU + c->turn, m), flash = pow(MAX(0, cos(d * 2 + 1.1)), 6) * (1 - m), a = on * out * mix(.75 * depth, 1, m), L = 62 * s * mix(1.25 * depth, 1, m);
         if (m < .9) {                                      /* a tail that beats, two fins and an eye */
-            double wag = .55 * sin(u * 18 + i * 1.3), T = 1 - m / .9, l = L * T;
-            At root = { x - l * .78 * cos(d), y - l * .78 * sin(d) }, mid = { x - l * 1.35 * cos(d + wag * .5), y - l * 1.35 * sin(d + wag * .5) };
-            for (int e = -1; e <= 1; e += 2) {
-                double b = d + wag * .8 + e * .40, f1 = d + e * 1.25, f2 = d + e * 1.95 + wag * .3, f3 = d + e * 1.95;
-                At tip = { x - l * 2.05 * cos(b), y - l * 2.05 * sin(b) }, fin[3] = { { x + l * .80 * cos(f1), y + l * .80 * sin(f1) }, { x + l * 1.45 * cos(f2), y + l * 1.45 * sin(f2) }, { x + l * .80 * cos(f3), y + l * .80 * sin(f3) } };
-                int first = R.seg.n;
-                seg(root.x, root.y, tip.x, tip.y, 1, 0); seg(tip.x, tip.y, mid.x, mid.y, 1, 0); seg(mid.x, mid.y, root.x, root.y, 1, 0);
-                area(first, hex(TAIL[i % 3]), a * 1.1 * T, true, 0);
-                first = R.seg.n;
-                for (int g = 0; g < 3; g++) seg(fin[g].x, fin[g].y, fin[(g + 1) % 3].x, fin[(g + 1) % 3].y, 1, 0);
-                area(first, hex(TAIL[i % 3]), a * .7 * T, true, 0);
+            double wag = .45 * sin(u * 18 + i * 1.3), T = 1 - m / .9, l = L * T;
+            int first = R.seg.n;
+            At was = { x - l * .70 * cos(d), y - l * .70 * sin(d) }, root = was;
+            for (int g = 1; g <= 22; g++) {                /* around the tail: up one side, along the notch, down the other */
+                static const double AT[5][2] = { { .70, 0 }, { 1.35, .13 }, { 2.05, .42 }, { 1.62, .0 }, { 2.05, -.42 } };
+                double f = g / 22.0 * 5, e = f - (int)f; int k = MIN(4, (int)f), next = (k + 1) % 5;
+                if (g == 22) { k = 4; e = 1; next = 0; }
+                double far = mix(AT[k][0], AT[next][0], e), side = mix(AT[k][1], AT[next][1], e) + (k == 4 ? -.05 * sin(PI * e) : k == 0 ? .02 * sin(PI * e) : 0), b = d + PI + side + wag * (far - .7) * .7;
+                At p1 = { x + l * far * cos(b), y + l * far * sin(b) };
+                seg(was.x, was.y, p1.x, p1.y, 1, 0);
+                was = p1;
             }
+            seg(was.x, was.y, root.x, root.y, 1, 0);
+            area(first, hex(TAIL[i % 3]), a * 1.05 * T, false, 0);
         }
+        disc(x, y, L * .70, (Rgb){ 6 / 255.0f, 10 / 255.0f, 22 / 255.0f }, .82 * on * out * (1 - part(m, .8, 1)));      /* hides the fish behind it */
         glow(x, y, L * 1.5, BLUE, a * .3);
-        shine(x, y, L * 1.9, hex(0xbedcff), a * flash * .7);
+        shine(x, y, L * 1.9, hex(0xbedcff), a * flash * .45);
         cell(c->cell, x, y, k, dir, a * .75, a * .8, a * (.4 + .5 * flash));
         if (m < .8) { double ex = x + L * .52 * cos(d - .5), ey = y + L * .52 * sin(d - .5), e = (1 - m / .8) * on; disc(ex, ey, L * .17, hex(0xf4fbff), e); disc(ex, ey, L * .09, hex(0x05070c), e); }
     }
@@ -1775,15 +1840,15 @@ static void fireworks(double u, double t) {
         rocket(u, x, y, SHOW[f].t + .1, c, .13);
         if (u > SHOW[f].t + .1) light += MAX(0, 1 - fabs(part(u, SHOW[f].t + .1, SHOW[f].t + .5) - .05) * 3);
         if (v <= 0 || v >= 1) continue;
-        glow(x, y, big * .9 * (1 - v * .5), c, pow(1 - v, 3) * .9);
+        glow(x, y, big * .9 * (1 - v * .5), c, pow(1 - v, 6) * .9);
         shine(x, y, big * .35, hex(0xffffff), pow(1 - part(v, 0, .25), 2));
         for (int i = 0; i < 130; i++) {
             int seed = f * 137 + i;
             double a = chance(seed) * TAU, up = 2 * chance(seed + 500) - 1, r = sqrt(1 - up * up) * (.85 + .3 * chance(seed + 900)), left = pow(1 - v, .55);
-            for (int j = 0; j < 5; j++) {
-                double w = MAX(0, v - j * .035), d = big * slow_end(w) * r;
+            for (int j = 0; j < 9; j++) {
+                double w = MAX(0, v - j * .016), d = big * slow_end(w) * r;
                 if (j && w <= 0) break;
-                glow(x + d * cos(a), y + d * sin(a) + fall * w * w, 14 * dpr * (1 - j * .15), i % 7 ? c : (c + 1) % 3, left * (j ? .4 * (1 - j / 5.0) : .75 + .25 * sin(u * 26 + i * 2)));
+                glow(x + d * cos(a), y + d * sin(a) + fall * w * w, 17 * dpr * (1 - j * .09), i % 7 ? c : (c + 1) % 3, left * (j ? .42 * (1 - j / 9.0) : .75 + .25 * sin(u * 26 + i * 2)));
             }
         }
     }
@@ -1792,12 +1857,12 @@ static void fireworks(double u, double t) {
         int c = b ? MAGENTA : GOLD, n = b ? 84 : 150;
         rocket(u, x, y, t0, c, .17);
         if (v <= 0 || gone <= 0) continue;
-        glow(x, y, r * 1.7, c, (1 - v) * (1 - v) * .9);
+        glow(x, y, r * 1.7, c, pow(1 - v, 5) * .9);
         shine(x, y, r * .6, hex(0xffffff), pow(1 - part(v, 0, .3), 2));
         for (int i = 0; i < n; i++) {
             bool edge = chance(i + 77) > .3;
             double a = i * TAU / n, full = edge ? 1 : .35 + .6 * chance(i + 78), left = gone * (edge ? 1 : 1 - part(v, .5, 1));
-            for (int j = 0; j < 6; j++) { double d = r * slow_end(MAX(0, v - j * .03)) * full; glow(x + d * cos(a), y + d * sin(a), 15 * dpr * (1 - j * .13), edge ? c : GREEN, left * (j ? .4 * (1 - j / 6.0) * (1 - v) : .75 + .25 * sin(u * 24 + i * 1.7))); }
+            for (int j = 0; j < 6; j++) { double d = r * slow_end(MAX(0, v - j * .03)) * full; glow(x + d * cos(a), y + d * sin(a), 21 * dpr * (1 - j * .13), edge ? c : GREEN, left * (j ? .4 * (1 - j / 6.0) * (1 - v) : .75 + .25 * sin(u * 24 + i * 1.7))); }
         }
     }
     light = MIN(1, light);
@@ -1808,6 +1873,190 @@ static void fireworks(double u, double t) {
         cell(n, x, y, k * 28 / reach_of(n, 16), chance(i + row * 9) * 6, a * (.2 + .45 * light), a * .7, a * (.25 + .45 * light));
     }
     finish(u, 1.02, t);
+}
+
+/* ---- three more in the maze ---- */
+static void comet(const Path *w, double from, double to, double wide, Rgb c, double a) {     /* a tail of light, thinner and fainter to its end */
+    if (a <= 0 || to <= from) return;
+    int first = R.seg.n, n = CLAMP((int)((to - from) * 320), 6, 320);
+    Pt p = round_along(w, from);
+    for (int j = 1; j <= n; j++) {
+        double f = (double)j / n;
+        Pt e = round_along(w, mix(from, to, f));
+        seg(lx(p.x), ly(p.y), lx(e.x), ly(e.y), f * f, wide * (.25 + .75 * f) * R.s);
+        p = e;
+    }
+    Op o = lines_from(first, c, true);
+    o.kind = OP_TRAIL; o.a = (float)a;
+    lines_add(o);
+}
+static double nearest_on(const Path *w, double x, double y) {
+    double best = 1e9, at = 0;
+    for (int i = 0; i <= 800; i++) { Pt p = round_along(w, i / 800.0); double d = hypot(p.x - x, p.y - y); if (d < best) { best = d; at = i / 800.0; } }
+    return at;
+}
+static double swell(double b) { return b <= 0 ? 0 : b >= 1 ? 1 : MAX(0, smooth(b) + .05 * sin(b * 16) * (1 - b)); }
+static Logo maze_logo(double u) {                          /* the last part is the same for all three */
+    return (Logo){ .mother = 1, .maze = 1, .glow = 1, .fill = smooth(part(u, 1.12, 1.40)), .centre = bounce(part(u, 1.02, 1.18)), .crumbs = part(u, 1.0, 1.1) };
+}
+static void bud_dots(Logo *l, double u, double at) {       /* six mRNAs come through the neck and spread in the bud */
+    Pt neck = round_along(&X.list[intro_header.walls], 1);
+    for (int i = 0; i < 6; i++) {
+        double t0 = at + i * .022, e = bounce(part(u, t0, t0 + .2));
+        if (u > t0) l->dot[l->dots++] = (Dot){ mix(neck.x, BUD_DOT[i].x, e), mix(neck.y, BUD_DOT[i].y, e), 1 };
+    }
+}
+static void red_glow(const Logo *l) { for (int i = 0; i < l->dots; i++) glow(lx(l->dot[i].x), ly(l->dot[i].y), 95 * R.s * l->dot[i].k, RED, .75 * (1 - l->fill)); }
+
+/* 18. the chase: one mRNA runs for the bud, all eaters behind it */
+static void chase(double u, double t) {
+    static double stop[5]; static int order[5]; static bool known;
+    const Path *way = &X.list[intro_header.walls];
+    if (!known) {                                          /* who has the furthest place to go to runs in front */
+        for (int i = 0; i < 5; i++) {
+            double at = nearest_on(way, EATER[i][0], EATER[i][1]); int j = i;
+            while (j > 0 && stop[j - 1] < at) { stop[j] = stop[j - 1]; order[j] = order[j - 1]; j--; }
+            stop[j] = at; order[j] = i;
+        }
+        known = true;
+    }
+    double s = R.s, in = part(u, 0, .1), q = part(u, .10, .86), run = mix(.40, 1, mix(q, smooth(q), .35)), born = in * (1 - part(u, 1.02, 1.12));
+    glow(lx(LMX), ly(LMY), 330 * s * (1 + .06 * sin(u * 16)), BLUE, born * .75);
+    nucleus(lx(LMX), ly(LMY), 9.5 * s, born, -.7 + u * .3);
+    Logo l = maze_logo(u);
+    double head[5], front = 0;
+    for (int k = 0; k < 5; k++) { head[k] = MIN(MAX(.02, run - .052 - .042 * k), stop[k]); front = MAX(front, run - .052); }
+    for (int i = 0; i < 104; i++) {                        /* the corridor is full of FISH spots */
+        double v = .012 + i * .0095, on = bounce(part(u, .30 * v, .30 * v + .10)), left = 1 - part(front, v - .004, v + .004);
+        Pt p = round_along(way, v);
+        glow(lx(p.x), ly(p.y), 40 * s, i % 3, on * left * .95 * in * (1 - part(u, .84, .94)));
+    }
+    Shape sh = shape(swell(part(u, .76, .94)));
+    l.bud = u > .76; l.glow = in;
+    for (int k = 0; k < 5; k++) {
+        double back = smooth(part(u, .90, 1.04)), home = EATER[order[k]][2] * TAU / 360, dir;
+        Pt p = round_along(way, head[k]), e = round_along(way, head[k] + .004);
+        dir = atan2(e.y - p.y, e.x - p.x);
+        l.eater[l.eaters++] = (Eater){ mix(p.x, EATER[order[k]][0], back), mix(p.y, EATER[order[k]][1], back), dir + tau_near(home - dir) * back, 1.12 * bounce(part(u, .04 + .02 * k, .2 + .02 * k)) - .12 * back, mix(.5 + .5 * cos(u * 40 + k * 1.3), chew(t, k), back) };
+    }
+    for (int i = 0; i < 5; i++) l.dot[l.dots++] = (Dot){ ROUTE_DOT[i].x, ROUTE_DOT[i].y, bounce(part(u, .88 + .025 * i, 1.04 + .025 * i)) };
+    bud_dots(&l, u, .86);
+    Pt me = round_along(way, run);
+    bool running = u < .86;
+    logo(&(Logo){ .mother = l.mother, .bud = l.bud, .maze = l.maze, .fill = l.fill, .glow = l.glow }, &sh);
+    if (running) comet(way, MAX(0, run - .06 * part(u, .1, .2)), run, 17, (Rgb){ 1, .27f, .22f }, .8 * in);
+    for (int k = 0; k < 5; k++) shine(lx(l.eater[k].x), ly(l.eater[k].y), 105 * s, hex(0x28ff78), .6 * in * (1 - part(u, 1.0, 1.12)));
+    if (running) l.dot[l.dots++] = (Dot){ me.x, me.y, 1.35 * bounce(part(u, 0, .12)) };
+    red_glow(&l);
+    marks(&l);
+}
+
+/* 19. the lantern: the maze is dark, and only the mRNAs carry light */
+static void lantern(double u, double t) {
+    const Path *way = &X.list[intro_header.walls];
+    double s = R.s, in = part(u, 0, .16), wave = 1500 * smooth(part(u, .60, 1.0)), whole = part(u, .96, 1.03), born = part(u, .56, .66) * (1 - part(u, 1.04, 1.14)), go = smooth(part(u, .0, .92));
+    Logo l = maze_logo(u);
+    for (int i = 0; i < 11; i++) {
+        double end = i < 5 ? X.stop[i] : 1, there = .80 + .028 * (i - 5), v = MAX(.01, i < 5 ? end - .30 * (1 - go) : end - (.30 + .062 * (i - 5)) * (1 - part(u, 0, there))), e = i < 5 ? bounce(part(u, .84 + .02 * i, 1.04 + .02 * i)) : bounce(part(u, there, there + .17));
+        Pt p = round_along(way, v), home = i < 5 ? ROUTE_DOT[X.stop_at[i]] : BUD_DOT[i - 5];
+        l.dot[l.dots++] = (Dot){ mix(p.x, home.x, e), mix(p.y, home.y, e), 1.25 - .25 * whole };
+        comet(way, MAX(0, v - .035 * (i < 5 ? 1 - go : 1)), v, 12, SPOT_RGB[i % 3], .55 * in * (1 - part(u, i < 5 ? .84 : there, i < 5 ? .95 : there + .06)));
+        double flicker = 1 + .06 * sin(u * 22 + i * 2);
+        glow(lx(l.dot[i].x), ly(l.dot[i].y), 300 * s * flicker, i % 3, .34 * in * (1 - part(u, .9, 1.1)));
+        glow(lx(l.dot[i].x), ly(l.dot[i].y), 90 * s, i % 3, .8 * in * (1 - part(u, 1.0, 1.1)));
+    }
+    glow(lx(LMX), ly(LMY), 420 * s, BLUE, born * .8);
+    nucleus(lx(LMX), ly(LMY), 9.5 * s, born, -.7 + u * .3);
+    for (int i = 0; i < 5; i++) {                          /* the eaters wait in the dark */
+        double seen = part(wave, hypot(EATER[i][0] - LMX, EATER[i][1] - LMY) - 40, hypot(EATER[i][0] - LMX, EATER[i][1] - LMY) + 160);
+        for (int k = 0; k < 11; k++) seen = MAX(seen, part(hypot(l.dot[k].x - EATER[i][0], l.dot[k].y - EATER[i][1]), 240, 110));
+        l.eater[l.eaters++] = (Eater){ EATER[i][0], EATER[i][1], EATER[i][2] * TAU / 360, seen, chew(t, i) };
+    }
+    Shape sh = shape(swell(part(u, .73, .91)));
+    if (whole < 1) {
+        int first = R.seg.n;
+        for (int w = -1; w < intro_header.walls; w++) {
+            const Pt *p = w < 0 ? sh.m : X.list[w].p;
+            int n = w < 0 ? sh.mn : X.list[w].n;
+            for (int i = 0; i + 1 < n; i++) {
+                int parts = MAX(1, (int)(hypot(p[i + 1].x - p[i].x, p[i + 1].y - p[i].y) / 24));
+                for (int j = 0; j < parts; j++) {
+                    double x0 = mix(p[i].x, p[i + 1].x, (double)j / parts), y0 = mix(p[i].y, p[i + 1].y, (double)j / parts), x1 = mix(p[i].x, p[i + 1].x, (j + 1.0) / parts), y1 = mix(p[i].y, p[i + 1].y, (j + 1.0) / parts);
+                    double r = hypot(x0 - LMX, y0 - LMY), light = .025 + part(wave, r - 40, r + 160) + 1.2 * exp(-pow((r - wave) / 70, 2)) * born;
+                    for (int k = 0; k < 11; k++) { double d2 = (x0 - l.dot[k].x) * (x0 - l.dot[k].x) + (y0 - l.dot[k].y) * (y0 - l.dot[k].y); if (d2 < 160000) light += 1.4 * exp(-d2 / 30000); }
+                    seg(lx(x0), ly(y0), lx(x1), ly(y1), MIN(light, 1), (w < 0 ? 5 : 3.6) * s);
+                }
+            }
+        }
+        Op o = lines_from(first, NEON, true);
+        o.kind = OP_TRAIL; o.a = (float)(.95 * in * (1 - whole));
+        lines_add(o);
+    }
+    l.glow = whole; l.bud = u > .73;
+    Logo lines = { .mother = 1, .bud = l.bud, .maze = 1, .fill = l.fill, .glow = l.glow };
+    if (whole > 0) logo(&lines, &sh);
+    else if (u > .73) logo(&(Logo){ .bud = 1, .glow = 1 }, &sh);
+    else soften();
+    if (whole > 0 && whole < 1 && u > .73) logo(&(Logo){ .bud = 1, .glow = 1 - whole }, &sh);
+    for (int i = 0; i < l.dots; i++) l.dot[i].k *= bounce(part(u, .01 * i, .1 + .01 * i));
+    marks(&l);
+}
+
+/* 20. the lock: the walls turn, click after click, until the way out is open */
+static double lock_turn(double r, double u) {              /* how far a wall at this distance from the middle still has to turn */
+    static const double AMOUNT[5] = { 2.4, -1.7, 2.0, -1.3, .9 };
+    double left = 1 - (smooth(part(u, .08, .29)) + smooth(part(u, .33, .53)) + smooth(part(u, .57, .76))) / 3;
+    return AMOUNT[CLAMP((int)((r - 110) / 120), 0, 4)] * left;
+}
+static Pt turned(double x, double y, double a) { double c = cos(a), q = sin(a), dx = x - LMX, dy = y - LMY; return (Pt){ (float)(LMX + dx * c - dy * q), (float)(LMY + dx * q + dy * c) }; }
+static void lock(double u, double t) {
+    static const double CLICK[3] = { .285, .525, .755 };
+    const Path *way = &X.list[intro_header.walls];
+    double s = R.s, in = part(u, 0, .12), born = in * (1 - part(u, 1.04, 1.14)), beat = 0;
+    for (int i = 0; i < 3; i++) if (u > CLICK[i]) beat = MAX(beat, 1 - part(u, CLICK[i], CLICK[i] + .16));
+    glow(lx(LMX), ly(LMY), 330 * s * (1 + .5 * beat), BLUE, born * (.7 + .3 * beat));
+    nucleus(lx(LMX), ly(LMY), 9.5 * s * (1 + .1 * beat), born, -.7 + lock_turn(130, u));
+    for (int i = 0; i < 3; i++) {
+        double e = part(u, CLICK[i], CLICK[i] + .24);
+        if (e > 0 && e < 1) for (int k = 0; k < 4; k++) circle(lx(LMX), ly(LMY), mix(110, RM, slow_end(e)) * s, (5 + 16 * k) * s, i == 2 ? hex(0xffd27a) : hex(0x5aa0ff), .13 * (1 - e));
+    }
+    Logo l = maze_logo(u);
+    double beam = smooth(part(u, .74, .98)), bud = part(u, .85, 1.02);
+    Shape sh = shape(swell(bud));
+    l.bud = u > .85;
+    if (u < .76) {                                         /* the walls on their way */
+        int first = R.seg.n;
+        for (int w = 0; w < intro_header.walls; w++) {
+            const Path *p = &X.list[w];
+            double r = 0;
+            for (int i = 0; i < p->n; i++) r += hypot(p->p[i].x - LMX, p->p[i].y - LMY) / p->n;
+            double a = lock_turn(r, u);
+            for (int i = 0; i + 1 < p->n; i++) { Pt e = turned(p->p[i].x, p->p[i].y, a), f = turned(p->p[i + 1].x, p->p[i + 1].y, a); seg(lx(e.x), ly(e.y), lx(f.x), ly(f.y), 1, 0); }
+        }
+        soften();
+        Op o = lines_from(first, NEON, true);
+        static const float W[3] = { 26, 11, 3.5f }, A[3] = { .10f, .22f, .95f };
+        for (int k = 0; k < 3; k++) { o.half[k] = (float)(W[k] * s); o.alpha[k] = (float)(A[k] * in); }
+        lines_add(o);
+        logo(&(Logo){ .mother = 1, .glow = in }, &sh);
+    } else logo(&(Logo){ .mother = 1, .bud = l.bud, .maze = 1, .fill = l.fill, .glow = 1 }, &sh);
+    if (beam > 0) {                                        /* the way out lights up */
+        double fade = 1 - part(u, 1.0, 1.12);
+        comet(way, 0, beam, 30, hex(0xffb43c), .20 * fade);
+        comet(way, 0, beam, 11, hex(0xffd27a), .85 * fade);
+        Pt p = round_along(way, beam);
+        glow(lx(p.x), ly(p.y), 170 * s, GOLD, fade * (1 - part(u, .96, 1.04)));
+    }
+    for (int i = 0; i < 5; i++) {
+        Pt d = turned(ROUTE_DOT[i].x, ROUTE_DOT[i].y, lock_turn(hypot(ROUTE_DOT[i].x - LMX, ROUTE_DOT[i].y - LMY), u));
+        l.dot[l.dots++] = (Dot){ d.x, d.y, bounce(part(u, .03 * i, .14 + .03 * i)) };
+        double a = lock_turn(hypot(EATER[i][0] - LMX, EATER[i][1] - LMY), u);
+        Pt e = turned(EATER[i][0], EATER[i][1], a);
+        l.eater[l.eaters++] = (Eater){ e.x, e.y, EATER[i][2] * TAU / 360 + a, bounce(part(u, .02 + .03 * i, .16 + .03 * i)), chew(t * 1.4, i) };
+    }
+    bud_dots(&l, u, .955);
+    red_glow(&l);
+    marks(&l);
 }
 
 /* ================================================================================================= playing it */
@@ -1841,13 +2090,13 @@ void intro_render(int kind, double x, u32 *pixels, int w, int h, double scale) {
     R.w = w; R.h = h; R.out = pixels; R.dpr = scale;
     R.s = MIN(w * .84 / 1922, h * .66 / 1470);
     R.ox = w / 2.0 - 983 * R.s; R.oy = h * .435 - 755 * R.s;
-    R.op.n = R.seg.n = R.mixed.n = 0; R.texels = 0;
+    R.op.n = R.seg.n = R.mixed.n = 0; R.texels = 0; R.softened = false;
     x = MAX(x, 0);
     double seconds = x, t = curve(PACE[kind < INTRO_COLONY ? kind : INTRO_COLONY], x);
     if (kind >= INTRO_COLONY) { x = t; t = x * 2.785; }
     name_at = part(seconds, FINISHED - .85, FINISHED - .05);
     R.light = (float)part(seconds, 0, .12);
-    if (kind >= INTRO_SEGMENTATION) make_more();
+    if (kind >= INTRO_COLONY) make_more();
     switch (kind) {
     case INTRO_DIVE: dive(t); break;
     case INTRO_FISH: fish(t); break;
@@ -1865,7 +2114,10 @@ void intro_render(int kind, double x, u32 *pixels, int w, int h, double scale) {
     case INTRO_HUNT: hunt(x, t); word(); break;
     case INTRO_CATCH: fishing(x, t); word(); break;
     case INTRO_SCHOOL: school(x, t); word(); break;
-    default: fireworks(x, t); word(); break;
+    case INTRO_FIREWORKS: fireworks(x, t); word(); break;
+    case INTRO_CHASE: chase(x, t); word(); break;
+    case INTRO_LANTERN: lantern(x, t); word(); break;
+    default: lock(x, t); word(); break;
     }
     if (R.texels > R.texel_cap) { mem_free(R.texel); R.texel_cap = R.texels + R.texels / 2; R.texel = NEW_RAW(V4, R.texel_cap); }
     parallel_for(R.mixed.n, mix_job, NULL);
