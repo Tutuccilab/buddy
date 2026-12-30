@@ -217,6 +217,7 @@ static struct {
     struct { Mixed *v; int n, cap; } mixed;
     V4 *texel; size_t texels, texel_cap;
     u32 *out;
+    float light;                                           /* the first frames come up from the dark */
     double s, ox, oy, dpr;                                 /* the logo's units to pixels; the smallest spots grow with dpr */
 } R;
 enum { BAND = 32, STEPS = 512, SIZES = 12 };
@@ -403,6 +404,7 @@ static void band_job(void *ctx, int band) {
             }
         }
     }
+    if (R.light < 1) for (int i = 0; i < R.w * (y1 - y0); i++) s->light[i] = ground + (vmin1(s->light[i]) - ground) * v4(R.light);
     /* to 8 bits, with a little noise so that faint glows show no steps */
     for (int y = y0; y < y1; y++) {
         const V4 *row = s->light + (y - y0) * R.w;
@@ -604,9 +606,11 @@ static void logo(const Logo *l, const Shape *sh) {
 /* "buddy", drawn with one line width; its bowls are little cells */
 static double pen_x, pen_y;
 static bool pen_down;
+static double name_at;                                      /* how far the name is, 0..1: set for every frame */
 static void pen(double x, double y) { if (pen_down) seg(pen_x, pen_y, x, y, 1, 0); pen_x = x; pen_y = y; pen_down = true; }
 static void pen_arc(double x, double y, double r, double a, double b) { for (int i = 0; i <= 40; i++) { double e = mix(a, b, i / 40.0); pen(x + r * cos(e), y + r * sin(e)); } }
-static void word(double k) {
+static void word(void) {
+    double k = name_at;
     if (k <= 0) return;
     static const char text[] = "buddy";
     double r = MIN(R.w * .046, R.h * .042), top = ly(1490), y = MIN(R.h - r * 2.6, top + (R.h - top) * .43), gap = r * .82, x = R.w / 2.0 - (10 * r + 4 * gap) / 2 + r;
@@ -694,7 +698,7 @@ static void dive(double t) {
         eaters_home(&l, part(t, 4.4, 4.95), t);
         logo(&l, &sh);
     }
-    word(part(t, 4.55, 5.35));
+    word();
 }
 
 /* ================================================================================================= 2. FISH */
@@ -748,7 +752,7 @@ static void fish(double t) {
         eaters_home(&l, part(t, 5.05, 5.6), t);
         logo(&l, &sh);
     }
-    word(part(t, 5.2, 6.05));
+    word();
 }
 
 /* ================================================================================================= 3. the escape */
@@ -815,12 +819,33 @@ static void escape(double t) {
     for (int i = 0; i < top.dots; i++) glow(lx(top.dot[i].x), ly(top.dot[i].y), 95 * s * top.dot[i].k, RED, .75 * (1 - l.fill));
     marks(&top);
     R.s = s0; R.ox = ox0; R.oy = oy0;
-    word(part(t, 5.2, 6.05));
+    word();
 }
 
 /* ================================================================================================= playing it */
-double intro_length(int kind) { static const double T[INTRO_KINDS] = { 5.4, 6.2, 6.6 }; return T[kind]; }
-void intro_render(int kind, double t, u32 *pixels, int w, int h, double scale) {
+/* The films above were made at their own pace, of 5 to 7 seconds. They are shown in under two: each row says which moment of the
+   film comes at which moment on the screen. The slow openings are left out, the parts worth seeing get the most time. */
+enum { KEYS = 5 };
+static const double PACE[INTRO_KINDS][KEYS][2] = {
+    { { 0, 1.0 }, { .28, 1.6 }, { .85, 3.45 }, { 1.08, 4.15 }, { 1.58, 5.4 } },
+    { { 0, 1.42 }, { .25, 2.0 }, { .66, 2.65 }, { .95, 3.98 }, { 1.58, 5.75 } },
+    { { 0, 1.75 }, { .5, 3.1 }, { .82, 4.0 }, { 1.05, 4.65 }, { 1.58, 5.7 } },
+};
+static const double FINISHED = 1.58, FADE_AT = 1.8, FADE = .2, SKIP = .15;         /* the logo is complete; the program appears */
+static double film_time(int kind, double x) {              /* a smooth curve through the row that never runs back (Fritsch-Carlson) */
+    const double (*k)[2] = PACE[kind];
+    if (x >= k[KEYS - 1][0]) return k[KEYS - 1][1] + x - k[KEYS - 1][0];
+    double d[KEYS - 1], m[KEYS];
+    for (int i = 0; i < KEYS - 1; i++) d[i] = (k[i + 1][1] - k[i][1]) / (k[i + 1][0] - k[i][0]);
+    m[0] = d[0]; m[KEYS - 1] = d[KEYS - 2];
+    for (int i = 1; i < KEYS - 1; i++) m[i] = 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]);
+    int i = 0;
+    while (x > k[i + 1][0]) i++;
+    double h = k[i + 1][0] - k[i][0], u = (x - k[i][0]) / h, v = 1 - u;
+    return k[i][1] * (1 + 2 * u) * v * v + m[i] * h * u * v * v + k[i + 1][1] * u * u * (3 - 2 * u) - m[i + 1] * h * u * u * v;
+}
+double intro_length(void) { return FADE_AT + FADE; }
+void intro_render(int kind, double x, u32 *pixels, int w, int h, double scale) {
     unpack();
     make_glows();
     if (!scratch_lock) scratch_lock = mutex_new();
@@ -828,13 +853,15 @@ void intro_render(int kind, double t, u32 *pixels, int w, int h, double scale) {
     R.s = MIN(w * .84 / 1922, h * .66 / 1470);
     R.ox = w / 2.0 - 983 * R.s; R.oy = h * .435 - 755 * R.s;
     R.op.n = R.seg.n = R.mixed.n = 0; R.texels = 0;
+    double t = film_time(kind, MAX(x, 0));
+    name_at = part(x, FINISHED - .62, FINISHED - .02);
+    R.light = (float)part(x, 0, .12);
     if (kind == INTRO_DIVE) dive(t); else if (kind == INTRO_FISH) fish(t); else escape(t);
     if (R.texels > R.texel_cap) { mem_free(R.texel); R.texel_cap = R.texels + R.texels / 2; R.texel = NEW_RAW(V4, R.texel_cap); }
     parallel_for(R.mixed.n, mix_job, NULL);
     parallel_for((h + BAND - 1) / BAND, band_job, NULL);
 }
 
-enum { FADE_MS = 450, SKIP_MS = 180, REST_MS = 700 };      /* the finished logo stays for a moment, then the program shows */
 static struct { bool on; int kind; double start, fade, fade_time; u32 *last; size_t cap; } play;
 void intro_start(int kind) {
     Guard g;
@@ -846,17 +873,17 @@ void intro_stop(void) {
     mem_free(play.last); play.last = NULL; play.cap = 0;
 }
 bool intro_active(void) { return play.on; }
-static double fade_start(void) { return play.fade >= 0 ? play.fade : play.start + intro_length(play.kind) + REST_MS / 1000.0; }
+static double fade_start(void) { return play.fade >= 0 ? play.fade : play.start + FADE_AT; }
 bool intro_covers(void) { return play.on && (play.start < 0 || now() < fade_start()); }
 void intro_skip(void) {
     if (!play.on) return;
     if (play.start < 0) { intro_stop(); return; }
-    if (intro_covers()) { play.fade = now(); play.fade_time = SKIP_MS / 1000.0; }
+    if (intro_covers()) { play.fade = now(); play.fade_time = SKIP; }
 }
 void intro_draw(u32 *pixels, int w, int h, double scale) {
     if (!play.on) return;
     double t = now();
-    if (play.start < 0) { play.start = t; play.fade_time = FADE_MS / 1000.0; }
+    if (play.start < 0) { play.start = t; play.fade_time = FADE; }
     double gone = part(t, fade_start(), fade_start() + play.fade_time);
     if (gone >= 1) { intro_stop(); return; }
     Guard g;

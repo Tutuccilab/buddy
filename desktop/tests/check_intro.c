@@ -1,7 +1,7 @@
 /* check_intro.c - draws frames of the start-up animation without a window, and measures how long they take.
    gcc -std=gnu11 -O2 -o check_intro tests/check_intro.c src/intro.c src/intro_data.c src/base.c src/deflate.c -lm -lpthread
-   ./check_intro dive 1200 750 out 0.8 1.2 2.0      writes out_0.80.ppm, ...
-   ./check_intro all 2560 1440                      only times every film, 20 frames for each second */
+   ./check_intro dive 1200 750 out 0.3 0.8 1.5      writes out_0.30.ppm, ...
+   ./check_intro all 2560 1440                      only times every film, 50 frames for each second */
 #include <stdio.h>
 #include <stdlib.h>
 #include "../src/intro.h"
@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
         if (!str_eq(argv[1], "all") && !str_eq(argv[1], intro_names[k])) continue;
         if (argc <= 5) {
             double worst = 0, at = 0, sum = 0; int n = 0;
-            for (double t = 0; t < intro_length(k); t += .05, n++) {
+            for (double t = 0; t < intro_length(); t += .02, n++) {
                 double a = now();
                 intro_render(k, t, p, w, h, 1);
                 a = now() - a; sum += a;
