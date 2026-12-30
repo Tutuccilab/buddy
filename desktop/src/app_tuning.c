@@ -3,7 +3,9 @@
    values that worked can be written to the config file. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include "app.h"
+#include "stage.h"
 #include "imgproc.h"
 
 typedef struct {
@@ -11,6 +13,8 @@ typedef struct {
     double threshold, scale[3], radius[3];      /* what the spots of a channel were detected with */
     const void *log;                            /* the LoG image that `above` was made from */
     u32 *above;                                 /* above[t]: how many spots there are above threshold t (COUNT_FROM..65535) */
+    Peak *peak; int peaks;                      /* those spots, the brightest first */
+    Peak *glint; int candidates; double cut;    /* idem of Glint: all candidates with their score, and the cut it set */
 } Meta;
 static struct {
     char vsi[2048], dic[2048], status[900];
@@ -56,7 +60,7 @@ static Meta *meta_of(const char *channel) {
 typedef struct { int a, b; u16 v; } Join;
 enum { COUNT_FROM = 4 };                                    /* below this there is only noise: millions of maxima, no use counting them */
 static int root_of(int *up, int i) { while (up[i] != i) { up[i] = up[up[i]]; i = up[i]; } return i; }
-static u32 *counts_above(Arr log, Arr maxima) {
+static u32 *counts_above(Arr log, Arr maxima, Peak **peak, int *peaks) {
     if (log.type != U16 || maxima.type != U8) return NULL;
     struct { size_t *v; int n, cap; } at = {0};
     const u16 *v = log.p;
@@ -91,17 +95,47 @@ static u32 *counts_above(Arr log, Arr maxima) {
         int a = root_of(up, q->a), b = root_of(up, q->b);
         if (a != b) { up[a] = b; above[q->v - 1]--; }
     }
+    /* the spots themselves, the brightest first */
+    int m_roots = 0;
+    memset(place, 0, sizeof(int) * 65537);
+    for (int i = 0; i < at.n; i++) if (up[i] == i) { place[65535 - v[at.v[i]] + 1]++; m_roots++; }
+    for (int i = 0; i < 65536; i++) place[i + 1] += place[i];
+    Peak *list = NEW_RAW(Peak, m_roots + 1);
+    for (int i = 0; i < at.n; i++) if (up[i] == i) {
+        size_t p = at.v[i];
+        list[place[65535 - v[p]]++] = (Peak){ (float)(p / plane), (float)(p % plane / w), (float)(p % w), v[p] };
+    }
+    *peak = list; *peaks = m_roots;
     for (int t = 65535; t > 0; t--) above[t - 1] += above[t];   /* the sums are never negative: a join comes after both its ends */
     mem_free(place); mem_free(order); mem_free(up); mem_free(join.v); mem_free(at.v);
     return above;
 }
-static void live_count(Rect *col, const char *channel, double threshold, const double *scale, const double *radius) {
+static Color channel_color(const char *channel) {
+    Layer *image = viewer_find(A.viewer, channel);
+    return viewer_marker_color(image && image->kind == LAYER_IMAGE ? image->cmap : viewer_colormap("cyan"), true);
+}
+static void live_count(Rect *col, const char *channel, double threshold, double hi, const double *scale, const double *radius) {
     Meta *m = meta_of(channel);
     char *name = str_fmt("%s LoG filtered", channel);
     Layer *lg = viewer_find(A.viewer, name);
     mem_free(name);
     if (!m->above || !lg || lg->data.p != m->log) return;
     if (scale && (scale[0] != m->scale[0] || scale[1] != m->scale[1] || radius[0] != m->radius[0] || radius[1] != m->radius[1])) return;     /* another filter: Run first */
+    /* below the slider, on its scale: how many spots there are of every height */
+    enum { BINS = 50 };
+    double count[BINS];
+    int step = (int)(hi / BINS);
+    for (int i = 0; i < BINS; i++) {
+        int from = i * step, to = from + step;                  /* values from..to-1 */
+        count[i] = to <= COUNT_FROM + 1 ? 0 : (double)m->above[MAX(from - 1, COUNT_FROM)] - m->above[to - 1];
+    }
+    double way = threshold;
+    bool moves = stage_level(channel, &way);
+    Rect box = cut_top(col, S(52));
+    cut_left(&box, S(128)); cut_right(&box, S(108));
+    stage_histogram(box, "peaks", count, BINS, 0, hi, moves ? MIN(way, hi) : threshold, channel_color(channel), "spots with a LoG value of");
+    if (!moves && threshold >= COUNT_FROM && threshold != m->threshold) stage_try(m->peak, m->peaks, m->threshold, threshold, channel_color(channel));
+    cut_top(col, S(4));
     Rect row = cut_top(col, S(30));
     cut_left(&row, S(128));
     char t[32] = "many";
@@ -111,6 +145,16 @@ static void live_count(Rect *col, const char *channel, double threshold, const d
     int w = text_width(t, FONT_BIG);
     draw_text_in(cut_left(&row, w + S(8)), t, FONT_BIG, T.text, ALIGN_LEFT);
     draw_text_in(rect(row.x, row.y + S(2), row.w, row.h), "spots above this threshold", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
+    if (threshold >= COUNT_FROM && threshold != m->threshold) {      /* what the dots in the image are */
+        int d = (int)m->above[(int)CLAMP(threshold, 0, 65535)] - (int)m->above[(int)CLAMP(m->threshold, 0, 65535)];
+        Rect why = cut_top(col, S(20));
+        cut_left(&why, S(128));
+        char w2[120];
+        snprintf(w2, sizeof w2, d < 0 ? "%d fewer than at %g (red in the image)" : "%d more than at %g (white in the image)", abs(d), m->threshold);
+        draw_disc(why.x + S(5), why.y + why.h / 2.0, 3.5 * ui_scale, d < 0 ? 0xffff3b30 : 0xffffffff);
+        cut_left(&why, S(16));
+        draw_text_in(why, w2, FONT_SMALL, T.text_dim, ALIGN_LEFT);
+    }
     cut_top(col, S(4));
 }
 static void list_layers(LayerKind kind) {
@@ -212,6 +256,8 @@ static void read_done(void *ctx, const char *error) {
     if (top) { top->visible = true; viewer_select(A.viewer, top); }
     A.viewer->fit = true;
     viewer_changed(A.viewer);
+    stage_end();
+    for (int i = 0; i < N.metas; i++) { mem_free(N.meta[i].above); mem_free(N.meta[i].peak); mem_free(N.meta[i].glint); }
     N.metas = 0;
     set_status(false, "%d channel(s) read from %s. Only the first channel is shown: tick the others in the layer list.", j->channels, path_name(j->vsi));
     plat_title("spot tuning - buddy");
@@ -287,6 +333,11 @@ static void filter_work(void *ctx) {
     Layer *l = viewer_add_image(j->nv, name, out, viewer_colormaps[j->cmap]);
     snprintf(l->channel, sizeof l->channel, "%s", j->channel);
     snprintf(l->group, sizeof l->group, "filtered");
+    double limits[2], full[2];
+    if (app_auto_contrast(l->data, "filtered", NULL, limits, full)) {
+        l->range_lo = full[0]; l->range_hi = full[1];
+        l->lo = l->auto_lo = limits[0]; l->hi = l->auto_hi = limits[1];
+    }
     projections_of(j->nv);
     mem_free(name);
 }
@@ -297,6 +348,9 @@ static void filter_done(void *ctx, const char *error) {
     drop_layer(name);
     viewer_add_from(A.viewer, j->nv);
     viewer_select(A.viewer, viewer_find(A.viewer, name));
+    Layer *raw = viewer_find(A.viewer, j->name);               /* it would lie over the result; its box in the list brings it back */
+    if (raw && str_eq(raw->group, "raw")) raw->visible = false;
+    viewer_wipe();
     set_status(false, "%s made (sigma %g, %g, %g).", name, j->sigma[0], j->sigma[1], j->sigma[2]);
     mem_free(name);
     free(j);
@@ -331,16 +385,17 @@ static void filter_tab(Rect *col) {
 }
 
 /* ---- Detect ---- */
-typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; Viewer *nv; } DetectJob;
+typedef struct { Arr in; EngineDetect out; Table spots; double threshold, scale[3], radius[3]; char channel[48]; int cmap; u32 *above; Peak *peak; int peaks; EngineLook *look; Viewer *nv; } DetectJob;
 static void detect_work(void *ctx) {
     DetectJob *j = ctx;
-    j->out = engine_detect(j->in, j->scale, j->radius);
+    j->out = engine_detect(j->in, j->scale, j->radius, j->look);
     j->spots = engine_threshold(j->out.log, j->out.maxima, j->threshold);
-    j->above = counts_above(j->out.log, j->out.maxima);
+    j->above = counts_above(j->out.log, j->out.maxima, &j->peak, &j->peaks);
     /* the LoG image and the local maxima are kept (hidden), so that Threshold need not compute them again */
     char *log_name = str_fmt("%s LoG filtered", j->channel), *max_name = str_fmt("%s local maxima", j->channel);
     j->nv = viewer_new();
     Layer *l = viewer_add_image(j->nv, log_name, j->out.log, viewer_colormaps[j->cmap]);
+    l->proj = j->out.log_projection;
     snprintf(l->channel, sizeof l->channel, "%s", j->channel);
     l->visible = false;
     l = viewer_add_labels(j->nv, max_name, j->out.maxima, COLORS_RANDOM);
@@ -351,7 +406,8 @@ static void detect_work(void *ctx) {
 }
 static void detect_done(void *ctx, const char *error) {
     DetectJob *j = ctx;
-    if (error) { set_status(true, "%.800s", error); app_error("Spot detection", error); free(j); return; }
+    engine_look_release(j->look);
+    if (error) { stage_end(); set_status(true, "%.800s", error); app_error("Spot detection", error); free(j); return; }
     Viewer *v = A.viewer;
     char *log_name = str_fmt("%s LoG filtered", j->channel), *max_name = str_fmt("%s local maxima", j->channel);
     char *name = str_fmt("%s spots detected thr=%g", j->channel, j->threshold);
@@ -367,6 +423,9 @@ static void detect_done(void *ctx, const char *error) {
     Meta *m = meta_of(j->channel);
     m->threshold = j->threshold;
     mem_free(m->above);
+    mem_free(m->peak);
+    m->peak = j->peak; m->peaks = j->peaks;
+    stage_result(m->peak, m->peaks, j->threshold);
     m->above = j->above; m->log = j->out.log.p;
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
@@ -378,17 +437,29 @@ static void detect_done(void *ctx, const char *error) {
     free(j);
 }
 /* Glint: the network sees the raw stack of the channel and those of the other spot channels */
-typedef struct { Arr in[8]; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; } GlintJob;
-static void glint_work(void *ctx) { GlintJob *j = ctx; j->out = engine_glint(j->in, j->n, j->target, NULL); }
+typedef struct { Arr in[8]; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; EngineLook *look; Peak *peak; } GlintJob;
+static int by_score(const void *a, const void *b) { float x = ((const Peak *)a)->v, y = ((const Peak *)b)->v; return (x < y) - (x > y); }
+static void glint_work(void *ctx) {
+    GlintJob *j = ctx;
+    j->out = engine_glint(j->in, j->n, j->target, NULL, j->look);
+    j->peak = NEW(Peak, j->out.candidates + 1);
+    for (int i = 0; i < j->out.candidates; i++) { const EngineCandidate *c = &j->out.all[i]; j->peak[i] = (Peak){ c->z, c->y, c->x, c->score }; }
+    qsort(j->peak, (size_t)j->out.candidates, sizeof *j->peak, by_score);
+    mem_free(j->out.all);
+}
 static void glint_done(void *ctx, const char *error) {
     GlintJob *j = ctx;
-    if (error) { set_status(true, "%.800s", error); app_error("Glint", error); free(j); return; }
+    engine_look_release(j->look);
+    if (error) { stage_end(); set_status(true, "%.800s", error); app_error("Glint", error); free(j); return; }
     Viewer *v = A.viewer;
     char *name = str_fmt("%s spots detected (Glint)", j->channel), *prefix = str_fmt("%s spots detected thr=", j->channel);
     for (int i = v->layers.n - 1; i >= 0; i--) if (str_starts(v->layers.v[i]->name, prefix)) viewer_remove(v, v->layers.v[i]);   /* of the threshold */
     spots_layer(name, j->channel, j->out.spots, SYM_DISC, 10);
     Meta *m = meta_of(j->channel);
     m->threshold = j->out.cut;
+    mem_free(m->glint);
+    m->glint = j->peak; m->candidates = j->out.candidates; m->cut = j->out.cut;
+    stage_result(m->glint, m->candidates, m->cut);
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
     if (j->out.no_valley) set_status(true, "Glint found no clear gap between spots and background in %s, so it kept almost nothing (%d spots). Look at this channel by eye.", j->channel, j->out.spots.n);
@@ -419,9 +490,26 @@ static void detect_glint(Rect *col, Layer *l) {
         j->radius[0] = N.radius_z; j->radius[1] = j->radius[2] = N.radius_yx;
         if (str_eq(j->channel, "DAPI")) { set_status(true, "DAPI is not a spot channel: choose a FISH channel."); free(j); }
         else if (!glint_inputs(j, j->channel)) { set_status(true, "Glint needs the raw z-stacks of the spot channels: read the image again (Read image tab) and do not remove its channels."); free(j); }
-        else app_job("Glint is looking for spots\xe2\x80\xa6", glint_work, glint_done, j);
+        else {
+            j->look = stage_start(true, j->channel, channel_color(j->channel), j->in[0].h, j->in[0].w);
+            app_job("Glint is looking for spots\xe2\x80\xa6", glint_work, glint_done, j);
+        }
     }
     cut_top(col, GAP);
+    Meta *m = l ? meta_of(channel_of(l)) : NULL;
+    if (m && m->glint) {                                        /* how it came to its cut */
+        double count[20] = {0}, way = m->cut;
+        for (int i = 0; i < m->candidates; i++) count[MIN((int)((double)m->glint[i].v * 20), 19)]++;
+        stage_level(channel_of(l), &way);
+        stage_histogram(cut_top(col, S(64)), "scores", count, 20, 0, 1, way, channel_color(channel_of(l)), "candidates with a score of");
+        cut_top(col, S(4));
+        char t[200];
+        snprintf(t, sizeof t, "%d of %d candidates kept: Glint put its cut (the white line) at %.3f, in the valley between background and spots.",
+                 stage_count(m->glint, m->candidates, m->cut), m->candidates, m->cut);
+        if (m->cut == 0.8) snprintf(t, sizeof t, "No valley between background and spots: the cut stays at 0.8 and keeps almost nothing.");
+        app_note(col, t, false);
+        cut_top(col, GAP);
+    }
     row = cut_top(col, ROW);
     if (ui_button(row, "Use Glint in the pipeline (write to the config)", !busy() ? 0 : UI_DISABLED)) write_config("detector", "spots", "detector", json_str("network"));
     cut_top(col, GAP);
@@ -444,7 +532,7 @@ static void detect_tab(Rect *col) {
     if (N.detector == 1) { detect_glint(col, l); return; }
     slider_row(col, "threshold", "Spots are the local maxima of the LoG-filtered image above this value", &N.threshold, 0, 200, 1, 0);
     double scale[2] = { N.scale_z, N.scale_yx }, radius[2] = { N.radius_z, N.radius_yx };
-    if (l) live_count(col, channel_of(l), N.threshold, scale, radius);
+    if (l) live_count(col, channel_of(l), N.threshold, 200, scale, radius);
     slider_row(col, "scale z", "Size of a voxel along z in nm", &N.scale_z, 0, 2000, 5, 1);
     slider_row(col, "scale yx", "Size of a pixel in nm", &N.scale_yx, 0, 2000, 5, 1);
     slider_row(col, "spot radius z", "Expected radius of a spot along z in nm", &N.radius_z, 0, 2000, 10, 1);
@@ -458,6 +546,7 @@ static void detect_tab(Rect *col) {
             j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
             j->radius[0] = N.radius_z; j->radius[1] = j->radius[2] = N.radius_yx;
             snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
+            j->look = stage_start(false, j->channel, channel_color(j->channel), j->in.h, j->in.w);
             app_job("Detecting spots\xe2\x80\xa6", detect_work, detect_done, j);
         }
     }
@@ -496,7 +585,7 @@ static void threshold_done(void *ctx, const char *error) {
 static void threshold_tab(Rect *col) {
     Layer *l = layer_row(col, "spots layer", LAYER_POINTS, &N.points);
     slider_row(col, "threshold", "Keep the local maxima of the LoG-filtered image above this value", &N.threshold2, 0, 2000, 1, 0);
-    if (l) live_count(col, channel_of(l), N.threshold2, NULL, NULL);
+    if (l) live_count(col, channel_of(l), N.threshold2, 2000, NULL, NULL);
     Rect row = cut_top(col, ROW);
     if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
         const char *channel = channel_of(l);

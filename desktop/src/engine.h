@@ -100,14 +100,27 @@ typedef struct { Arr dic; EngineChannel *channel; int n; } EngineRead;
 EngineRead engine_read_image(const char *cfg_file, const char *image_file, const char *dic_file);   /* the channels of the config, in its order */
 void engine_read_free(EngineRead *r);
 Arr engine_filter(Arr stack, const double sigma[3]);                                /* background removed; same type and size */
-typedef struct { Arr log, maxima; } EngineDetect;                                   /* LoG-filtered stack (type of the input), local maxima (U8, 0 / 1) */
-EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double radius_nm[3]);
+/* What a detection has worked out so far, for the window to draw while it goes on. A thread of its own copies it from the
+   arrays the detection has in memory anyway; the detection never waits for that and its results do not depend on it. */
+enum { LOOK_BLOCK = 32 };
+typedef struct {
+    int h, w;
+    u8 *pic; int pic_ready;        /* maximum projection, 0..255, of what Glint reads (background removed, brightness made even) or of the LoG image */
+    int bh, bw;                    /* Glint: the image in blocks of LOOK_BLOCK pixels */
+    u8 *answer, *done;             /* h x w: the highest score of the network over all planes, 0..255; per block: it is there */
+    int refs;
+} EngineLook;
+EngineLook *engine_look_new(int h, int w, bool glint);
+void engine_look_release(EngineLook *k);                                            /* the window has its own hold on it, and so has the detection */
+typedef struct { Arr log, maxima, log_projection; } EngineDetect;                                   /* LoG-filtered stack (type of the input), local maxima (U8, 0 / 1) */
+EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double radius_nm[3], EngineLook *look);
 Table engine_threshold(Arr log, Arr maxima, double threshold);                      /* spots: z, y, x, LoG value (quick) */
 /* Glint on the stacks of all spot channels of one image (same size); the spots of stacks[target]: z, y, x. The cut is
    set by all candidates of the image (the pipeline uses those inside the cells). network_file NULL or "": the one in
    the models folder. On the graphics card when there is one. */
-typedef struct { Table spots; double cut; bool no_valley, on_card; int candidates; } EngineGlint;
-EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file);
+typedef struct { float z, y, x, score; } EngineCandidate;
+typedef struct { Table spots; double cut; bool no_valley, on_card; int candidates; EngineCandidate *all; } EngineGlint;     /* all: every candidate, also below the cut */
+EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file, EngineLook *look);
 /* the folders with the model files besides "models" next to the program (see find_weights in pipeline.c) */
 void engine_models_folders(const char *chosen, const char *worked);
 const char *engine_models_found_in(void);

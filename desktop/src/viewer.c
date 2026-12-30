@@ -970,7 +970,8 @@ static int line_under(const Viewer *v, int mx, int my, int *part) {
 static bool can_remove(const Viewer *v, const Layer *l) { return l && !(l->kind == LAYER_LABELS && l->editable) && l != v->lines; }
 /* When layers are shown, hidden or opened, the picture before goes over into the new one. The buffer of the window
    still holds the last frame when the canvas is drawn, so nothing has to be kept while nothing changes. */
-static struct { u32 *px; Rect r; int cap; double since, zoom, ox, oy; u32 shown; bool drawn; } G;
+static struct { u32 *px; Rect r; int cap; double since, zoom, ox, oy; u32 shown; bool drawn, wipe, wiping; } G;
+void viewer_wipe(void) { G.wipe = ui_motion; }
 static u32 what_is_shown(const Viewer *v) {
     u32 k = 2166136261u;
     for (int i = 0; i < v->layers.n; i++) {
@@ -983,20 +984,26 @@ static void ghost_catch(Viewer *v, Rect r) {
     u32 shown = what_is_shown(v);
     int pw;
     const u32 *px = ui_pixels(&pw);
-    if (shown != G.shown && G.drawn && ui_motion && r.w == G.r.w && r.h == G.r.h && r.x == G.r.x && r.y == G.r.y && r.w > 0 && r.h > 0) {
+    if (shown != G.shown && G.drawn && ui_motion && !viewer_no_fade && r.w == G.r.w && r.h == G.r.h && r.x == G.r.x && r.y == G.r.y && r.w > 0 && r.h > 0) {
         if (G.cap < r.w * r.h) { mem_free(G.px); G.cap = r.w * r.h; G.px = NEW_RAW(u32, G.cap); }
         for (int y = 0; y < r.h; y++) memcpy(G.px + (size_t)y * (size_t)r.w, px + (size_t)(r.y + y) * (size_t)pw + r.x, sizeof(u32) * (size_t)r.w);
-        G.since = ui_time();
+        G.since = ui_time(); G.wiping = G.wipe; G.wipe = false;
     } else if (shown != G.shown || r.w != G.r.w || r.h != G.r.h || r.x != G.r.x) G.since = 0;
     G.shown = shown; G.r = r; G.drawn = true;
 }
 static void ghost_draw(const Viewer *v) {
-    double t = ui_since(G.since, 0.2);
+    double t = ui_since(G.since, G.wiping ? 0.8 : 0.2);
     /* a view that moves in the meantime would leave the ghost behind: it goes at once */
     if (G.since == ui_time()) { G.zoom = v->zoom; G.ox = v->ox; G.oy = v->oy; }
     if (t >= 1 || (v->w > 0 && (v->zoom != G.zoom || v->ox != G.ox || v->oy != G.oy))) { G.since = 0; return; }
     int pw;
     u32 *px = ui_pixels(&pw);
+    if (G.wiping) {                                         /* the new picture comes in behind a line of light */
+        int at = (int)(ui_smooth(t) * G.r.w);
+        for (int y = 0; y < G.r.h; y++) memcpy(px + (size_t)(G.r.y + y) * (size_t)pw + G.r.x + at, G.px + (size_t)y * (size_t)G.r.w + at, sizeof(u32) * (size_t)(G.r.w - at));
+        for (int k = 0; k < S(26); k++) if (at - k >= 0 && at - k < G.r.w) { double f = 1 - (double)k / S(26); draw_rect(rect(G.r.x + at - k, G.r.y, 1, G.r.h), color_alpha(0xffcfe6ff, 0.55 * f * f)); }
+        return;
+    }
     u32 a = (u32)(256 * (1 - ui_smooth(t))), b = 256 - a;
     for (int y = 0; y < G.r.h; y++) {
         u32 *p = px + (size_t)(G.r.y + y) * (size_t)pw + G.r.x;
@@ -1006,6 +1013,8 @@ static void ghost_draw(const Viewer *v) {
     }
 }
 bool (*viewer_empty)(Rect r);
+void (*viewer_over)(Viewer *v, Rect r);
+bool viewer_no_fade;
 void viewer_canvas(Viewer *v, Rect r) {
     ghost_catch(v, r);
     if (v->doomed) {
@@ -1154,6 +1163,7 @@ void viewer_canvas(Viewer *v, Rect r) {
         ui_tooltip(mr, "Buttons, lists and zooming glide, and results appear one after the other. Off: everything is there at once.");
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
+    if (viewer_over && v->w > 0) { clip_push(r); viewer_over(v, r); clip_pop(); }
     cells_canvas(v, r, hover && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
     ghost_draw(v);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);

@@ -103,14 +103,16 @@ Arr engine_filter(Arr stack, const double sigma[3]) {
     (void)stack; (void)sigma;
     fail("The background filter " NOT_YET ".");
 }
-EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double radius_nm[3]) {
-    (void)stack; (void)scale_nm; (void)radius_nm;
+EngineDetect engine_detect(Arr stack, const double scale_nm[3], const double radius_nm[3], EngineLook *look) {
+    (void)stack; (void)scale_nm; (void)radius_nm; (void)look;
     fail("Spot detection " NOT_YET ".");
 }
+EngineLook *engine_look_new(int h, int w, bool glint) { (void)h; (void)w; (void)glint; return NULL; }
+void engine_look_release(EngineLook *k) { (void)k; }
 void engine_models_folders(const char *chosen, const char *worked) { (void)chosen; (void)worked; }
 const char *engine_models_found_in(void) { return ""; }
-EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file) {
-    (void)stacks; (void)n; (void)target; (void)network_file;
+EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *network_file, EngineLook *look) {
+    (void)look; (void)stacks; (void)n; (void)target; (void)network_file;
     fail("Glint " NOT_YET ".");
 }
 EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3], const double radius_nm[3], double alpha, double beta, double gamma) {

@@ -138,7 +138,10 @@ void viewer_forget_undo(Viewer *v);
 void viewer_lines_clear(Viewer *v);                        /* removes the drawn lines (v->lines) */
 
 /* the parts of the window */
-extern bool (*viewer_empty)(Rect r);                       /* draws the canvas while no image is open; false: the card with the first steps */
+extern bool (*viewer_empty)(Rect r);
+extern void (*viewer_over)(Viewer *v, Rect r);              /* drawn over the layers of an open image */
+extern bool viewer_no_fade;                                 /* what viewer_over draws changes by itself: no fading from the last picture */
+void viewer_wipe(void);                                     /* the next picture takes the place of this one from left to right */                       /* draws the canvas while no image is open; false: the card with the first steps */
 void viewer_canvas(Viewer *v, Rect r);
 void viewer_dims(Viewer *v, Rect r);                       /* the z slider and "max projection" */
 void viewer_layer_list(Viewer *v, Rect r);

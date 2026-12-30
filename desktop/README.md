@@ -36,10 +36,17 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - In Correct images the cell under the mouse lights up, with its number, phase and detected spots beside it; a bud lights up with its
   mother. The tab "Cells" lists all cells: a click lets the view glide to one. What an undo or a correction changed glows for a
   moment, and the bud links follow an undo. In Spot tuning the number of spots follows the threshold slider (the same number Run finds).
+- Spot tuning shows what a detection works out, over the image. LoG detection: the maximum projection of the LoG image comes in, then
+  the threshold goes down from the brightest spot to the chosen one and the spots light up as it passes them. Glint: the image as
+  the network reads it, then block by block its answer (the highest score over all planes), then all candidates and the cut it
+  chose. The spots are in the layer list before the last part starts; a click or the wheel ends it. The results do not depend on it.
+- Below the threshold slider: how many spots there are of every LoG value. While the slider is not where the last Run was, the image shows
+  the spots that would come (white) and go (red).
 - The time left of a run is shown next to "Stop after this image"; how long the steps took on this computer is remembered for it
   (`step_seconds` in the settings). On Windows the button in the taskbar shows the progress and flashes when the run is done.
 - To turn it off: "movement in the window" in the middle of the empty window (`"movement": false` in `.buddy-desktop/settings.json`).
-- Code: `ui_ease`, `ui_since` and `ui_motion_wait` in `src/ui.c`, the cells in `src/cells.c`, the live view in `src/live.c`, its pictures `EnginePreview` in
+- Code: `ui_ease`, `ui_since` and `ui_motion_wait` in `src/ui.c`, the cells in `src/cells.c`, the Spot tuning in `src/stage.c` (pictures: `EngineLook` in `src/engine.h`), the
+  live view in `src/live.c`, its pictures `EnginePreview` in
   `src/engine.h` and `preview_...` in `src/pipeline.c`.
 
 ## Measuring the window
@@ -64,7 +71,6 @@ Config > Spots > **detector** (in the config file: `"spots": {"detector": "thres
   The first version gave the same spots on an RTX 3070 Laptop; the faster one has only run on the emulated card.
 - On the processor a field of 41 x 2304 x 2304 with three colours took about 2.2 minutes on 4 cores (0.7 minutes with
   thresholds) and 5.2 GB of memory (2.5 GB).
-- The Spot tuning panel is for the threshold detector only.
 - Checks: `tests/compare_glint.py` compares the calls with the Python package of Glint.
 
 ## Graphics card

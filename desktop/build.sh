@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 # what everything uses
 BASE="src/base.c src/image.c src/deflate.c src/json.c src/vsi.c src/imgproc.c"
 # the window: toolkit, image canvas, the three panels (plat_x11.c and plat_win.c each compile to nothing on the other system)
-UI="src/main.c src/icon_data.c src/intro.c src/intro_data.c src/app.c src/app_config.c src/app_pipeline.c src/app_tuning.c src/app_review.c src/live.c src/viewer.c src/cells.c \
+UI="src/main.c src/icon_data.c src/intro.c src/intro_data.c src/app.c src/app_config.c src/app_pipeline.c src/app_tuning.c src/app_review.c src/live.c src/stage.c src/viewer.c src/cells.c \
     src/ui.c src/ui_draw.c src/ui_dialog.c src/font.c src/font_data.c src/plat_x11.c src/plat_win.c"
 # the analysis side of engine.h: engine_files.c (config, image list), engine.c + pipeline.c (the steps) and the parts
 # they call. (src/engine_stub.c holds placeholders for a build of the window alone; it is not used.)
