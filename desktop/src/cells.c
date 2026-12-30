@@ -200,9 +200,10 @@ static void outline_cell(Outline *o, const Layer *cl, const Layer *bl, const Cel
 }
 
 /* A line with a soft glow around it. The light is gathered in one map first, so that it is even where parts of the line meet. */
+static void (*place)(double x, double y, double level, double *sx, double *sy);      /* the 3D view: where a point lies in the window; NULL: flat */
 static u8 *glow;
 static int glow_cap;
-static void glow_draw(const Viewer *v, const Outline *o, double alpha, double wide, Color c) {
+static void glow_level(const Viewer *v, const Outline *o, double alpha, double wide, Color c, double level) {
     if (alpha <= 0.004 || !o->n) return;
     Rect cl = clip_now();
     if (cl.w <= 0 || cl.h <= 0) return;
@@ -217,6 +218,7 @@ static void glow_draw(const Viewer *v, const Outline *o, double alpha, double wi
         for (int i = 0; i <= n - (o->open ? 1 : 0); i++) {
             const float *q = o->xy + 2 * (from + i % n);
             double x = v->canvas.x + (q[0] - v->ox) * k - cl.x, y = v->canvas.y + (q[1] - v->oy) * k - cl.y;
+            if (place) { place(q[0], q[1], level, &x, &y); x -= cl.x; y -= cl.y; }
             if (!i) { px = x; py = y; continue; }
             bool last = i == n - (o->open ? 1 : 0);
             if (!last && fabs(x - px) + fabs(y - py) < 1.5) continue;      /* seen from afar: fewer, longer pieces */
@@ -257,6 +259,11 @@ static void glow_draw(const Viewer *v, const Outline *o, double alpha, double wi
         }
         memset(g + ax0, 0, (size_t)MAX(ax1 - ax0, 0));
     }
+}
+
+static void glow_draw(const Viewer *v, const Outline *o, double alpha, double wide, Color c) {
+    if (place) glow_level(v, o, alpha * 0.55, wide, c, 0);
+    glow_level(v, o, alpha, wide, c, 1);
 }
 
 /* ================================================================================== the lights */
@@ -361,6 +368,15 @@ static void card(const Viewer *v, Rect r, const Cells *cs, const Cell *c, int pa
     int h = S(12) + lh * (1 + cs->channels + (*flag != 0));
     double k = v->zoom;
     int left = (int)(r.x + (c->x0 - v->ox) * k), right = (int)(r.x + (c->x1 - v->ox) * k), y = (int)(r.y + (c->y0 - v->oy) * k);
+    if (place) {                                           /* beside the box around the cell as it is seen */
+        double x0 = 1e9, x1 = -1e9, y0 = 1e9;
+        for (int i = 0; i < 8; i++) {
+            double x, yy;
+            place(i & 1 ? c->x1 : c->x0, i & 2 ? c->y1 : c->y0, i >> 2, &x, &yy);
+            x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, yy);
+        }
+        left = (int)x0; right = (int)x1; y = (int)y0;
+    }
     int x = right + S(14);
     if (x + w > r.x + r.w - S(6)) x = left - S(14) - w >= r.x + S(6) ? left - S(14) - w : r.x + r.w - S(6) - w;
     y = CLAMP(y, r.y + S(6), MAX(r.y + r.h - S(6) - h, r.y + S(6)));
@@ -441,4 +457,9 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
         else { card(v, r, cs, under, part, a); card_seen = ui_time(); }
     }
     clip_pop();
+}
+void cells_canvas_3d(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x, void (*at)(double x, double y, double level, double *sx, double *sy)) {
+    place = at;
+    cells_canvas(v, r, hover, beside, y, x);
+    place = NULL;
 }

@@ -660,6 +660,7 @@ static void decompose_tab(Rect *col) {
 }
 
 void tuning_panel(Rect r) {
+    if (A.viewer->w > 0 && !A.viewer->projections) { A.viewer->voxel_z = N.scale_z; A.viewer->voxel_xy = N.scale_yx; }      /* for the 3D view */
     start_once();
     static const char *const tabs[] = { "Read image", "Filter", "Detect", "Threshold", "Decompose" };
     ui_tabs(cut_top(&r, S(28)), tabs, 5, &A.sub[1]);

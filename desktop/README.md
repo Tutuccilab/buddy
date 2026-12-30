@@ -49,9 +49,24 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   live view in `src/live.c`, its pictures `EnginePreview` in
   `src/engine.h` and `preview_...` in `src/pipeline.c`.
 
+## The 3D view
+Below an image that has z-stacks: **3D** (or the key 3). It is for looking; corrections are made in the flat image, and choosing a tool
+such as paint goes back to it. Nothing in the results depends on the 3D view.
+- Drag turns, the wheel zooms at the mouse, the right button moves, the arrow keys turn in steps. **above**, **tilted** and **side**
+  go to a fixed direction, **swing** rocks the image slowly, **height** stretches the z direction (x1 = true proportions, from the voxel size in the config).
+- From above it is exactly the maximum projection. The channels keep their colour, contrast and visibility from the layer list.
+- Plane 0 is the floor, with the DIC image and the cell masks on it. The masks are flat, so the outlines are drawn as straight glass walls:
+  they show which spots are counted for a cell, not how high the cell is.
+- Detected and decomposed spots are small balls at their own height. With the mouse on one: its plane, height and cell, and a line down to the floor.
+- Drawing uses OpenGL 3.3 of the graphics driver (any make of card, nothing to install). Without it the processor draws the same picture, less smoothly.
+  The log says which (`3D view: drawn by ...`); `BUDDY_3D=cpu` or `BUDDY_3D=gl` as environment variable forces one.
+  While it moves the picture may be a little coarser, it is sharp when it stops.
+- Code: `src/view3d.c` (camera, controls, processor drawing), `src/gl3d.c` (graphics card). `tests/check_view3d.c` checks the maximum projection,
+  the proportions and that both ways of drawing agree.
+
 ## Measuring the window
     buddy.exe config.json --test-run
-Runs steps 1-3 in the window by itself, opens the result, glides over twelve cells, writes the run time and how long the pictures
+Runs steps 1-3 in the window by itself, opens the result, glides over twelve cells, turns the 3D view for 7 seconds, writes the run time and how long the pictures
 took to `buddy_window_timing.txt` in the output folder, and closes. Use a new output folder: images that are done are not run again.
 Exit code 0: done; 2: an error or a question stopped it (its text is in that file); 3: the window was closed before the end.
 

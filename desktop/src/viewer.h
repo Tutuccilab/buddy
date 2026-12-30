@@ -61,6 +61,9 @@ typedef struct Viewer {
     double want_zoom, zoom_t;      /* the wheel: the zoom that is on its way, around this point of the window. 0: none */
     int zoom_mx, zoom_my;
     double go_since, go_from[3], go_to[3];      /* the view glides (0: not): log zoom and the image point in the middle, y and x */
+    bool three;                    /* the 3D view is wanted (view3d.c); it is there once a z-stack is */
+    double voxel_z, voxel_xy;      /* size of a voxel in nm, 0: not known */
+    long looks;                    /* counts what changes the picture of the layers */
     bool fit;                      /* fit the image in the canvas at the next frame */
     int fit_w, fit_h;              /* the canvas and the view of the last fit: while the view is still that one, */
     double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
@@ -143,6 +146,12 @@ extern void (*viewer_over)(Viewer *v, Rect r);              /* drawn over the la
 extern bool viewer_no_fade;                                 /* what viewer_over draws changes by itself: no fading from the last picture */
 void viewer_wipe(void);                                     /* the next picture takes the place of this one from left to right */                       /* draws the canvas while no image is open; false: the card with the first steps */
 void viewer_canvas(Viewer *v, Rect r);
+/* for the 3D view: the images and masks of one plane in one picture (v->w x v->h, NULL: not wanted), and how the shown z-stacks are to be drawn
+   (contrast, colour and balance as in 2D), from the bottom up; returns their number */
+typedef struct { Layer *layer; double lo, hi, bend, opacity; Color color; bool over; } StackLook;
+int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most);
+bool viewer_stack_missing(const Viewer *v);                /* a shown layer has a z-stack that is not read yet */
+void viewer_text(int x, int y, const char *s, Color c);    /* small, with a dark outline */
 void viewer_dims(Viewer *v, Rect r);                       /* the z slider and "max projection" */
 void viewer_layer_list(Viewer *v, Rect r);
 void viewer_layer_controls(Viewer *v, Rect *col);          /* cut off the top of a column */

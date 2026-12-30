@@ -643,6 +643,8 @@ static void load_image(void *ctx) {
     if (!file_exists(json)) fail("%s has no img.json: it is not an image folder of buddy, or step 1 (read) has not run for it yet.", folder);
     Json *img = json_load(json);
     const Json *results = json_get(img, "results");
+    const Json *scale = json_get(json_get(img, "parameters"), "scale");
+    if (scale && scale->type == J_LIST && scale->n >= 2) { nv->voxel_z = json_num(scale->v[0], 0); nv->voxel_xy = json_num(scale->v[1], 0); }
     /* the cell masks: the hand-corrected copy, else the aligned copy, else the segmentation */
     static const char *const cell_files[] = { "corrected/DIC_corrected_masks.tif", "aligned_DIC_masks.tif", "DIC_masks_pp.tif" };
     static const char *const dic_files[] = { "aligned_DIC.tif", "DIC.tif" };
@@ -810,7 +812,7 @@ static void stack_done(void *ctx, const char *error) {
     stack_job = false;
     Layer *l = v->emptied == j->as ? viewer_find(v, j->name) : NULL;
     if (error) {
-        if (l) { v->want_stacks = false; v->max_proj = true; app_error("The z-stack could not be read", error); }
+        if (l) { v->want_stacks = v->three = false; v->max_proj = true; app_error("The z-stack could not be read", error); }
     } else if (l && l->kind == LAYER_IMAGE && l->data.d <= 1 && !j->flat) viewer_stack_arrived(v, l, j->data);
     else {
         if (l) l->flat = true;
@@ -823,7 +825,7 @@ static void stacks_tick(void) {
     Viewer *v = A.viewer;
     if (!v->projections) return;
     R.max_project = !v->want_stacks;
-    if (!v->want_stacks || stack_job || pipeline_running() || R.loading) return;
+    if (!(v->want_stacks || v->three) || stack_job || pipeline_running() || R.loading) return;
     for (int i = v->layers.n - 1; i >= 0; i--) {
         Layer *l = v->layers.v[i];
         if (l->kind != LAYER_IMAGE || !l->visible || l->flat || l->data.d > 1) continue;
@@ -881,7 +883,7 @@ static void loaded(void *ctx, const char *error) {
     int pairs, orphans;
     update_links(v, &pairs, &orphans);
     Layer *buds = viewer_find(v, BUDS);
-    if (buds) { buds->selected = BUD; viewer_select(v, buds); if (!L->result) v->tool = TOOL_PAINT; }      /* no stray paint while the pipeline is in view */
+    if (buds) { buds->selected = BUD; viewer_select(v, buds); if (!L->result && !v->three) v->tool = TOOL_PAINT; }      /* no stray paint while the pipeline is in view */
     v->projections = true; v->max_proj = R.max_project; v->want_stacks = !R.max_project;       /* see stacks_tick */
     v->edits = 0;
     R.saved_edits = 0;

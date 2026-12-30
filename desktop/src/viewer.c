@@ -9,6 +9,7 @@
 #include "viewer.h"
 #include "cells.h"
 #include "json.h"
+#include "view3d.h"
 
 const char *const viewer_colormaps[] = { "gray", "red", "green", "blue", "magenta", "cyan", "yellow", "gold", "lime", "orange" };
 const int viewer_colormap_count = COUNT(viewer_colormaps);
@@ -103,7 +104,7 @@ void viewer_clear(Viewer *v) {
     extent(v);
     viewer_changed(v);
 }
-void viewer_changed(Viewer *v) { v->comp_all = true; }
+void viewer_changed(Viewer *v) { v->comp_all = true; v->looks++; }
 void viewer_take(Viewer *v, Viewer *from) {
     int w = v->w, h = v->h;
     double zoom = v->zoom, ox = v->ox, oy = v->oy;
@@ -112,6 +113,7 @@ void viewer_take(Viewer *v, Viewer *from) {
     mem_free(v->layers.v);
     v->layers = from->layers;
     v->selected = from->selected; v->lines = from->lines;
+    v->voxel_z = from->voxel_z; v->voxel_xy = from->voxel_xy;
     mem_free(from);
     /* another image: its points pop up now, but the rows of the list do not light up (all of them are new) */
     for (int i = 0; i < v->layers.n; i++) { v->layers.v[i]->born = now(); v->layers.v[i]->lit = 0; }
@@ -260,6 +262,7 @@ i32 viewer_label_at(const Layer *l, int z, int y, int x) {
     return lab_get(l, ((size_t)z * (size_t)l->data.h + (size_t)y) * (size_t)l->data.w + (size_t)x);
 }
 static void dirty(Viewer *v, int x0, int y0, int x1, int y1) {
+    v->looks++;
     if (v->dx1 <= v->dx0 || v->dy1 <= v->dy0) { v->dx0 = x0; v->dy0 = y0; v->dx1 = x1; v->dy1 = y1; }
     else { v->dx0 = MIN(v->dx0, x0); v->dy0 = MIN(v->dy0, y0); v->dx1 = MAX(v->dx1, x1); v->dy1 = MAX(v->dy1, y1); }
 }
@@ -419,7 +422,7 @@ static void make_lut(Layer *l) {
     for (int i = 0; i < n; i++) { double t = (i - l->lo) / span; l->lut[i] = (u8)(CLAMP(t, 0, 1) * 255 + 0.5); }
     l->lut_lo = l->lo; l->lut_hi = l->hi;
 }
-typedef struct { Viewer *v; const void *plane[64]; Layer *layer[64]; int n, x0, y0, x1, y1, rows; int mix[64]; Color color[64]; const u8 *curve[64]; } CompJob;
+typedef struct { Viewer *v; const void *plane[64]; Layer *layer[64]; int n, x0, y0, x1, y1, rows; int mix[64]; Color color[64]; const u8 *curve[64]; double bend[64]; bool skip[64]; u32 *out; int out_w; } CompJob;
 /* ---- the channels balanced for what is shown together (display only) ----
    A gray picture (DIC) under coloured channels is dimmed, the more the more channels lie on it, so that their colours
    are not washed out to white. A dark colour (blue most of all, the usual one for DAPI) is drawn a little lighter, in
@@ -458,19 +461,18 @@ static void balance(CompJob *j) {
     for (int k = 0; k < j->n; k++) {
         Layer *l = j->layer[k];
         j->mix[k] = 256; j->color[k] = l->kind == LAYER_IMAGE ? cmap_colors[l->cmap] : 0;
-        j->curve[k] = NULL;
+        j->curve[k] = NULL; j->bend[k] = 1;
         if (!on || l->kind != LAYER_IMAGE || l->by_hand) continue;
         if (l->cmap == 0) { if (l->blend == BLEND_ADDITIVE) j->mix[k] = gray_share[MIN(coloured, 4)] * (marked && coloured ? 200 : 256) >> 8; }
         else {
             j->color[k] = clear_color(j->color[k]);
             bool automatic = l->lo == l->auto_lo && l->hi == l->auto_hi;      /* limits set by hand are shown as set */
-            if (automatic && coloured >= 2 && l->blend == BLEND_ADDITIVE) j->curve[k] = curves[MIN(coloured, 4)];
+            if (automatic && coloured >= 2 && l->blend == BLEND_ADDITIVE) { j->curve[k] = curves[MIN(coloured, 4)]; j->bend[k] = bend[MIN(coloured, 4)]; }
         }
     }
 }
 static void comp_rows(void *ctx, int band) {
     CompJob *j = ctx;
-    Viewer *v = j->v;
     int w = j->x1 - j->x0;
     int *acc = malloc(sizeof(int) * 3 * (size_t)w);
     if (!acc) return;
@@ -479,7 +481,7 @@ static void comp_rows(void *ctx, int band) {
         memset(acc, 0, sizeof(int) * 3 * (size_t)w);
         for (int k = 0; k < j->n; k++) {
             Layer *l = j->layer[k];
-            if (y >= l->data.h) continue;
+            if (y >= l->data.h || j->skip[k]) continue;
             int lw = l->data.w, xe = MIN(j->x1, lw);
             int op = (int)(l->opacity * 256 + 0.5) * j->mix[k] >> 8;
             if (l->kind == LAYER_IMAGE) {
@@ -533,7 +535,7 @@ static void comp_rows(void *ctx, int band) {
 #undef LAB
             }
         }
-        u32 *out = v->comp + (size_t)y * (size_t)v->comp_w + j->x0;
+        u32 *out = j->out + (size_t)y * (size_t)j->out_w + j->x0;
         for (int x = 0; x < w; x++) {
             int r = MIN(acc[3 * x], 255), g = MIN(acc[3 * x + 1], 255), b = MIN(acc[3 * x + 2], 255);
             out[x] = (u32)r << 16 | (u32)g << 8 | (u32)b;
@@ -552,7 +554,7 @@ static void composite(Viewer *v) {
     if (v->comp_all) { v->dx0 = v->dy0 = 0; v->dx1 = v->w; v->dy1 = v->h; }
     v->comp_all = false;
     if (v->dx1 <= v->dx0 || v->dy1 <= v->dy0) return;
-    CompJob j = { .v = v, .x0 = MAX(v->dx0, 0), .y0 = MAX(v->dy0, 0), .x1 = MIN(v->dx1, v->w), .y1 = MIN(v->dy1, v->h) };
+    CompJob j = { .v = v, .x0 = MAX(v->dx0, 0), .y0 = MAX(v->dy0, 0), .x1 = MIN(v->dx1, v->w), .y1 = MIN(v->dy1, v->h), .out = v->comp, .out_w = v->comp_w };
     for (int i = 0; i < v->layers.n && j.n < 64; i++) {
         Layer *l = v->layers.v[i];
         if (!l->visible || !l->data.p || l->opacity <= 0 || (l->kind != LAYER_IMAGE && l->kind != LAYER_LABELS)) continue;
@@ -567,6 +569,33 @@ static void composite(Viewer *v) {
     j.rows = rows * (j.x1 - j.x0) < 100000 ? rows : MAX(rows / (cpu_count() * 4) + 1, 16);
     parallel_draw((rows + j.rows - 1) / j.rows, comp_rows, &j);
     v->mips_old = true;
+}
+/* ---- the same for the 3D view: what has one plane as a picture, the z-stacks apart ---- */
+static bool stack_to_come(const Viewer *v, const Layer *l) { return v->projections && l->kind == LAYER_IMAGE && l->data.d <= 1 && !l->flat; }
+bool viewer_stack_missing(const Viewer *v) {
+    for (int i = 0; i < v->layers.n; i++) if (v->layers.v[i]->visible && stack_to_come(v, v->layers.v[i])) return true;
+    return false;
+}
+int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most) {
+    CompJob j = { .v = v, .x1 = v->w, .y1 = v->h, .out = out, .out_w = v->w };
+    for (int i = 0; i < v->layers.n && j.n < 64; i++) {
+        Layer *l = v->layers.v[i];
+        if (!l->visible || !l->data.p || l->opacity <= 0 || (l->kind != LAYER_IMAGE && l->kind != LAYER_LABELS)) continue;
+        j.skip[j.n] = (l->kind == LAYER_IMAGE && l->data.d > 1) || stack_to_come(v, l);
+        if (out && !j.skip[j.n] && l->kind == LAYER_IMAGE && l->data.type != F32) make_lut(l);
+        j.plane[j.n] = j.skip[j.n] ? NULL : shown_plane(v, l);
+        j.layer[j.n++] = l;
+    }
+    balance(&j);
+    int n = 0;
+    for (int k = 0; k < j.n && n < most; k++) {
+        const Layer *l = j.layer[k];
+        if (l->kind != LAYER_IMAGE || l->data.d <= 1) continue;
+        stacks[n++] = (StackLook){ j.layer[k], l->lo, l->hi, j.bend[k], l->opacity * j.mix[k] / 256, j.color[k], l->blend == BLEND_TRANSLUCENT };
+    }
+    j.rows = MAX(v->h / (cpu_count() * 4) + 1, 16);
+    if (out && v->w > 0 && v->h > 0) parallel_draw((v->h + j.rows - 1) / j.rows, comp_rows, &j);
+    return n;
 }
 /* smaller copies for when the image is shown much smaller than it is (every pixel is the mean of 2 x 2) */
 static void make_mips(Viewer *v) {
@@ -612,6 +641,7 @@ static void fit(Viewer *v, Rect r) {
     if (v->w <= 0 || v->h <= 0 || r.w <= 0 || r.h <= 0) { v->zoom = 1; v->ox = v->oy = 0; return; }
     v->zoom = MIN((double)(r.w - S(16)) / v->w, (double)(r.h - S(16)) / v->h);
     if (v->zoom <= 0) v->zoom = 0.01;
+    v->zoom *= view3d_room();
     v->ox = v->w / 2.0 - r.w / 2.0 / v->zoom;
     v->oy = v->h / 2.0 - r.h / 2.0 / v->zoom;
 }
@@ -654,6 +684,7 @@ static void go_glide(Viewer *v) {
     if (t >= 1) v->go_since = 0;
 }
 static void zoom_at(Viewer *v, double factor, int mx, int my) {
+    if (view3d_zoom_at(v, factor, mx, my)) return;
     double ix = v->ox + (mx - v->canvas.x) / v->zoom, iy = v->oy + (my - v->canvas.y) / v->zoom;
     double z = CLAMP(v->zoom * factor, 0.02, 64);
     v->zoom = z;
@@ -756,6 +787,7 @@ static double ring_strength(const Viewer *v, const Layer *l) {
     double half = l->points.v[0].size * v->zoom / 2;
     return ui_smooth(CLAMP((half - 8 * ui_scale) / (5 * ui_scale), 0, 1));
 }
+void viewer_text(int x, int y, const char *s, Color c) { text_outlined(x, y, s, FONT_SMALL | FONT_BOLD, c); }
 static bool draw_stamped(const Viewer *v, const Layer *l, bool by_z, bool fresh) {
     if (l->points.n < 400 || (l->symbol != SYM_DOT && l->symbol != SYM_DISC && l->symbol != SYM_RING) || l->points.v[0].tip) return false;
     float size = l->points.v[0].size;
@@ -865,7 +897,7 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
 
 static bool can_edit(const Viewer *v) {
     Layer *l = v->selected;
-    return l && l->kind == LAYER_LABELS && l->editable && l->visible && !(v->max_proj && l->data.d > 1);
+    return l && l->kind == LAYER_LABELS && l->editable && l->visible && !(v->max_proj && l->data.d > 1);     /* in 3D too: taking a tool goes back to the flat image */
 }
 
 /* ---- contrast remembered per layer name (so per channel), in <home>/.buddy-desktop/settings.json ---- */
@@ -970,7 +1002,7 @@ static int line_under(const Viewer *v, int mx, int my, int *part) {
 static bool can_remove(const Viewer *v, const Layer *l) { return l && !(l->kind == LAYER_LABELS && l->editable) && l != v->lines; }
 /* When layers are shown, hidden or opened, the picture before goes over into the new one. The buffer of the window
    still holds the last frame when the canvas is drawn, so nothing has to be kept while nothing changes. */
-static struct { u32 *px; Rect r; int cap; double since, zoom, ox, oy; u32 shown; bool drawn, wipe, wiping; } G;
+static struct { u32 *px; Rect r; int cap; double since, zoom, ox, oy, turn; u32 shown; bool drawn, wipe, wiping; } G;
 void viewer_wipe(void) { G.wipe = ui_motion; }
 static u32 what_is_shown(const Viewer *v) {
     u32 k = 2166136261u;
@@ -994,8 +1026,8 @@ static void ghost_catch(Viewer *v, Rect r) {
 static void ghost_draw(const Viewer *v) {
     double t = ui_since(G.since, G.wiping ? 0.8 : 0.2);
     /* a view that moves in the meantime would leave the ghost behind: it goes at once */
-    if (G.since == ui_time()) { G.zoom = v->zoom; G.ox = v->ox; G.oy = v->oy; }
-    if (t >= 1 || (v->w > 0 && (v->zoom != G.zoom || v->ox != G.ox || v->oy != G.oy))) { G.since = 0; return; }
+    if (G.since == ui_time()) { G.zoom = v->zoom; G.ox = v->ox; G.oy = v->oy; G.turn = view3d_turn(); }
+    if (t >= 1 || (v->w > 0 && (v->zoom != G.zoom || v->ox != G.ox || v->oy != G.oy || view3d_turn() != G.turn))) { G.since = 0; return; }
     int pw;
     u32 *px = ui_pixels(&pw);
     if (G.wiping) {                                         /* the new picture comes in behind a line of light */
@@ -1036,6 +1068,8 @@ void viewer_canvas(Viewer *v, Rect r) {
     if (v->go_since && ((ui_hovered(r) && ui_wheel() != 0) || v->panning)) v->go_since = 0;      /* the hand on the mouse wins */
     go_glide(v);
     zoom_glide(v);
+    if (v->three && v->tool != TOOL_PAN) view3d_leave(v, true);     /* 3D is for looking: who takes a tool gets the flat image at once */
+    if (view3d_canvas(v, r)) { ghost_draw(v); return; }
     Touch t = v->w > 0 ? ui_touch(id, r) : (Touch){0};       /* without an image the clicks are for the card in the middle */
     bool hover = ui_hovered(r);
     int mx = ui_mouse_x(), my = ui_mouse_y();
@@ -1212,6 +1246,9 @@ void viewer_canvas(Viewer *v, Rect r) {
 
 void viewer_dims(Viewer *v, Rect r) {
     bool stack = v->nz > 1;
+    view3d_button(v, cut_right(&r, S(46)));
+    cut_right(&r, S(10));
+    if (v->three) { view3d_controls(v, r); return; }
     Rect box = cut_right(&r, S(138));
     /* the box changes at once. An image of the pipeline is opened as projections (fast); its stacks are read in the
        background when they are wanted, and from then on both are there */
@@ -1505,9 +1542,11 @@ void viewer_keys(Viewer *v) {
             if (ui_key('M', 0)) { i32 top = 0; for (size_t i = 0; i < arr_count(l->data); i++) top = MAX(top, lab_get(l, i)); l->selected = top + 1; }
         }
     }
+    if (ui_key('3', 0)) view3d_toggle(v);
     if (l && can_remove(v, l) && ui_key(KEY_DELETE, 0)) { v->doomed = l; ui_refresh(); }
     if (l && ui_key('V', 0)) { l->visible = !l->visible; l->wanted = -1; viewer_changed(v); }
-    if (v->nz > 1 && !v->max_proj) {
+    if (v->three) view3d_keys(v);
+    else if (v->nz > 1 && !v->max_proj) {
         if (ui_key(KEY_LEFT, 0) || ui_key(KEY_DOWN, 0)) { v->z = MAX(v->z - 1, 0); viewer_changed(v); }
         if (ui_key(KEY_RIGHT, 0) || ui_key(KEY_UP, 0)) { v->z = MIN(v->z + 1, v->nz - 1); viewer_changed(v); }
     }

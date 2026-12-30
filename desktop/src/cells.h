@@ -29,6 +29,8 @@ void cells_choose(Viewer *v, i32 label, bool go);          /* the chosen cell; g
 i32 cells_chosen(void);
 void cells_forget(void);                                   /* another image */
 void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x);     /* drawn over the layers; beside: with the card; y, x: the pixel under the mouse */
+/* the same over the 3D view: at(x, y, level) gives the place in the window, level 0 = the floor, 1 = the upper edge of the walls */
+void cells_canvas_3d(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x, void (*at)(double x, double y, double level, double *sx, double *sy));
 void cells_flash(const Layer *l, const int *idx, int n, Color c);   /* these pixels of a mask changed: their outline glows for a moment */
 void cells_flash_line(const VShape *s, Color c);
 #endif

@@ -6,6 +6,7 @@
 #include "app.h"
 #include "cells.h"
 #include "intro.h"
+#include "view3d.h"
 
 App A;
 static u32 *pixels;
@@ -401,6 +402,7 @@ static void frame(void) {
     /* the counts of the run stay below its result, until the image is opened for corrections */
     int lines = A.viewer->w > 0 && A.panel != 0 ? 0 : live_caption_height(body);
     if (lines) live_caption(cut_bottom(&body, lines));
+    view3d_beside_step(pipeline_running());
     viewer_canvas(A.viewer, body);
     app_canvas_messages(body);
     viewer_dims(A.viewer, rect(dims.x + S(12), dims.y + S(4), dims.w - S(24), ROW));
@@ -463,11 +465,12 @@ static void make_icon(void) { plat_icon(icon_argb, icon_size); }
 
 /* ---- --test-run: runs steps 1-3 by itself, opens the result, glides over some cells, writes how long the pictures took
    to buddy_window_timing.txt in the output folder and closes. For measuring on another computer; nothing is overwritten ---- */
-static struct { bool on; int stage, cell, code; double since, start, run, last; struct { float *v; int n, cap; } draw[2], gap[2]; } auto_run;
+static struct { bool on; int stage, cell, code; double since, start, run, last; struct { float *v; int n, cap; } draw[3], gap[3]; } auto_run;
 static int by_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
-static void auto_frame(double tic, double done) {          /* a picture was drawn; 0: during the run, 1: after it */
+static void auto_frame(double tic, double done) {          /* a picture was drawn; 0: during the run, 1: after it, 2: the 3D view turns */
     if (!auto_run.on || auto_run.stage < 1) return;
-    int k = auto_run.stage > 1;
+    int k = auto_run.stage == 5 ? 2 : auto_run.stage > 1;
+    if (auto_run.stage == 4) { auto_run.last = 0; return; }
     PUSH(auto_run.draw[k], (float)((done - tic) * 1000));
     if (auto_run.last && ui_motion_wait() >= 0) PUSH(auto_run.gap[k], (float)((done - auto_run.last) * 1000));
     auto_run.last = ui_motion_wait() >= 0 ? done : 0;
@@ -502,15 +505,18 @@ static bool auto_step(void) {                              /* true: it did somet
     else if (auto_run.stage == 3 && t > 0.7) {
         const Cells *c = cells_of_view(A.viewer);
         if (c && c->n && auto_run.cell < 12) { cells_choose(A.viewer, c->v[(auto_run.cell++ * 7) % c->n].label, true); auto_run.since = now(); }
-        else auto_run.stage = 4;
-    }
-    if (auto_run.stage == 4 || (auto_run.stage == 2 && t > 60)) {
+        else { auto_run.stage = 4; auto_run.since = now(); view3d_toggle(A.viewer); }
+    } else if (auto_run.stage == 4 && (view3d_open() || t > 30)) { auto_run.stage = 5; auto_run.since = now(); auto_run.last = 0; view3d_swing(true); }
+    if ((auto_run.stage == 5 && t > (view3d_open() ? 7 : 0)) || (auto_run.stage == 2 && t > 60)) {
         Buf b = {0};
         buf_fmt(&b, "window %d x %d, movement %s\nrun of steps 1-3: %.2f s\n", win_w, win_h, ui_motion ? "on" : "off", auto_run.run);
         auto_line(&b, "during the run: time to draw a picture", auto_run.draw[0].v, auto_run.draw[0].n);
         auto_line(&b, "during the run: time between pictures", auto_run.gap[0].v, auto_run.gap[0].n);
         auto_line(&b, "looking at the result: time to draw a picture", auto_run.draw[1].v, auto_run.draw[1].n);
         auto_line(&b, "looking at the result: time between pictures", auto_run.gap[1].v, auto_run.gap[1].n);
+        auto_line(&b, "3D view turning: time to draw a picture", auto_run.draw[2].v, auto_run.draw[2].n);
+        auto_line(&b, "3D view turning: time between pictures", auto_run.gap[2].v, auto_run.gap[2].n);
+        view3d_report(&b);
         auto_write(b.v);
         mem_free(b.v);
         auto_run.code = 0; A.quit = true;
@@ -531,7 +537,7 @@ int app_main(int argc, char **argv) {
             setenv("BUDDY_SCALE", argv[++i], 1);
 #endif
         } else if (str_eq(argv[i], "--help") || str_eq(argv[i], "-h")) {
-            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|chase|lantern|lock|none]\n      [--test-run: runs steps 1-3 of the config, looks at the result, writes buddy_window_timing.txt in the output folder and closes;\n       exit code 0: done, 2: an error or a question stopped it (it is in that file), 3: the window was closed]\n");
+            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|chase|lantern|lock|none]\n      [--test-run: runs steps 1-3 of the config, looks at the result, turns it in 3D, writes buddy_window_timing.txt in the output folder and closes;\n       exit code 0: done, 2: an error or a question stopped it (it is in that file), 3: the window was closed]\n");
             return 0;
         } else if (argv[i][0] != '-' || !argv[i][1]) open = argv[i];
     }
