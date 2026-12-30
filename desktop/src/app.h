@@ -69,6 +69,7 @@ void live_caption(Rect r);
 const char *live_image(void);                              /* the image it shows */
 bool live_place(double *zoom, double *ox, double *oy, int *w, int *h);     /* where the picture lies, as in Viewer; the size of the canvas */
 void live_clear(void);
+void pipeline_image_size(double megapixels);              /* of the images of the running step: for the time left */
 
 /* ---- the panels ---- */
 void pipeline_panel(Rect r);                               /* app_pipeline.c */
@@ -96,6 +97,9 @@ void review_channel_buttons(Rect *col);                    /* per-channel show/h
 void review_show_result(const char *stem);                 /* a step is done: the image and its layers take the place of the live view */
 void review_tick(void);                                    /* once per frame: opens it as soon as nothing else is loading */
 bool review_shows_result(void);
+const char *review_result_name(void);                      /* the image that is shown after a run; NULL: none */
+int review_stage_of(const char *name);                     /* EngineStage of an image in the output folder; reads the list when asked for the first time after a step */
+void review_go(const char *name);                          /* shows that image of the run */
 void review_result_browse(Rect *line);                     /* the arrows to the other images of the run */
 void review_check(void);                                   /* step 4 */
 void review_results_changed(void);                         /* after a pipeline step: the open image is read again */

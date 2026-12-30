@@ -28,6 +28,9 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   in the results depends on them. The log says what they cost (`....seconds: pictures for the live view`).
 - When a step is done, the image it worked on opens in the same place with its layers. With several images the arrows under the
   picture go to the others; each is read when it is shown. A next step never waits for that.
+- With several images a row of small pictures below the view shows them all: a bar with one piece per step says how far each one is
+  (red: it failed), with its number of cells below it. After the run a click opens that image; the wheel moves the row.
+- Files of the input folder that cannot be used (damaged, or without a DIC image) are named in the log and in a message; the others are run.
 - Images open as maximum projections. Unticking "max projection" reads the z-stacks of the layers that are shown in the background;
   after that both are there and switching takes no time.
 - Buttons, tabs, lists, the zoom and new results glide or fade in. A click always does its work at once, the movement follows.
@@ -43,7 +46,7 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - Below the threshold slider: how many spots there are of every LoG value. While the slider is not where the last Run was, the image shows
   the spots that would come (white) and go (red).
 - The time left of a run is shown next to "Stop after this image"; how long the steps took on this computer is remembered for it
-  (`step_seconds` in the settings). On Windows the button in the taskbar shows the progress and flashes when the run is done.
+  (per megapixel, `step_seconds_per_megapixel` in the settings). On Windows the button in the taskbar shows the progress and flashes when the run is done.
 - To turn it off: "movement in the window" in the middle of the empty window (`"movement": false` in `.buddy-desktop/settings.json`).
 - Code: `ui_ease`, `ui_since` and `ui_motion_wait` in `src/ui.c`, the cells in `src/cells.c`, the Spot tuning in `src/stage.c` (pictures: `EngineLook` in `src/engine.h`), the
   live view in `src/live.c`, its pictures `EnginePreview` in

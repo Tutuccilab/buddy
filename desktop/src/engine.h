@@ -33,7 +33,7 @@ typedef struct {
     bool bud_model;                /* bud_flags.csv is there: the bud model ran */
     bool corrected;                /* corrected/bud_corrected_masks.tif is there */
 } EngineImage;
-typedef struct { EngineImage *v; int n, cap; } EngineImages;
+typedef struct { EngineImage *v; int n, cap; StrList left_out; } EngineImages;       /* left_out: files that look like images but cannot be used: "name (why)" */
 /* The images found in the input folder (.vsi with their DIC file, TIFF stacks), then the processed images of the
    output folder that have no file there (any more). cfg_file may be NULL (then only the folders are looked at). */
 EngineImages engine_list_images(const char *cfg_file, const char *inputdir, const char *outputdir);
@@ -46,6 +46,7 @@ typedef struct {
     bool ask;                      /* n_changed > 0 and "if_already_processed" is "ask": show `text` as a yes/no question */
     bool overwrite;                /* the answer the config gives when it is not "ask" */
     char *text;                    /* what select_images() prints: the counts, what changed, and the question */
+    char *left_out; int n_left_out; /* step 1: files that cannot be used, "name (why); ..."; NULL: none */
 } EnginePlan;
 /* What a step would do (reads the img.json files; quick). inputdir / outputdir replace the folders of the config. */
 EnginePlan engine_plan(const char *cfg_file, const char *inputdir, const char *outputdir, EngineStep step);
@@ -84,7 +85,7 @@ typedef struct {
     char image[160], name[64], colormap[32];
     int w, h, step;                /* pixels of pic / labels; one is step x step pixels of the image. xy, dy and dx count small ones too */
     u8 *pic; i32 *labels; float *xy;
-    int n;
+    int n, cells;                  /* cells: with PREVIEW_BUDS, their number now that a bud is part of its mother */
     double dy, dx;
 } EnginePreview;
 extern void (*engine_preview)(EnginePreview *p);       /* called from the engine's thread; the receiver frees it */

@@ -152,7 +152,7 @@ static void say(Rect r, const char *text, double alpha) {
 }
 static double sx(const Viewer *v, Rect r, double x) { return r.x + (x + 0.5 - v->ox) * v->zoom; }
 static double sy(const Viewer *v, Rect r, double y) { return r.y + (y + 0.5 - v->oy) * v->zoom; }
-static double dot_size(const Viewer *v) { return CLAMP(3.2 * v->zoom, 2.6 * ui_scale, 9 * ui_scale); }
+static double dot_size(const Viewer *v) { return CLAMP(3.2 * v->zoom, 1.9 * ui_scale, 9 * ui_scale); }
 
 static void draw_try(Viewer *v, Rect r) {                   /* the slider is off the last Run: which spots would come, which would go */
     int was = stage_count(P.peak, P.n, floor(P.set) + 1), is = stage_count(P.peak, P.n, floor(P.level) + 1), pw;

@@ -357,16 +357,17 @@ static void image_status(EngineImage *im) {
     im->corrected = file_exists(bud);
     mem_free(json); mem_free(flags); mem_free(bud);
 }
-static bool tiff_is_stack(const char *path, const char *dic_channel, bool *has_dic) {      /* false also for a file that cannot be read */
+static bool tiff_is_stack(const char *path, const char *dic_channel, bool *has_dic, bool *broken) {      /* false also for a file that cannot be read */
     Guard g;
-    volatile bool stack = false, dic = false;
+    volatile bool stack = false, dic = false, read = false;
     if (TRY(&g)) {
         TiffInfo info = tiff_info(path);
         stack = info.planes > 1;
         for (int k = 0; k < info.channels.n; k++) if (str_eqi(info.channels.v[k], dic_channel)) dic = true;
+        read = true;
         guard_ok(&g);
     }
-    *has_dic = dic;
+    *has_dic = dic; *broken = !read;
     return stack;
 }
 static int by_stem(const void *a, const void *b) { return strcmp(((const EngineImage *)a)->stem, ((const EngineImage *)b)->stem); }
@@ -389,21 +390,24 @@ EngineImages engine_list_images(const char *cfg_file, const char *inputdir, cons
             if (!vsi && !tif) continue;
             char *stem = stem_of(name), *dic = NULL;
             bool ok = false;
+            const char *why = NULL;
             if (vsi) {
                 char *raw = path_stem(name), *sub = str_fmt("_%s_", raw), *data = path_join(inputdir, sub);
                 dic = find_dic_file(inputdir, stem);
                 ok = dir_exists(data) && dic;
+                if (!dir_exists(data)) why = "its folder _..._ with the pixel data is missing"; else if (!dic) why = "no DIC image next to it";
                 mem_free(raw); mem_free(sub); mem_free(data);
             } else {
                 size_t n = strlen(stem);
                 bool is_dic = str_ends(stem, "_DIC") || (n > 7 && !memcmp(stem + n - 7, "_DIC_", 5) && stem[n - 2] >= '0' && stem[n - 2] <= '9' && stem[n - 1] >= '0' && stem[n - 1] <= '9');
                 if (!is_dic) {
                     char *path = path_join(inputdir, name);
-                    bool has_dic = false, stack = tiff_is_stack(path, dic_channel, &has_dic);
+                    bool has_dic = false, broken = false, stack = tiff_is_stack(path, dic_channel, &has_dic, &broken);
                     dic = find_dic_file(inputdir, stem);
                     bool digits = *dic_channel != 0;
                     for (const char *p = dic_channel; *p; p++) if (*p < '0' || *p > '9') digits = false;
                     ok = stack && (dic || has_dic || digits);
+                    if (broken) why = "the file is damaged or not complete"; else if (stack && !ok) why = "no DIC image next to it";
                     mem_free(path);
                 }
             }
@@ -414,6 +418,7 @@ EngineImages engine_list_images(const char *cfg_file, const char *inputdir, cons
                 for (int k = 0; k < list.n; k++) if (str_eq(list.v[k].stem, stem)) twice = true;
                 if (!twice) { PUSH(list, im); continue; }
             }
+            if (why) PUSH(list.left_out, str_fmt("%s (%s)", name, why));
             mem_free(stem); mem_free(dic);
         }
         strs_free(&names);
@@ -441,6 +446,7 @@ EngineImages engine_list_images(const char *cfg_file, const char *inputdir, cons
 void engine_images_free(EngineImages *list) {
     for (int i = 0; i < list->n; i++) { mem_free(list->v[i].stem); mem_free(list->v[i].source); mem_free(list->v[i].dic); mem_free(list->v[i].folder); }
     mem_free(list->v);
+    strs_free(&list->left_out);
     memset(list, 0, sizeof *list);
 }
 
@@ -606,8 +612,13 @@ EnginePlan engine_plan_todo(const char *cfg_file, const char *inputdir, const ch
     if (step == STEP_READ) {
         EngineImages images = engine_list_images(cfg_file, c.inputdir, c.outputdir);
         for (int i = 0; i < images.n; i++) if (images.v[i].source) PUSH(folders, str_dup(images.v[i].folder));
+        if (images.left_out.n) {
+            Buf w = {0};
+            for (int i = 0; i < images.left_out.n; i++) buf_fmt(&w, "%s%s", i ? "; " : "", images.left_out.v[i]);
+            plan.left_out = w.v; plan.n_left_out = images.left_out.n;
+        }
         engine_images_free(&images);
-        if (!folders.n) fail("No .vsi images or TIFF stacks (with a DIC image) found in %s", c.inputdir);
+        if (!folders.n) fail("No .vsi images or TIFF stacks (with a DIC image) found in %s%s%s", c.inputdir, plan.left_out ? ". Left out: " : "", plan.left_out ? plan.left_out : "");
     } else if (dir_exists(c.outputdir)) {
         StrList names = dir_list(c.outputdir);
         for (int i = 0; i < names.n; i++) {
@@ -655,6 +666,7 @@ EnginePlan engine_plan_todo(const char *cfg_file, const char *inputdir, const ch
     static const char *const names[] = { "step 1 (read)", "step 2 (segment)", "step 3 (spots)" };
     Buf t = {0};
     buf_fmt(&t, "%s: %d new, %d already processed with these settings (skipped), %d processed with other settings", names[step], plan.n_new, plan.n_same, plan.n_changed);
+    if (plan.left_out) buf_fmt(&t, "\n  WARNING: %d file(s) left out: %s", plan.n_left_out, plan.left_out);
     if (plan.n_changed) {
         if (diffs.n) qsort(diffs.v, (size_t)diffs.n, sizeof(char *), by_text);
         buf_str(&t, "\n  what changed: ");

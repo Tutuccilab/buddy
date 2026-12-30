@@ -145,11 +145,11 @@ static void preview_masks(PreviewKind kind, const char *stem, const i32 *labels,
         p->labels[(size_t)y * (size_t)p->w + (size_t)x] = buds ? buds[i] == BUD : labels[i];
     }
     p->n = count;
-    if (count < 0) {                                         /* how many there are: the clean-up leaves gaps in the numbers */
+    if (labels) {                                            /* how many there are: the clean-up leaves gaps in the numbers */
         i32 top = max_label(labels, (size_t)h * (size_t)w);
         u8 *seen = calloc((size_t)MAX(top, 0) + 1, 1);
-        p->n = 0;
-        for (size_t i = 0; seen && i < (size_t)h * (size_t)w; i++) if (labels[i] > 0 && !seen[labels[i]]) { seen[labels[i]] = 1; p->n++; }
+        for (size_t i = 0; seen && i < (size_t)h * (size_t)w; i++) if (labels[i] > 0 && !seen[labels[i]]) { seen[labels[i]] = 1; p->cells++; }
+        if (count < 0) p->n = p->cells;
         free(seen);
     }
     engine_preview(p);
@@ -1044,7 +1044,7 @@ static void classify_buds(const Config *c, Image *im) {
     }
     float *dic = as_float(dic_a), *dapi = as_float(dapi_a), *ash = ash_a.p ? as_float(ash_a) : NULL;
     BudResult r = buds_classify(&M.bud, dic, dic_a.h, dic_a.w, dapi, dapi_a.h, dapi_a.w, ash, ash_a.h, ash_a.w, cells, h, w);
-    PREVIEW(preview_masks(PREVIEW_BUDS, im->stem, NULL, r.bud_masks, r.h, r.w, r.n_pairs));
+    PREVIEW(preview_masks(PREVIEW_BUDS, im->stem, r.cell_masks, r.bud_masks, r.h, r.w, r.n_pairs));
     mem_free(dic); mem_free(dapi); mem_free(ash); mem_free(cells);
     arr_free(&dic_a); arr_free(&dapi_a); arr_free(&ash_a);
 

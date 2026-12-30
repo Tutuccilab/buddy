@@ -1293,8 +1293,8 @@ static void review_pick_folder(void) { dialog_pick(PICK_FOLDER, "Open an image f
 
 /* The pipeline wrote new results: the open image is read again the next time this panel shows, unless it has unsaved
    corrections (those are never thrown away without asking) */
-static bool results_stale;
-void review_results_changed(void) { results_stale = true; }
+static bool results_stale, list_stale;
+void review_results_changed(void) { results_stale = list_stale = true; }
 
 /* ---- after a step: the image it worked on opens by itself, with its layers, where the live view showed it ---- */
 void review_show_result(const char *stem) { R.want = true; snprintf(R.want_stem, sizeof R.want_stem, "%s", stem); ui_refresh(); }
@@ -1323,6 +1323,20 @@ static void browse_now(void *ctx) {
     if (R.loading || A.jobs > (stack_job ? 1 : 0) || i < 0 || i >= R.images.n) return;
     R.browsed = true;
     start_load(R.images.v[i].folder, R.images.v[i].stem, i, true);
+}
+static int find_image(const char *name) {
+    for (int i = 0; i < R.images.n; i++) if (R.images.v[i].stage != STAGE_NONE && str_eq(path_name(R.images.v[i].folder), name)) return i;
+    return -1;
+}
+const char *review_result_name(void) { return review_shows_result() && R.current >= 0 && R.current < R.images.n ? path_name(R.images.v[R.current].folder) : NULL; }
+int review_stage_of(const char *name) {
+    if (list_stale) { list_stale = false; start_once(); list_images(R.folder[0] ? R.folder : NULL); }
+    int i = find_image(name);
+    return i < 0 ? 0 : (int)R.images.v[i].stage;
+}
+void review_go(const char *name) {
+    int i = find_image(name);
+    if (i >= 0 && !R.loading && A.jobs <= (stack_job ? 1 : 0)) app_leave_image(browse_now, (void *)(intptr_t)i);
 }
 /* "image 3/12: name" and the arrows, at the right end of the line under the picture; an image is read when it is shown */
 void review_result_browse(Rect *line) {

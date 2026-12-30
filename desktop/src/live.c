@@ -8,6 +8,7 @@
 #include <math.h>
 #include "app.h"
 #include "cells.h"
+#include "reel.h"
 
 enum { MOST_CHANNELS = 16 };
 typedef struct { char name[64]; Color color; bool dic; u8 *pic; double born; float *xy; int spots; double spots_born; } Channel;
@@ -30,22 +31,26 @@ static struct {
     Masks cells, nuclei;
     u8 *buds; int pairs; double buds_born;
     double dy, dx, shift_born; bool shifted;
+    bool new_thumb; double thumb_time;     /* the small picture in the row of images is to be made again */
     double until;                  /* something fades or moves until then */
     u32 *comp;
     u32 *kept; Rect kept_at; bool kept_ok, kept_moves; double kept_time;                 /* the finished picture as it is in the window */
+    u32 *before; Rect before_at; double changed;                                         /* the canvas with the image before: the next one fades in over it */
     Rect at, in;                   /* where the picture lies, and the canvas around it */
 } L;
 
+static void thumb(void);
 static void masks_free(Masks *m) { free(m->map); free(m->gone); free(m->delay); free(m->color); memset(m, 0, sizeof *m); }
 static void forget_picture(void) {
     for (int i = 0; i < L.channels; i++) { free(L.ch[i].pic); free(L.ch[i].xy); }
     memset(L.ch, 0, sizeof L.ch);
     masks_free(&L.cells); masks_free(&L.nuclei);
-    free(L.buds); free(L.comp); free(L.kept);
+    free(L.buds); free(L.comp); free(L.before);
+    L.before = L.kept; L.before_at = L.kept_at; L.changed = 0;
     L.buds = NULL; L.comp = L.kept = NULL;
     L.channels = 0; L.focus = -1; L.w = L.h = 0; L.shifted = false; L.dy = L.dx = 0; L.kept_ok = false; L.pairs = -1; L.stale = false;
 }
-void live_clear(void) { if (L.on) { forget_picture(); L.on = false; } }
+void live_clear(void) { if (L.on) { forget_picture(); free(L.before); L.before = NULL; L.on = false; } }
 void live_start(void) {
     L.on = L.running = L.stale = true; L.bad = false;
     L.focus = -1;
@@ -62,11 +67,48 @@ void live_event(const EngineEvent *e) {
     } else if (e->kind == ENGINE_WAITING) { snprintf(L.what, sizeof L.what, "%s", e->text); L.since = now(); }
     else if (e->kind == ENGINE_PROGRESS) L.done_images = e->done;
     else if (e->kind == ENGINE_FINISHED) {
+        if (L.new_thumb) thumb();
         L.running = false; L.bad = e->failed != 0;
         snprintf(L.summary, sizeof L.summary, "%s", e->text);
         L.focus = -1;
         L.since = now(); L.until = MAX(L.until, now() + 0.8); L.kept_ok = false;
     }
+}
+
+static inline void over(int *a, Color c, int alpha) {      /* alpha: 0..256 */
+    a[0] += (((int)(c >> 16 & 255) - a[0]) * alpha) >> 8; a[1] += (((int)(c >> 8 & 255) - a[1]) * alpha) >> 8; a[2] += (((int)(c & 255) - a[2]) * alpha) >> 8;
+}
+/* the image at work as a small picture, with what is known of it: all at its end state, whatever still moves in the large one */
+static void thumb(void) {
+    int size = reel_size(), counted = 0;
+    L.new_thumb = false; L.thumb_time = now();
+    if (!size || !L.w) return;
+    u32 *pic = malloc(sizeof(u32) * (size_t)size * (size_t)size);
+    if (!pic) return;
+    double k = (double)MIN(L.w, L.h) / size, left = (L.w - k * size) / 2, up = (L.h - k * size) / 2;
+    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
+        int x0 = CLAMP((int)(left + x * k), 0, L.w - 1), x1 = CLAMP((int)(left + (x + 1) * k), x0 + 1, L.w), y0 = CLAMP((int)(up + y * k), 0, L.h - 1), y1 = CLAMP((int)(up + (y + 1) * k), y0 + 1, L.h);
+        double c[3] = { 0 }, light = 1.0 / (255.0 * (x1 - x0) * (y1 - y0));
+        bool colours = false;
+        for (int i = 0; i < L.channels; i++) if (!L.ch[i].dic && L.ch[i].pic) colours = true;
+        for (int i = 0; i < L.channels; i++) {
+            const Channel *h = &L.ch[i];
+            if (!h->pic) continue;
+            int sum = 0;
+            for (int b = y0; b < y1; b++) for (int a = x0; a < x1; a++) sum += h->pic[(size_t)b * (size_t)L.w + (size_t)a];
+            double v = sum * light * (h->dic ? colours ? 0.45 : 0.85 : 0.9);
+            for (int q = 0; q < 3; q++) c[q] += v * (h->dic ? 255 : h->color >> (16 - 8 * q) & 255);
+        }
+        int a[3] = { MIN((int)c[0], 255), MIN((int)c[1], 255), MIN((int)c[2], 255) };
+        i32 cell = L.cells.map ? L.cells.map[(size_t)((y0 + y1) / 2) * (size_t)L.w + (size_t)((x0 + x1) / 2)] : 0;
+        if (cell > 0) over(a, L.cells.color[cell], 90);
+        pic[y * size + x] = (u32)a[0] << 16 | (u32)a[1] << 8 | (u32)a[2];
+    }
+    char text[400] = "";
+    if (L.cells.map) counted += snprintf(text, sizeof text, "%d cells", L.cells.n);
+    if (L.buds) counted += snprintf(text + counted, sizeof text - (size_t)counted, ", %d with a bud", L.pairs);
+    for (int i = 0; i < L.channels && counted < 300; i++) if (L.ch[i].xy) counted += snprintf(text + counted, sizeof text - (size_t)counted, "%s%s %d spots", counted ? ", " : "", L.ch[i].name, L.ch[i].spots);
+    reel_picture(pic, size, L.cells.map ? L.cells.n : -1, text);
 }
 
 /* ---- what the step hands over ---- */
@@ -138,12 +180,14 @@ void live_take(EnginePreview *p) {
     if (!L.on || cancel_requested) { engine_preview_free(p); return; }
     L.kept_ok = false;
     ui_refresh();
-    if (p->kind == PREVIEW_IMAGE) { snprintf(L.image, sizeof L.image, "%s", p->image); L.stale = true; engine_preview_free(p); return; }
+    if (p->kind == PREVIEW_IMAGE) { if (L.new_thumb) thumb(); reel_image(p->image); snprintf(L.image, sizeof L.image, "%s", p->image); L.stale = true; engine_preview_free(p); return; }
+    if (p->w > 0 && p->h > 0) pipeline_image_size((double)(p->w * p->step) * (p->h * p->step) / 1e6);
     if (L.stale) forget_picture();                         /* the image before stays until there is something of the next one */
     if (!L.w && p->kind == PREVIEW_PICTURE && p->w > 0 && p->h > 0) {
         L.w = p->w; L.h = p->h; L.px = p->step;
         L.comp = calloc((size_t)L.w * (size_t)L.h, sizeof(u32));
         if (!L.comp) L.w = L.h = 0;
+        L.changed = t; L.until = MAX(L.until, t + 0.5);
     }
     if (!L.w) { engine_preview_free(p); return; }
     switch (p->kind) {
@@ -185,19 +229,17 @@ void live_take(EnginePreview *p) {
         L.buds = malloc(n + 1);
         if (b && L.buds) for (size_t i = 0; i < n; i++) L.buds[i] = b[i] != 0;
         free(b);
-        L.pairs = p->n; L.buds_born = t;
+        L.pairs = p->n; L.cells.n = p->cells; L.buds_born = t;
         L.until = MAX(L.until, t + 1.1);
         break;
     }
     default: break;
     }
+    L.new_thumb = true;
     engine_preview_free(p);
 }
 
 /* ---- drawing ---- */
-static inline void over(int *a, Color c, int alpha) {      /* alpha: 0..256 */
-    a[0] += (((int)(c >> 16 & 255) - a[0]) * alpha) >> 8; a[1] += (((int)(c >> 8 & 255) - a[1]) * alpha) >> 8; a[2] += (((int)(c & 255) - a[2]) * alpha) >> 8;
-}
 typedef struct { const i32 *map; const Color *color; u16 *tint, *line; } Shown;      /* per label: strength of its face and its outline */
 static Shown lit(const Masks *m, double face) {
     Shown s = { m->map, m->color, NULL, NULL };
@@ -319,7 +361,7 @@ static void stretch(Rect at) {                             /* comp into the wind
     free(from);
 }
 static void draw_spots(Rect at) {
-    double k = (double)at.w / L.w, rad = CLAMP(1.6 * ui_scale, 1.2, 3);
+    double k = (double)at.w / L.w, rad = CLAMP(3.2 * k / L.px, 0.9, 1.6) * ui_scale;           /* on a whole field the cells are small, and so are the dots */
     for (int i = 0; i < L.channels; i++) {
         Channel *c = &L.ch[i];
         if (!c->xy) continue;
@@ -465,6 +507,16 @@ bool live_canvas(Rect r) {
         draw_spots(at);
         clip_pop();
         draw_round_frame(rect_inset(at, -1), 0, 1, 0xff30333a);
+        double old = L.before && L.changed ? 1 - ui_smooth(ui_since(L.changed, 0.4)) : 0;
+        if (old > 0 && L.before_at.x == r.x && L.before_at.y == r.y && L.before_at.w == r.w && L.before_at.h == r.h) {
+            int pw;
+            u32 *px = ui_pixels(&pw), a = (u32)(256 * old), b = 256 - a;
+            for (int y = 0; y < r.h; y++) {
+                u32 *q = px + (size_t)(r.y + y) * (size_t)pw + r.x;
+                const u32 *p = L.before + (size_t)y * (size_t)r.w;
+                for (int x = 0; x < r.w; x++) q[x] = (((p[x] & 0xff00ff) * a + (q[x] & 0xff00ff) * b) >> 8 & 0xff00ff) | (((p[x] & 0xff00) * a + (q[x] & 0xff00) * b) >> 8 & 0xff00);
+            }
+        } else if (L.before && L.changed) { free(L.before); L.before = NULL; }
         L.kept_moves = fading;
         keep(r);
     }
@@ -480,10 +532,12 @@ bool live_canvas(Rect r) {
     }
     return true;
 }
-int live_caption_height(Rect canvas) { return L.on && canvas.w >= S(120) && canvas.h >= S(160) ? S(84) : 0; }
+int live_caption_height(Rect canvas) { return L.on && canvas.w >= S(120) && canvas.h >= S(160) ? S(84) + (canvas.h >= S(400) ? reel_height() : 0) : 0; }
 void live_caption(Rect r) {
     draw_rect(r, T.canvas);
     caption(rect(r.x + S(16), r.y + S(8), r.w - S(32), S(60)));
+    if (L.running && L.new_thumb && now() - L.thumb_time > 0.2) thumb();
+    if (r.h > S(84)) reel_draw(rect(r.x + S(16), r.y + S(74), r.w - S(32), r.h - S(74)));
 }
 const char *live_image(void) { return L.on ? L.image : ""; }
 bool live_place(double *zoom, double *ox, double *oy, int *w, int *h) {

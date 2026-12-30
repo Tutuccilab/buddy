@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "app.h"
+#include "reel.h"
 
 static const char *const STEP_BUTTON[] = { "1  Read images", "2  Segment cells + nuclei", "3  Spots + buds + counts", "5  Reassign spots" };
 static const char *const STEP_NAME[] = { "Read images", "Segment cells + nuclei", "Spots + buds + counts", "Reassign spots" };
@@ -30,6 +31,9 @@ static struct {
     double shown_end;                          /* the whole run; follows the estimates slowly, so that the time left runs down evenly */
     double shown_t, run_started;
     int shown_left;
+    int left_out;                              /* files of the input folder that step 1 could not use */
+    double megapixels;                         /* of an image of this run; 0: not known yet */
+    double pace;                               /* larger or smaller images than the last time: how much longer the step before took than was remembered */
 } P;
 
 bool pipeline_running(void) { return P.running; }
@@ -50,24 +54,29 @@ static void format_seconds(char out[32], double s) {
 }
 
 /* ---- the time left: from the estimate of the engine (images done now and earlier in this folder), else from how long an
-   image took the last time on this computer ("step_seconds" in the settings) ---- */
-static double seconds_before(EngineStep step) {              /* per image; 0: not known */
-    const Json *l = viewer_setting("step_seconds");
+   image took the last time on this computer (per megapixel: "step_seconds_per_megapixel" in the settings) ---- */
+static double seconds_before(EngineStep step) {              /* per megapixel; 0: not known */
+    const Json *l = viewer_setting("step_seconds_per_megapixel");
     return l && l->type == J_LIST && (int)step < l->n ? json_num(l->v[step], 0) : 0;
 }
+static double expected(EngineStep step) { return seconds_before(step) * P.megapixels * (P.pace > 0 ? P.pace : 1); }       /* for an image of this run; 0: not known */
 static void remember_seconds(EngineStep step, double seconds) {
+    if (P.megapixels <= 0) return;
+    seconds /= P.megapixels;
+    double old = seconds_before(step);
+    if (old > 0) P.pace = CLAMP(seconds / old, 0.1, 20);
     double v[STEP_COUNT];
     for (int i = 0; i < STEP_COUNT; i++) v[i] = i == (int)step ? seconds : seconds_before((EngineStep)i);
     Json *l = json_list();
     for (int i = 0; i < STEP_COUNT; i++) json_push(l, json_float(v[i]));
-    viewer_setting_set("step_seconds", l);
+    viewer_setting_set("step_seconds_per_megapixel", l);
 }
 /* "about 40 s left", in round numbers that only go down (unless the estimate was far off); false: nothing to say */
 static bool time_left(char *out, size_t cap) {
     if (!P.running || !P.end) { P.shown_end = 0; return false; }
     double t = now(), end = MAX(P.end, t);
     for (int i = 0; i < P.chained; i++) {
-        double s = seconds_before(P.chain[i]);
+        double s = expected(P.chain[i]);
         if (s <= 0) { P.shown_end = 0; return false; }
         end += s * P.todo;
     }
@@ -136,7 +145,7 @@ static void show_done(void) {
     memcpy(P.images_done, done, sizeof done);
     for (int s = 0; s < 3; s++) {
         if (P.running && P.step == (EngineStep)s) continue;
-        if (n) snprintf(P.step_status[s], sizeof P.step_status[s], "%d of %d image(s) done", done[s], (int)n);
+        if (n) snprintf(P.step_status[s], sizeof P.step_status[s], "%d of %d image(s) done%s", done[s], (int)n, s == 0 && P.left_out ? P.left_out == 1 ? ", 1 file left out (see the log)" : ", some files left out (see the log)" : "");
         else if (!strstr(P.step_status[s], "nothing to do")) P.step_status[s][0] = 0;
     }
     snprintf(P.counted_for, sizeof P.counted_for, "%s", A.outputdir);
@@ -154,6 +163,12 @@ static void start_now(void *ctx) {
     bool overwrite = ctx != NULL;
     EngineStep step = P.step;
     int todo = P.plan.n_new + (overwrite ? P.plan.n_changed : 0);
+    if (step == STEP_READ) {
+        P.left_out = P.plan.n_left_out;
+        if (P.plan.left_out) app_toast(true, "Left out: %.300s", P.plan.left_out);
+        mem_free(P.plan.left_out);
+        P.plan.left_out = NULL;
+    }
     if (P.plan.text) pipeline_log(P.plan.text);
     mem_free(P.plan.text);
     P.plan.text = NULL;
@@ -176,9 +191,10 @@ static void start_now(void *ctx) {
     }
     P.running = true; P.stop_asked = false; P.progress = false; P.waiting[0] = 0;
     P.todo = todo; P.started = now();
-    P.end = seconds_before(step) > 0 ? P.started + seconds_before(step) * todo : 0;
+    P.end = expected(step) > 0 ? P.started + expected(step) * todo : 0;
     P.failed[step] = false;
     live_start();
+    reel_step(P.steps - 1 - P.chained, P.steps, todo);
     P.done = 0; P.total = 1;
     set_status(false, "%s: %d image(s)", STEP_NAME[step], todo);
 }
@@ -211,8 +227,24 @@ static void run(EngineStep step, bool all) {
     P.chained = 0;
     P.steps = all ? 3 : 1;
     P.run_started = now();
+    P.pace = 1; P.megapixels = 0;
     if (all) { P.chain[0] = STEP_SEGMENT; P.chain[1] = STEP_SPOTS; P.chained = 2; }
     run_step(step);
+}
+
+/* the end of the step. The engine starts from a guess when this folder has no earlier images. What this computer needed the
+   last time is nearer, and soon the pace of this run: that memory counts as one image, every image done now as another */
+static void estimate(void) {
+    double before = expected(P.step), images = (double)P.todo * P.done / P.total, spent = P.since - P.started;
+    double each = before > 0 ? (before + spent) / (1 + images) : images >= 1 ? spent / images : 0;
+    if (each > 0) P.end = P.since + each * MAX(P.todo - images, 0);
+    else P.end = 0;                                         /* the first image on this computer: any time would be a guess */
+    P.per_unit = P.end > P.since ? (P.end - P.since) / MAX(P.total - P.done, 1) : 0;
+}
+void pipeline_image_size(double megapixels) {
+    bool first = P.megapixels <= 0;
+    P.megapixels = megapixels;
+    if (first && P.running && P.progress) estimate();
 }
 
 void pipeline_event(const EngineEvent *e) {
@@ -220,14 +252,9 @@ void pipeline_event(const EngineEvent *e) {
     live_event(e);
     switch (e->kind) {
     case ENGINE_PROGRESS: {
-        double left = MAX(e->total - e->done, 1);
         P.progress = true; P.done = e->done; P.total = MAX(e->total, 1);
         P.since = now();
-        /* the engine starts from a guess when this folder has no earlier images: what this computer needed the last time is
-           nearer, until a good part of a longer series is done */
-        bool known = seconds_before(e->step) > 0 && (P.todo < 4 || e->done * 3 < e->total);
-        if (e->seconds_left >= 0 && !known) P.end = P.since + e->seconds_left;
-        P.per_unit = P.end > P.since ? (P.end - P.since) / left : 0;
+        estimate();
         /* the engine's own time ("... · about 2 min left") is left out: one estimate, under the bar */
         const char *dot = strstr(e->text, " \xc2\xb7 ");
         snprintf(P.step_status[e->step], sizeof P.step_status[e->step], "%.*s", dot ? (int)(dot - e->text) : (int)strlen(e->text), e->text);
@@ -247,6 +274,7 @@ void pipeline_event(const EngineEvent *e) {
         if (!e->failed && !P.stop_asked && P.todo > 0) remember_seconds(e->step, (now() - P.started) / P.todo);
         show_done();
         review_results_changed();
+        reel_end(e->step);
         if (e->failed < 0) { P.chained = 0; app_error("The step stopped with an error", e->text); }
         else continue_chain();
         if (!P.running) { plat_attention(); show_taskbar(); }
