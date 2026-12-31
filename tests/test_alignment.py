@@ -156,3 +156,16 @@ def test_rerun_moves_corrected_cells_and_buds_together(tmp_path, edited):
         assert np.array_equal(io.imread(files.corrected_cells), want)
         assert np.array_equal(io.imread(files.corrected_buds), np.where(aligned == 10, BUD, BACKGROUND))
         align_image(files, spots, previous=new, overwrite_corrected=True)
+
+
+def test_without_spots_the_earlier_shift_stays(tmp_path):
+    files, spots, _, settings, shift_masks = make_field(tmp_path)
+    io.imsave(files.shift_masks, shift_masks, check_contrast=False)
+    none = np.zeros((0, 3))
+    record, aligned, _ = align_image(files, none, overwrite_corrected=True)                # nothing to align with: not moved
+    assert record["mask_shift"] == [0, 0] and record["n_spots"] == 0
+    assert np.array_equal(aligned, io.imread(files.cell_masks)) and np.array_equal(aligned, io.imread(files.corrected_cells))
+    found, aligned, _ = align_image(files, spots, previous=record, overwrite_corrected=True)
+    again, _, _ = align_image(files, none, previous=found, overwrite_corrected=True)
+    assert found["mask_shift"] != [0, 0] and again["mask_shift"] == found["mask_shift"]
+    assert np.array_equal(aligned, io.imread(files.corrected_cells))

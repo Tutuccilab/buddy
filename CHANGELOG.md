@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Fixed: an image without a spot in any channel, such as a control without probes, failed in step 3 and was missing from
+  the results. Its cells are now counted, with 0 RNAs. The masks keep the shift of an earlier run, or are not moved.
 - Buds without a nucleus are no longer lost without a word. Step 2 drops objects without a nucleus, also a bud that has
   not received one yet, and when its mother did not claim it nothing pointed to it. The bud model now also looks at
   these objects when they lie within 10 px of a cell without a bud, and flags likely buds as `bud without nucleus` in

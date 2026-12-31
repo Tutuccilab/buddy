@@ -166,6 +166,33 @@ def test_same_results_from_the_same_masks(field_a, tmp_path, desktop_program):
     assert_same_results(*folders)
 
 
+def _set_threshold(program_root, threshold):
+    config = program_root / "config.json"
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    for channel in cfg["channels"].values():
+        if channel["threshold"] is not None:
+            channel["threshold"] = threshold
+    config.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+
+
+def test_same_results_without_any_spot(field_a, tmp_path, desktop_program):
+    """an image without a spot in any channel, such as a control without probes: all its cells are counted, with 0 RNAs"""
+    _, folders = _both(field_a, tmp_path, desktop_program)
+    for name in ("python", "desktop"):
+        _set_threshold(tmp_path / name, 100000)
+    programs = _Python(tmp_path / "python"), _Desktop(tmp_path / "desktop", desktop_program)
+    for program in programs:
+        program.run("read")
+    _copy_to(folders, field_a, SAVED_MASKS)
+    for program in programs:
+        program.run("spots")
+    assert_same_results(*folders)
+    cells = np.unique(tifffile.imread(field_a / "DIC_masks_pp.tif"))
+    for channel in ("ASH1CLB2", "SRL1", "SUN4"):
+        assert len(np.load(folders[0] / f"{channel}_spots.npy")) == 0
+        assert len(pd.read_csv(folders[0] / f"{channel}.csv")) == len(cells[cells > 0])
+
+
 @pytest.mark.slow
 def test_same_results_from_scratch(field_a, tmp_path, desktop_program):
     """steps 1 to 3 as a user runs them: also the Omnipose masks and the buds of the bud model"""
