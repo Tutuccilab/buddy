@@ -13,18 +13,30 @@
 #include "cells.h"
 #include "figure.h"
 
-enum { GENES = 8, PHASES = 5, VARS = 4, VALUES = 24, COLUMNS = 480 };
+enum { GENES = 8, PHASES = 5, VARS = 4, VALUES = 24, COLUMNS = 480, STEPS = 64 };
 enum { M_RNA, M_BUD, M_SHARE, M_AREA, M_PHASE };             /* what can be measured of a cell; M_PHASE: how many cells are in each phase */
-enum { CAT_NONE = -1, CAT_PHASE = VARS, CAT_IMAGE };         /* what splits the cells: a variable (0..VARS-1), or one of these */
+enum { CAT_NONE = -1, CAT_PHASE = VARS, CAT_IMAGE, CAT_GENE };      /* what splits the cells: a variable (0..VARS-1), or one of these. CAT_GENE: every cell is there once for each RNA */
 static const char *const PHASE[PHASES] = { "G1", "S", "G2", "M", "NA" };
+/* why a cell has no phase: how the column "why" of cell_cycle.csv begins or what it holds (quant.c, assign_phases), and what is said of it here */
+enum { WHY_ELSE, WHYS = 8 };
+static const struct { const char *sign, *text; } WHY[WHYS] = {
+    { "", "no entry in cell_cycle.csv (run step 3 again)" },
+    { "no bud but", "no bud, but more ASH1/CLB2 RNAs than a G1 cell (newborn daughter or missed bud)" },
+    { "cell length", "a length that does not fit a single cell" },
+    { "nuclei in the mother", "no nucleus or several in the mother" },
+    { "without a nucleus (larger", "a large bud without a nucleus" },
+    { "nucleus in a small bud", "a nucleus in a very small bud" },
+    { "nuclei in the bud", "more than one nucleus in the bud" },
+    { "to tell G1 apart", "no bud, and no ASH1/CLB2 counts to call it G1" },
+};
+typedef struct { float x0, y0, a0, x1, y1, a1, v; int col; Color c; } Spot;      /* on the plot: from there to here. x, y: 0..1 of its width and height, a: how visible. v: the number, -1: none */
 typedef struct {
     int image;                                               /* index in Data.image */
     i32 label;
-    int phase;
+    int phase, why;                                          /* why: of a cell without a phase, index in WHY */
     bool budded, sel;
     float total[GENES], bud[GENES], area;                    /* RNAs of the whole cell, and in its bud; -1: not counted. area in um2, -1: not known */
-    float x0, y0, a0, x1, y1, a1;                            /* on the plot: from there to here. x, y: 0..1 of its width and height, a: how visible */
-    Color c;
+    Spot at[2 * GENES];                                      /* the cell (or the mother alone), and its bud when the two are shown apart; with every RNA in the plot these two for each of them */
 } Dot;
 typedef struct { char *folder, *stem, *source; int cells, value[VARS]; bool old; } Image;      /* value -1: none; old: corrections that are not in the counts yet */
 typedef struct { char name[48], value[VALUES][64]; int n; } Variable;
@@ -36,7 +48,7 @@ typedef struct {
     int unfinished, damaged;
 } Data;
 typedef struct { int kind, gene; } Measure;
-typedef struct { int cells, images; double median, x0, x1; int phase[PHASES]; } Column;      /* one column of dots: a value along, and within it a colour */
+typedef struct { int cells, images; double median, x0, x1, pitch; int phase[PHASES]; float shape[STEPS + 1], lo, hi; } Column;      /* one column of dots: a value along, and within it a colour. shape: how many cells there are around each number from lo to hi, 1 at the most */
 
 static struct {
     struct { char **v; int n, cap; } more;                   /* folders that were added by hand */
@@ -51,13 +63,17 @@ static struct {
     int var, value;                                          /* the variable in view on the left, and the value that is given to images */
     char typed[VARS][VALUES][64];
     Column *col;
-    int cats, hues;
-    double top, right, changed, radius;
+    int cats, hues, lanes;                                   /* lanes: 3 when mothers and buds are apart (cells without a bud, mothers, buds), otherwise 1 */
+    int parts;                                               /* how many of Dot.at are in use */
+    bool pairs, narrow;                                      /* pairs: wanted; narrow: there is no room for it */
+    double top, right, changed, radius, shaped, laid_scale;
+    u64 look;                                                /* what the shapes belong to: they fade in when it is something else */
+    bool own_colour;                                         /* the colour was chosen by hand; before that every column gets that of its condition */
     Rect laid, plot;
     bool drag, painting;
     int px, py, given;
     int selected;
-} P = { .split = 0, .colour = CAT_NONE };
+} P = { .split = 0, .colour = CAT_NONE, .lanes = 1, .parts = 2, .pairs = true };
 
 bool plots_open(void) { return P.open; }
 long plots_version(void) { return P.version; }
@@ -136,10 +152,11 @@ static bool read_image(Data *d, const char *folder) {
     char *cycle = path_join(folder, "cell_cycle.csv");
     if (file_exists(cycle)) {
         Csv t = csv_read(cycle);
-        int ci = csv_col(&t, "image_cell_id"), cp = csv_col(&t, "cell_cycle_phase");
+        int ci = csv_col(&t, "image_cell_id"), cp = csv_col(&t, "cell_cycle_phase"), cw = csv_col(&t, "why");
         for (int r = 0; ci >= 0 && cp >= 0 && r < t.rows; r++) {
             int at = dot_of(d, r, (i32)csv_num(&t, r, ci, 0));
             for (int p = 0; at >= 0 && p < PHASES; p++) if (str_eq(t.cell[r][cp], PHASE[p])) d->dot.v[at].phase = p;
+            for (int w = 1; at >= 0 && cw >= 0 && w < WHYS; w++) if (strstr(t.cell[r][cw], WHY[w].sign)) d->dot.v[at].why = w;
         }
     }
     char *fixed = path_join(folder, "corrected/bud_corrected_masks.tif");
@@ -331,7 +348,18 @@ static void data_free(Data *d) {
 static void load_now(void);
 static void to_image(void);
 long plots_labels_version(void) { return P.labels; }
-static void changed(void) { P.version++; P.labels++; P.relay = true; ui_refresh(); }
+static bool genes_shown(void) { return !P.numbers && (P.split == CAT_GENE || P.colour == CAT_GENE); }       /* every RNA in one plot */
+static void changed(void) {
+    if (P.numbers || P.up.kind > M_SHARE || P.d.genes < 2) {
+        if (P.split == CAT_GENE) P.split = 0;
+        if (P.colour == CAT_GENE) { P.colour = CAT_NONE; P.own_colour = false; }
+    }
+    if (!P.own_colour) {                                        /* the columns in the colours of the conditions, as in the list on the left */
+        int cat = P.numbers ? 0 : P.split;
+        if (cat == CAT_GENE) for (cat = P.var; cat > 0 && P.d.var[cat].n < 2; cat--) {}      /* the conditions side by side for every RNA */
+        P.colour = cat < P.d.vars && P.d.var[cat].n > 1 ? cat : P.split == CAT_GENE && !P.numbers ? CAT_GENE : CAT_NONE;
+    }
+    P.version++; P.labels++; P.relay = true; ui_refresh(); }
 static void load_done(void *ctx, const char *error) {
     LoadJob *j = ctx;
     P.loading = false; P.loaded = true;
@@ -341,7 +369,7 @@ static void load_done(void *ctx, const char *error) {
         Data was = P.d, *d = &j->d;
         char up[64] = "", along[64] = "";
         if (was.genes) { snprintf(up, sizeof up, "%s", was.gene[P.up.gene]); snprintf(along, sizeof along, "%s", was.gene[P.along.gene]); }
-        for (int i = 0; i < d->dot.n; i++) d->dot.v[i].x0 = -1;
+        for (int i = 0; i < d->dot.n; i++) for (int z = 0; z < 2 * GENES; z++) d->dot.v[i].at[z].x0 = -1;
         for (int m = 0; m < d->image.n; m++) for (int q = 0; q < was.image.n; q++) if (str_eq(d->image.v[m].folder, was.image.v[q].folder)) {
             int a = 0, b = 0;
             while (a < d->dot.n && d->dot.v[a].image != m) a++;
@@ -351,7 +379,8 @@ static void load_done(void *ctx, const char *error) {
                 while (k < was.dot.n && was.dot.v[k].image == q && was.dot.v[k].label < d->dot.v[a].label) k++;
                 if (k >= was.dot.n || was.dot.v[k].image != q || was.dot.v[k].label != d->dot.v[a].label) continue;
                 Dot *n = &d->dot.v[a], *o = &was.dot.v[k];
-                n->sel = o->sel; n->x0 = n->x1 = o->x1; n->y0 = n->y1 = o->y1; n->a0 = n->a1 = o->a1;
+                n->sel = o->sel;
+                for (int z = 0; z < P.parts; z++) { n->at[z] = o->at[z]; n->at[z].x0 = o->at[z].x1; n->at[z].y0 = o->at[z].y1; n->at[z].a0 = o->at[z].a1; }
                 b = k;
             }
         }
@@ -475,9 +504,10 @@ static float measure(const Dot *c, Measure m) {                 /* -1: this cell
     return m.kind == M_BUD ? c->bud[m.gene] : c->total[m.gene] > 0 ? 100 * c->bud[m.gene] / c->total[m.gene] : -1;
 }
 static void measure_name(char *out, size_t cap, Measure m) {
-    const char *g = m.gene < P.d.genes ? P.d.gene[m.gene] : "";
+    const char *g = m.gene < P.d.genes && m.gene >= 0 ? P.d.gene[m.gene] : "";
     if (m.kind == M_AREA) snprintf(out, cap, "Cell size (\xc2\xb5m\xc2\xb2)");
     else if (m.kind == M_PHASE) snprintf(out, cap, "Cell cycle (%% of the cells)");
+    else if (m.gene < 0) snprintf(out, cap, "%s", m.kind == M_RNA ? "Each RNA, per cell" : m.kind == M_BUD ? "Each RNA, in the bud" : "Each RNA, % in the bud");      /* side by side */
     else snprintf(out, cap, m.kind == M_RNA ? "%s RNAs per cell" : m.kind == M_BUD ? "%s RNAs in the bud" : "%s share in the bud (%%)", g);
 }
 static bool is_share(Measure m) { return m.kind == M_SHARE || m.kind == M_PHASE; }
@@ -485,33 +515,38 @@ static int cat_count(int cat) {                                 /* one more for 
     if (cat == CAT_NONE) return 1;
     if (cat == CAT_PHASE) return PHASES;
     if (cat == CAT_IMAGE) return P.d.image.n;
+    if (cat == CAT_GENE) return P.d.genes;
     bool none = P.d.var[cat].n == 0;
     for (int i = 0; i < P.d.image.n; i++) none |= P.d.image.v[i].value[cat] < 0;
     return P.d.var[cat].n + none;
 }
-static int cat_of(const Dot *c, int cat) {
+static int cat_of(const Dot *c, int s, int cat) {              /* s: index in Dot.at */
     if (cat == CAT_NONE) return 0;
+    if (cat == CAT_GENE) return s / 2;
     if (cat == CAT_PHASE) return c->phase;
     if (cat == CAT_IMAGE) return c->image;
     int v = P.d.image.v[c->image].value[cat];
     return v < 0 ? P.d.var[cat].n : v;
 }
 static const char *cat_value(int cat, int i) {
-    if (cat == CAT_PHASE) return PHASE[i];
+    if (cat == CAT_PHASE) return i == PHASES - 1 ? "no phase" : PHASE[i];
     if (cat == CAT_IMAGE) return P.d.image.v[i].stem;
+    if (cat == CAT_GENE) return P.d.gene[i];
     if (cat == CAT_NONE) return "all cells";
     return i >= P.d.var[cat].n ? (P.d.var[cat].n ? "no value" : "all cells") : *P.d.var[cat].value[i] ? P.d.var[cat].value[i] : "(no name)";
 }
-static const char *cat_name(int cat) { return cat == CAT_PHASE ? "cell cycle phase" : cat == CAT_IMAGE ? "image" : cat == CAT_NONE ? "none" : P.d.var[cat].name; }
+static const char *cat_name(int cat) { return cat == CAT_PHASE ? "cell cycle phase" : cat == CAT_IMAGE ? "image" : cat == CAT_GENE ? "RNA" : cat == CAT_NONE ? "none" : P.d.var[cat].name; }
 static Color phase_color(int f, bool paper) {
-    static const Color dark[] = { 0xffb9c0cb, 0xff2fa58c, 0xff8b6fd6, 0xffd97b48, 0xffdfe2e7 };
+    static const Color dark[] = { 0xffa3abb8, 0xff2fa58c, 0xff8b6fd6, 0xffd97b48, 0xffdfe2e7 };
     if (paper) return dark[f];
     return f == PHASES - 1 ? 0xff69707d : f == 0 ? 0xff8f97a5 : viewer_phase_color(PHASE[f]);
 }
+static Color gene_color(Measure m, bool paper);
 static Color cat_color(int cat, int i, bool paper) {
     static const Color light[] = { 0xff257de0, 0xfff47230, 0xff00b894, 0xfff2a600, 0xffee7fac, 0xff008a17, 0xff6a4ce2, 0xffec4647 };
     static const Color dark[] = { 0xff338ced, 0xffe76624, 0xff00a888, 0xffd28e05, 0xffe24d8b, 0xff0aac23, 0xff9887ef, 0xffeb6263 };
     if (cat == CAT_PHASE) return phase_color(i, paper);
+    if (cat == CAT_GENE) return gene_color((Measure){ M_RNA, i }, paper);
     if (cat < 0 || cat >= VARS || i >= P.d.var[cat].n || i >= COUNT(dark)) return paper ? 0xff8a8f99 : 0xff8f97a5;      /* a ninth one gets no colour of its own: the name says which it is */
     return paper ? light[i] : dark[i];
 }
@@ -520,7 +555,8 @@ static Color gene_color(Measure m, bool paper) {
     Color c = viewer_colormap_color(P.d.cmap[m.gene]);
     return paper ? color_mix(c, 0xff000000, 0.28) : viewer_marker_color(P.d.cmap[m.gene], true);
 }
-static Color dot_color(const Dot *c, bool paper) { return P.colour == CAT_NONE ? gene_color(P.up, paper) : cat_color(P.colour, cat_of(c, P.colour), paper); }
+static Measure up_of(int s) { return genes_shown() ? (Measure){ P.up.kind, s / 2 } : P.up; }      /* what the spot s of a cell shows */
+static Color dot_color(const Dot *c, int s, bool paper) { return P.colour == CAT_NONE ? gene_color(up_of(s), paper) : cat_color(P.colour, cat_of(c, s, P.colour), paper); }
 
 static int by_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 static double median(float *v, int n) {
@@ -537,81 +573,138 @@ static double nice_step(double top) {
 static double axis_end(Measure m, double most) { double step = nice_step(most); return is_share(m) ? 100 : MAX(ceil(most * 1.02 / step) * step, step); }
 static double way(void) { double t = ui_since(P.changed, 0.45); return t * t * (3 - 2 * t); }
 static bool columns(void) { return P.up.kind == M_PHASE || !P.numbers; }
+/* Mother and bud of a cell as two dots with a line between them: in the plot of RNAs per cell, where the columns are wide enough. */
+static bool can_pair(void) { return columns() && P.up.kind == M_RNA; }
+static int hue_count(bool pairs) { return columns() && P.up.kind != M_PHASE && P.colour != P.split && !(pairs && P.colour == CAT_PHASE) ? cat_count(P.colour) : 1; }
+static int lane_count(int width) {
+    P.narrow = false;
+    if (!P.pairs || !can_pair()) return 1;
+    bool any = false;
+    for (int i = 0; i < P.d.dot.n && !any; i++) any = P.d.dot.v[i].budded;
+    if (!any) return 1;
+    int n = MIN(cat_count(P.split), COLUMNS) * hue_count(true) * 3;
+    P.narrow = n > COLUMNS || width / n < S(30);
+    return P.narrow ? 1 : 3;
+}
+static float part_of(const Dot *c, int part) {                  /* the number of the dot (an even part) or of the bud next to it (an odd one); -1: no dot */
+    Measure m = up_of(part);
+    float v = measure(c, m);
+    if (P.lanes == 1 || v < 0 || !c->budded) return part & 1 ? -1 : v;
+    float bud = MAX(c->bud[m.gene], 0);
+    return part & 1 ? bud : v - bud;
+}
+/* The shape behind the dots: a kernel density of the numbers in the column (Scott's width), folded back at 0 (and at 100 for a share),
+   so that nothing lies outside what is possible. Only between the smallest and the largest number, and not for less than 10 cells. */
+enum { FEWEST = 10 };
+static void shape_of(Column *q, const float *v, int n, bool share) {      /* v is sorted */
+    q->hi = q->lo = 0;
+    if (n < FEWEST || v[n - 1] <= v[0]) return;
+    double mean = 0, var = 0, most = 0, sum[STEPS + 1];
+    for (int i = 0; i < n; i++) mean += v[i] / (double)n;
+    for (int i = 0; i < n; i++) var += (v[i] - mean) * (v[i] - mean) / (n - 1.0);
+    double h = MAX(sqrt(var) * pow(n, -0.2), (v[n - 1] - v[0]) / 200.0);
+    for (int s = 0; s <= STEPS; s++) {
+        double y = v[0] + (v[n - 1] - v[0]) * (double)s / STEPS;
+        sum[s] = 0;
+        for (int i = 0; i < n; i++) {
+            if (i && v[i] == v[i - 1]) continue;
+            int same = 1;
+            while (i + same < n && v[i + same] == v[i]) same++;
+            double a = (y - v[i]) / h, b = (y + v[i]) / h, c = (200 - y - v[i]) / h;
+            sum[s] += same * (exp(-a * a / 2) + exp(-b * b / 2) + (share ? exp(-c * c / 2) : 0));
+        }
+        most = MAX(most, sum[s]);
+    }
+    for (int s = 0; s <= STEPS; s++) q->shape[s] = (float)(sum[s] / most);
+    q->lo = v[0]; q->hi = v[n - 1];
+}
 static void lay_out(Rect r, bool glide) {
     Data *d = &P.d;
-    int n = d->dot.n;
+    int N = genes_shown() ? 2 * d->genes : 2, n = d->dot.n * N;                    /* spots: s = i % N of cell i / N; s even: the cell or its mother, s + 1: the bud */
+    P.parts = N;
+    for (int i = 0; i < d->dot.n; i++) for (int s = N; s < 2 * GENES; s++) d->dot.v[i].at[s] = (Spot){ .x0 = -1, .v = -1 };
     double t = way(), most = 0, most_x = 0;
-    P.laid = r;
-    float *v = NEW(float, n + 1), *w = NEW(float, n + 1);
+    P.laid = r; P.laid_scale = ui_scale;
+    float *w = NEW(float, n + 1);
     mem_free(P.col);
     P.cats = columns() ? cat_count(P.split) : 1;
-    P.hues = columns() && P.up.kind != M_PHASE && P.colour != P.split ? cat_count(P.colour) : 1;
+    P.hues = hue_count(P.lanes > 1);
     if (P.cats * P.hues > COLUMNS) P.hues = 1;
     P.cats = MIN(P.cats, COLUMNS);
-    P.col = NEW(Column, P.cats * P.hues + 1);
-    int *at = NEW(int, n + 1);
+    int L = P.lanes, all = P.cats * P.hues * L;
+    P.col = NEW(Column, all + 1);
     for (int i = 0; i < n; i++) {
-        Dot *c = &d->dot.v[i];
-        v[i] = measure(c, P.up); w[i] = columns() ? 0 : measure(c, P.along);
-        if (w[i] < 0) v[i] = -1;
-        at[i] = 0;
-        if (columns()) { int a = cat_of(c, P.split); at[i] = a >= P.cats ? -1 : a * P.hues + (P.hues > 1 ? cat_of(c, P.colour) : 0); }
-        if (at[i] < 0) v[i] = -1;
-        if (v[i] >= 0) { most = MAX(most, v[i]); most_x = MAX(most_x, w[i]); P.col[at[i]].phase[c->phase]++; }
-        if (glide && c->x0 >= 0) { c->x0 += (float)((c->x1 - c->x0) * t); c->y0 += (float)((c->y1 - c->y0) * t); c->a0 += (float)((c->a1 - c->a0) * t); }
+        Dot *c = &d->dot.v[i / N];
+        Spot *q = &c->at[i % N];
+        q->v = part_of(c, i % N); w[i] = columns() ? 0 : measure(c, P.along);
+        if (w[i] < 0) q->v = -1;
+        q->col = 0;
+        if (columns()) {
+            int a = cat_of(c, i % N, P.split);
+            if (a >= P.cats) q->v = -1; else q->col = (a * P.hues + (P.hues > 1 ? cat_of(c, i % N, P.colour) : 0)) * L + (L > 1 && c->budded ? 1 + (i % N & 1) : 0);
+        }
+        if (q->v >= 0) { most = MAX(most, q->v); most_x = MAX(most_x, w[i]); P.col[q->col].phase[c->phase]++; P.col[q->col].cells++; }
+        if (glide && q->x0 >= 0) { q->x0 += (float)((q->x1 - q->x0) * t); q->y0 += (float)((q->y1 - q->y0) * t); q->a0 += (float)((q->a1 - q->a0) * t); }
     }
     P.top = axis_end(P.up, most); P.right = axis_end(P.along, most_x);
     int crowd = 1;
     float *some = NEW(float, n + 1);
     int *order = NEW(int, n + 1);
-    for (int k = 0; k < P.cats * P.hues; k++) {
-        int cells = 0;
-        for (int i = 0; i < n; i++) cells += v[i] >= 0 && at[i] == k;
-        P.col[k].cells = cells;
-        crowd = MAX(crowd, cells);
-        double group = 1.0 / P.cats, inner = group * (P.hues > 1 ? 0.9 : 1) / P.hues;
-        P.col[k].x0 = (k / P.hues) * group + (group - inner * P.hues) / 2 + (k % P.hues) * inner;
-        P.col[k].x1 = P.col[k].x0 + inner;
+    for (int k = 0; k < all; k++) {
+        crowd = MAX(crowd, P.col[k].cells);
+        int lane = k % L, h = k / L % P.hues, a = k / L / P.hues;
+        double group = 1.0 / P.cats, inner = group * (P.hues > 1 ? 0.9 : L > 1 ? 0.88 : 1) / P.hues, one = inner * (L > 1 && P.hues > 1 ? 0.94 : 1) / L;
+        P.col[k].x0 = a * group + (group - inner * P.hues) / 2 + h * inner + (inner - one * L) / 2 + lane * one;
+        P.col[k].x1 = P.col[k].x0 + one;
     }
-    P.radius = CLAMP(3.1 * sqrt(400.0 / crowd), 1.8, 4.6);        /* a few cells: larger dots */
+    P.radius = CLAMP(3.4 * sqrt(400.0 / crowd), 1.8, 5.2);        /* a few cells: larger dots */
     double px = 2.25 * P.radius * ui_scale;
     double tight = px;
     int rows = MAX((int)(r.h / px), 8);
     if ((P.up.kind == M_RNA || P.up.kind == M_BUD) && r.h / P.top > 0.68 * px) rows = (int)P.top;      /* room for a row of its own for every number */
-    for (int k = 0; columns() && P.up.kind != M_PHASE && k < P.cats * P.hues; k++) {
+    for (int k = 0; columns() && P.up.kind != M_PHASE && k < all; k++) {
         /* cells of about the same value lie side by side, so that the shape shows how many there are */
         Column *q = &P.col[k];
         int *count = NEW(int, rows + 2), *seen = NEW(int, rows + 2), m = 0, full = 1;
-        double middle = (q->x0 + q->x1) / 2, wide = MIN((q->x1 - q->x0) * r.w * 0.84, S(420));
-        for (int i = 0; i < n; i++) if (v[i] >= 0 && at[i] == k) { some[m] = v[i]; order[m++] = i; full = MAX(full, ++count[(int)(v[i] / P.top * rows + 1e-4)]); }
+        double middle = (q->x0 + q->x1) / 2, wide = MIN((q->x1 - q->x0) * r.w * (L > 1 ? 0.7 : 0.84), S(420));      /* room for the lines between mothers and buds */
+        for (int i = 0; i < n; i++) { const Spot *z = &d->dot.v[i / N].at[i % N]; if (z->v >= 0 && z->col == k) { some[m] = z->v; order[m++] = i; full = MAX(full, ++count[(int)(z->v / P.top * rows + 1e-4)]); } }
         double pitch = MIN(px, wide / full);
         tight = MIN(tight, pitch);
+        q->pitch = pitch;
         for (int z = 0; z < m; z++) {
-            Dot *c = &d->dot.v[order[z]];
-            int row = (int)(v[order[z]] / P.top * rows + 1e-4), nth = seen[row]++, side = nth & 1 ? (nth + 1) / 2 : -(nth / 2);
+            Spot *c = &d->dot.v[order[z] / N].at[order[z] % N];
+            int row = (int)(c->v / P.top * rows + 1e-4), nth = seen[row]++, side = nth & 1 ? (nth + 1) / 2 : -(nth / 2);
             c->x1 = (float)(middle + (side + (count[row] & 1 ? 0 : -0.5)) * pitch / MAX(r.w, 1));
-            c->y1 = (float)(v[order[z]] / P.top);
+            c->y1 = (float)(c->v / P.top);
         }
         q->median = median(some, m);
+        shape_of(q, some, m, is_share(P.up));
         mem_free(count); mem_free(seen);
     }
     P.radius = CLAMP(tight / 2.25 / ui_scale, 0.7 * P.radius, P.radius);    /* many cells of the same value side by side stay dots */
     for (int i = 0; i < n; i++) {
-        Dot *c = &d->dot.v[i];
-        if (!columns() && v[i] >= 0) { c->x1 = (float)(w[i] / P.right); c->y1 = (float)(v[i] / P.top); }
-        c->a1 = v[i] >= 0 && P.up.kind != M_PHASE;
-        c->c = dot_color(c, false);
-        if (c->x0 < 0) { c->x0 = c->x1; c->y0 = 0; c->a0 = 0; }    /* new: it rises from the axis */
-        if (!glide) { c->x0 = c->x1; c->y0 = c->y1; c->a0 = c->a1; }
+        Dot *c = &d->dot.v[i / N];
+        Spot *q = &c->at[i % N];
+        if (!columns() && q->v >= 0) { q->x1 = (float)(w[i] / P.right); q->y1 = (float)(q->v / P.top); }
+        if ((i % N & 1) && q->v < 0) { q->x1 = c->at[i % N - 1].x1; q->y1 = c->at[i % N - 1].y1; }      /* the bud goes back into its cell, and comes out of it */
+        q->a1 = q->v >= 0 && P.up.kind != M_PHASE;
+        q->c = dot_color(c, i % N, false);
+        if (q->x0 < 0) { q->x0 = q->x1; q->y0 = 0; q->a0 = 0; }    /* new: it rises from the axis */
+        if (!glide) { q->x0 = q->x1; q->y0 = q->y1; q->a0 = q->a1; }
     }
     for (int m = 0; m < d->image.n; m++) {
-        bool *in = NEW(bool, P.cats * P.hues);
-        for (int i = 0; i < n; i++) if (d->dot.v[i].image == m && v[i] >= 0) in[at[i]] = true;
-        for (int k = 0; k < P.cats * P.hues; k++) P.col[k].images += in[k];
+        bool *in = NEW(bool, all + 1);
+        for (int i = 0; i < n; i++) { const Spot *z = &d->dot.v[i / N].at[i % N]; if (d->dot.v[i / N].image == m && z->v >= 0) in[z->col] = true; }
+        for (int k = 0; k < all; k++) P.col[k].images += in[k];
         mem_free(in);
     }
+    u64 look = 14695981039346656037ull;
+    double parts[] = { P.up.kind, P.up.gene, P.split, P.numbers, P.cats, P.hues, L, P.top };
+    for (int i = 0; i < COUNT(parts); i++) look = (look ^ (u64)(i64)(parts[i] * 8)) * 1099511628211ull;
+    for (int k = 0; k < all; k++) look = (look ^ (u64)(i64)(P.col[k].median * 8) ^ (u64)P.col[k].cells << 32) * 1099511628211ull;
+    if (look != P.look) { P.look = look; P.shaped = ui_time(); }
     if (glide) P.changed = ui_time();
-    mem_free(v); mem_free(w); mem_free(some); mem_free(order); mem_free(at);
+    mem_free(w); mem_free(some); mem_free(order);
 }
 
 /* ================================================================================== the plot */
@@ -626,6 +719,7 @@ static void cell_text(char *tip, size_t cap, const Dot *c, int more) {
     const Data *d = &P.d;
     size_t n = (size_t)snprintf(tip, cap, "%s, cell %d", d->image.v[c->image].stem, c->label);
     if (c->phase < PHASES - 1 && n < cap) n += (size_t)snprintf(tip + n, cap - n, "  (%s)", PHASE[c->phase]);
+    if (c->phase == PHASES - 1 && n < cap) n += (size_t)snprintf(tip + n, cap - n, "\nno phase: %s", WHY[c->why].text);
     for (int g = 0; g < d->genes && n < cap; g++) if (c->total[g] >= 0) {
         n += (size_t)snprintf(tip + n, cap - n, "\n%s: %.0f", d->gene[g], c->total[g]);
         if (c->budded && n < cap) n += (size_t)snprintf(tip + n, cap - n, ", %.0f in the bud", c->bud[g]);
@@ -634,6 +728,27 @@ static void cell_text(char *tip, size_t cap, const Dot *c, int more) {
 }
 static void number(char *t, size_t cap, double v, bool share) { snprintf(t, cap, v >= 10 || v == floor(v) ? "%.0f%s" : "%.1f%s", v, share ? " %" : ""); }
 
+static bool has(const Dot *c) { for (int s = 0; s < P.parts; s++) if (c->at[s].v >= 0) return true; return false; }       /* it is in the plot */
+/* "15 cells without a phase: 12 no bud, but ...; 3 ..." of the cells in view, or of one category; false: there are none */
+static bool why_text(char *t, size_t cap, int k, const char *between) {
+    int n[WHYS] = {0}, all = 0, kinds = 0;
+    for (int i = 0; i < P.d.dot.n; i++) {
+        const Dot *c = &P.d.dot.v[i];
+        if (c->phase < PHASES - 1 || !has(c) || (k >= 0 && cat_of(c, 0, P.split) != k)) continue;
+        n[c->why]++; all++;
+    }
+    if (!all) return false;
+    for (int w = 0; w < WHYS; w++) kinds += n[w] > 0;
+    size_t at = (size_t)snprintf(t, cap, k < 0 ? "%d cell%s without a cell cycle phase: " : "", all, all == 1 ? "" : "s");
+    for (bool first = true;; first = false) {                   /* the most frequent first */
+        int most = 0;
+        for (int w = 1; w < WHYS; w++) if (n[w] > n[most]) most = w;
+        if (!n[most] || at >= cap) break;
+        at += (size_t)snprintf(t + at, cap - at, kinds > 1 ? "%s%d with %s" : "%s%.0d%s", first ? "" : between, kinds > 1 ? n[most] : 0, WHY[most].text);
+        n[most] = 0;
+    }
+    return true;
+}
 static void draw_phases(Rect p, const Ink *ink, bool can) {
     double pitch = (double)p.w / MAX(P.cats, 1);
     for (int k = 0; k < P.cats; k++) {
@@ -647,98 +762,168 @@ static void draw_phases(Rect p, const Ink *ink, bool can) {
             if (!c->phase[f]) { y -= h; continue; }
             Rect b = rect(x, (int)(y - h + 0.5), w, MAX((int)(y + 0.5) - (int)(y - h + 0.5) - S(2), 1));
             y -= h;
-            Color fill = phase_color(f, ink->paper);
+            Color fill = ink->paper ? phase_color(f, true) : color_mix(ink->back, phase_color(f, false), 0.88);
             int here = 0;
-            for (int i = 0; P.selected && i < P.d.dot.n; i++) here += P.d.dot.v[i].sel && P.d.dot.v[i].phase == f && cat_of(&P.d.dot.v[i], P.split) == k;
+            for (int i = 0; P.selected && i < P.d.dot.n; i++) here += P.d.dot.v[i].sel && P.d.dot.v[i].phase == f && cat_of(&P.d.dot.v[i], 0, P.split) == k;
             if (P.selected && !ink->paper) {                      /* bright as far as its cells are selected */
                 draw_round(b, S(4), color_alpha(fill, 0.3));
                 int part = (int)(b.h * (double)here / c->phase[f] + 0.5);
                 if (part) draw_round(rect(b.x, b.y + b.h - part, b.w, part), S(4), fill);
             } else draw_round(b, S(4), fill);
-            char t[160];
-            const char *name = f == PHASES - 1 ? "not known" : PHASE[f];
+            char t[900];
+            const char *name = cat_value(CAT_PHASE, f);
             snprintf(t, sizeof t, "%s  %.0f %%", name, 100.0 * c->phase[f] / all);
             bool dark = ink->paper ? f == 2 || f == 1 : f == PHASES - 1 || (P.selected && here * 2 < c->phase[f]);
             if (b.h >= S(15) && text_width(t, FONT_NORMAL) < w - S(8)) draw_text_in(b, t, FONT_NORMAL, dark ? 0xffffffff : 0xff20242b, ALIGN_CENTER);
             if (can && ui_hovered(b) && !P.drag) {
-                snprintf(t, sizeof t, "%s, %s: %d of %d cells\nClick to select them", cat_value(P.split, k), name, c->phase[f], c->cells);
+                int n = snprintf(t, sizeof t, "%s, %s: %d of %d cells\n", cat_value(P.split, k), name, c->phase[f], c->cells);
+                if (f == PHASES - 1 && n > 0 && n < (int)sizeof t && why_text(t + n, sizeof t - (size_t)n, k, "\n")) n = (int)strlen(t), snprintf(t + n, sizeof t - (size_t)n, "\n");
+                n = (int)strlen(t);
+                snprintf(t + n, sizeof t - (size_t)n, "Click to select them");
                 draw_round_frame(b, S(4), S(1), 0xffffffff);
                 ui_tooltip_now(t);
                 ui_cursor(CUR_HAND);
                 if (ui_mouse_pressed(0)) {
                     bool add = ui_mods() & MOD_SHIFT;
-                    for (int i = 0; i < P.d.dot.n; i++) { Dot *q = &P.d.dot.v[i]; bool in = q->phase == f && cat_of(q, P.split) == k; q->sel = in || (add && q->sel); }
+                    for (int i = 0; i < P.d.dot.n; i++) { Dot *q = &P.d.dot.v[i]; bool in = q->phase == f && cat_of(q, 0, P.split) == k; q->sel = in || (add && q->sel); }
                     selection_changed();
                 }
             }
         }
     }
 }
+static void place(const Dot *c, int part, Rect p, double t, double *x, double *y) {
+    const Spot *q = &c->at[part];
+    *x = p.x + (q->x0 + (q->x1 - q->x0) * t) * p.w;
+    *y = p.y + p.h - (q->y0 + (q->y1 - q->y0) * t) * p.h;
+}
+static Color column_color(int g, bool paper) {                 /* of the shape behind the dots */
+    if (P.colour == CAT_NONE) return P.split == CAT_GENE ? cat_color(CAT_GENE, g / P.lanes / P.hues, paper) : gene_color(P.up, paper);
+    if (P.colour == P.split) return cat_color(P.split, g / P.lanes, paper);
+    return P.hues > 1 ? cat_color(P.colour, g / P.lanes % P.hues, paper) : paper ? 0xff8a8f99 : 0xff8f97a5;
+}
+/* sides: 1 the left half, 2 the right half, 3 both. Mothers have the left half and buds the right one: the lines between them stay free */
+static void draw_shape(Rect p, const Column *q, Color c, Color back, int sides, double alpha) {
+    double mid = p.x + (q->x0 + q->x1) / 2 * p.w, half = MIN((q->x1 - q->x0) * p.w * (sides == 3 ? 0.42 : 0.55), 170 * ui_scale), y0 = p.y + p.h - q->hi / P.top * p.h, y1 = p.y + p.h - q->lo / P.top * p.h;
+    if (q->hi <= q->lo || alpha <= 0.01 || y1 - y0 < 2) return;
+    for (int y = (int)ceil(y0); y < (int)floor(y1); y++) {
+        double f = (y1 - y - 0.5) / (y1 - y0) * STEPS;
+        int s = CLAMP((int)f, 0, STEPS - 1);
+        double w = half * (q->shape[s] + (q->shape[s + 1] - q->shape[s]) * CLAMP(f - s, 0, 1));
+        int x = (int)((sides & 1 ? mid - w : mid) + 0.5);
+        draw_rect(rect(x, y, (int)((sides & 2 ? mid + w : mid) + 0.5) - x, 1), color_alpha(c, 0.15 * alpha));
+    }
+    Color edge = color_mix(back, c, 0.55 * alpha);              /* solid: the pieces of the edge overlap */
+    for (int s = 0; s < STEPS; s++) for (int side = -1; side <= 1; side += 2)
+        if (sides & (side < 0 ? 1 : 2))
+            draw_line(mid + side * half * q->shape[s], y1 + (y0 - y1) * s / STEPS, mid + side * half * q->shape[s + 1], y1 + (y0 - y1) * (s + 1) / STEPS, 1.2 * ui_scale, edge);
+}
+/* the median of a column: a bar behind the dots, so that it hides none of them, with its number beside it */
+static void draw_median(Rect p, const Ink *ink, int g) {
+    const Column *c = &P.col[g];
+    double k = ui_scale, w = (c->x1 - c->x0) * p.w, x0 = p.x + c->x0 * p.w, mid = x0 + w / 2, half = MIN(w * (P.lanes > 1 ? 0.30 : 0.34), S(90)), at = c->median / P.top;
+    if (!c->cells) return;
+    if (!ink->paper) { ui_push_id("column", g); at = ui_ease(ui_id("median"), at, 0.45); ui_pop_id(); }
+    double y = p.y + p.h - at * p.h;
+    draw_line(mid - half, y, mid + half, y, 2.6 * k, ink->text);
+    char num[32];
+    number(num, sizeof num, c->median, is_share(P.up));
+    int style = P.hues * P.lanes > 1 ? FONT_SMALL | FONT_BOLD : FONT_NORMAL | FONT_BOLD, tw = text_width(num, style), nx = (int)(mid + half) + S(6);
+    if (nx + tw > x0 + w + S(P.lanes > 1 ? 16 : 8)) return;
+    draw_round(rect(nx - S(2), (int)y - S(9), tw + S(4), S(18)), S(4), color_alpha(ink->back, 0.75));
+    draw_text_in(rect(nx, (int)y - S(9), tw + S(4), S(18)), num, style, ink->text, ALIGN_LEFT);
+}
 static void draw_dots(Rect p, const Ink *ink, bool can) {
     Data *d = &P.d;
+    int N = P.parts, n = N * d->dot.n;
     double t = ink->paper ? 1 : way(), k = ui_scale, radius = P.radius * k, near = 9 * k;
     int hit = -1, mx = ui_mouse_x(), my = ui_mouse_y();
     bool over = can && ui_hovered(p) && t >= 1 && !P.drag;
-    double alpha = columns() ? (P.radius > 3.4 ? 0.85 : 0.7) : 0.62;      /* cells with the same two numbers lie on each other: the place gets brighter */
-    for (int pass = 0; pass < 2; pass++) for (int i = 0; i < d->dot.n; i++) {      /* the selected ones on top */
-        const Dot *c = &d->dot.v[i];
-        double a = ink->paper ? c->a1 : c->a0 + (c->a1 - c->a0) * t;
+    double alpha = columns() ? 0.92 : 0.66;      /* cells with the same two numbers lie on each other: the place gets brighter */
+    double shown = ink->paper ? 1 : ui_since(P.shaped, 0.5);
+    for (int g = 0; columns() && g < P.cats * P.hues * P.lanes; g++) draw_shape(p, &P.col[g], column_color(g, ink->paper), ink->back, P.lanes == 1 || g % P.lanes == 0 ? 3 : g % P.lanes, shown * (P.selected && !ink->paper ? 0.55 : 1));
+    /* a line from every mother to its bud: fainter when there are many, so that they stay lines */
+    int linked = 0;
+    for (int i = 1; P.lanes > 1 && i < n; i += 2) linked += d->dot.v[i / N].at[i % N].a1 > 0;
+    double thread = CLAMP(0.75 * sqrt(30.0 * P.cats * P.hues / MAX(linked, 1)), 0.16, 0.55);
+    for (int pass = 0; pass < 2; pass++) for (int i = 1; i < n; i += 2) {
+        const Dot *c = &d->dot.v[i / N];
+        const Spot *q = &c->at[i % N];
+        double a = ink->paper ? q->a1 : q->a0 + (q->a1 - q->a0) * t;
         if (a <= 0.01 || (P.selected && c->sel) != pass) continue;
-        double x = p.x + (c->x0 + (c->x1 - c->x0) * t) * p.w, y = p.y + p.h - (c->y0 + (c->y1 - c->y0) * t) * p.h;
-        Color col = ink->paper ? dot_color(c, true) : c->c;
+        double x0, y0, x1, y1;
+        place(c, i % N - 1, p, t, &x0, &y0); place(c, i % N, p, t, &x1, &y1);
+        if (pass) draw_line(x0, y0, x1, y1, 1.8 * k, color_alpha(ink->text, 0.9 * a));
+        else draw_line(x0, y0, x1, y1, 1.2 * k, color_alpha(ink->paper ? dot_color(c, i % N, true) : q->c, a * (P.selected ? 0.5 * thread : thread)));
+    }
+    for (int g = 0; columns() && g < P.cats * P.hues * P.lanes; g++) draw_median(p, ink, g);
+    for (int pass = 0; pass < 2; pass++) for (int i = 0; i < n; i++) {      /* the selected ones on top */
+        const Dot *c = &d->dot.v[i / N];
+        const Spot *q = &c->at[i % N];
+        double a = ink->paper ? q->a1 : q->a0 + (q->a1 - q->a0) * t, x, y;
+        if (a <= 0.01 || (P.selected && c->sel) != pass) continue;
+        place(c, i % N, p, t, &x, &y);
+        Color col = ink->paper ? dot_color(c, i % N, true) : q->c;
+        bool none = P.colour == CAT_PHASE && c->phase == PHASES - 1;      /* no phase: an open dot */
+        if (none) col = phase_color(0, ink->paper);
+        if (i & 1) col = color_mix(col, 0xffffffff, 0.45);        /* buds are lighter than mothers */
+        /* a thin edge keeps neighbours apart; not where they lie over each other, it would hide those below */
+        double apart = columns() && q->col < P.cats * P.hues * P.lanes ? CLAMP((P.col[q->col].pitch * (ink->paper ? k / P.laid_scale : 1) / (2 * radius) - 0.8) / 0.2, 0, 1) : 0;
+        if (apart > 0) draw_disc(x, y, radius + 0.9 * k, color_alpha(ink->back, 0.75 * a * apart));
         if (pass) { draw_disc(x, y, radius + 1.4 * k, color_alpha(ink->text, a)); draw_disc(x, y, radius, color_alpha(col, a)); }
         else draw_disc(x, y, radius, color_alpha(col, a * (P.selected ? 0.28 : alpha)));
-        if (over && c->a1 > 0) { double q = hypot(x - mx, y - my); if (q <= near) { near = q; hit = i; } }
+        if (none) draw_disc(x, y, radius * 0.52, color_alpha(ink->back, a));
+        if (over && q->a1 > 0) { double z = hypot(x - mx, y - my); if (z <= near) { near = z; hit = i; } }
     }
     int open = open_image();
-    for (int i = 0; !ink->paper && cells_chosen() && i < d->dot.n; i++) {      /* the cell in the light on the other side */
-        const Dot *c = &d->dot.v[i];
-        if (c->image == open && c->label == cells_chosen() && c->a1 > 0) draw_ring(p.x + c->x1 * p.w, p.y + p.h - c->y1 * p.h, radius + 4 * k, 1.6 * k, 0xffffffff);
+    for (int i = 0; !ink->paper && cells_chosen() && i < n; i++) {      /* the cell in the light on the other side */
+        const Dot *c = &d->dot.v[i / N];
+        double x, y;
+        if (c->image != open || c->label != cells_chosen() || c->at[i % N].a1 <= 0) continue;
+        place(c, i % N, p, 1, &x, &y);
+        draw_ring(x, y, radius + 4 * k, 1.6 * k, 0xffffffff);
     }
-    float *some = NEW(float, d->dot.n + 1);
-    for (int g = 0; columns() && g < P.cats * P.hues; g++) {
+    float *some = NEW(float, n + 1);
+    for (int g = 0; columns() && g < P.cats * P.hues * P.lanes; g++) {
         const Column *c = &P.col[g];
-        double x0 = p.x + c->x0 * p.w, w = (c->x1 - c->x0) * p.w, mid = x0 + w / 2, half = MIN(w * 0.30, S(74));
-        if (!c->cells) { if (P.hues == 1) draw_text_in(rect((int)x0, p.y + p.h - S(28), (int)w, S(20)), "no cells", FONT_SMALL, ink->dim, ALIGN_CENTER); continue; }
-        ui_push_id("column", g);
-        double at = c->median / P.top;
-        if (!ink->paper) at = ui_ease(ui_id("median"), at, 0.45);
-        ui_pop_id();
-        double y = p.y + p.h - at * p.h;
+        double x0 = p.x + c->x0 * p.w, w = (c->x1 - c->x0) * p.w, mid = x0 + w / 2, half = MIN(w * 0.34, S(90));
+        if (!c->cells) { if (P.hues * P.lanes == 1) draw_text_in(rect((int)x0, p.y + p.h - S(28), (int)w, S(20)), "no cells", FONT_SMALL, ink->dim, ALIGN_CENTER); continue; }
         /* the images by themselves: a ring at the median of each. Cells of one image are not independent, images nearly are */
-        for (int m = 0, r = 0; c->images > 1 && c->images <= 12 && P.hues == 1 && w > S(90) && t >= 1 && m < d->image.n; m++) {
-            int n = 0;
-            for (int i = 0; i < d->dot.n; i++) if (d->dot.v[i].image == m && cat_of(&d->dot.v[i], P.split) == g) { float v = measure(&d->dot.v[i], P.up); if (v >= 0) some[n++] = v; }
-            if (!n) continue;
-            double x = mid + (r++ - (c->images - 1) / 2.0) * MIN(2 * half / c->images, 15 * k), v = median(some, n), ry = p.y + p.h - v / P.top * p.h;
+        for (int m = 0, r = 0; c->images > 1 && c->images <= 12 && P.hues == 1 && w > S(90) && P.lanes == 1 && t >= 1 && m < d->image.n; m++) {
+            int found = 0;
+            for (int i = 0; i < n; i++) { const Spot *z = &d->dot.v[i / N].at[i % N]; if (d->dot.v[i / N].image == m && z->v >= 0 && z->col == g) some[found++] = z->v; }
+            if (!found) continue;
+            double x = mid + half - 6 * k - (c->images - 1 - r++) * MIN(half / c->images, 13 * k), v = median(some, found), ry = p.y + p.h - v / P.top * p.h;
             draw_disc(x, ry, 5.6 * k, ink->back);
             draw_ring(x, ry, 3.9 * k, 1.5 * k, ink->text);
             if (over && hypot(x - mx, ry - my) < 6 * k) {
                 char tip[400], num[32];
                 number(num, sizeof num, v, is_share(P.up));
-                snprintf(tip, sizeof tip, "%s\nmedian of this image: %s (%d cells)", d->image.v[m].stem, num, n);
+                snprintf(tip, sizeof tip, "%s\nmedian of this image: %s (%d cells)", d->image.v[m].stem, num, found);
                 ui_tooltip_now(tip);
                 hit = -1; over = false;
             }
         }
-        draw_line(mid - half, y, mid + half, y, 4.5 * k, color_alpha(ink->back, 0.8));
-        draw_line(mid - half, y, mid + half, y, 2 * k, ink->text);
-        char num[32];
-        number(num, sizeof num, c->median, is_share(P.up));
-        int style = P.hues > 1 ? FONT_SMALL : FONT_NORMAL | FONT_BOLD, tw = text_width(num, style), nx = (int)(mid + half) + S(5);
-        if (nx + tw > x0 + w + S(8)) continue;
-        draw_round(rect(nx - S(2), (int)y - S(9), tw + S(4), S(18)), S(4), color_alpha(ink->back, 0.75));
-        draw_text_in(rect(nx, (int)y - S(9), tw + S(4), S(18)), num, style, ink->text, ALIGN_LEFT);
     }
     mem_free(some);
     if (hit >= 0 && over) {
+        int part = hit % N;
+        hit /= N;
         Dot *c = &d->dot.v[hit];
-        double x = p.x + c->x1 * p.w, y = p.y + p.h - c->y1 * p.h;
-        draw_disc(x, y, radius + 3.5 * k, color_alpha(c->c, 0.35));
-        draw_disc(x, y, radius + 1.5 * k, 0xffffffff);
-        draw_disc(x, y, radius, c->c);
+        double x, y, x2, y2;
+        for (int z = 1; z < N; z += 2) if (c->at[z].a1 > 0) {
+            place(c, z - 1, p, 1, &x, &y); place(c, z, p, 1, &x2, &y2);
+            draw_line(x, y, x2, y2, 2 * k, 0xffffffff);
+        }
+        for (int z = 0; z < N; z++) {                           /* with a bud: both ends of its line; with every RNA: all dots of this cell */
+            if (c->at[z].a1 <= 0) continue;
+            place(c, z, p, 1, &x, &y);
+            draw_disc(x, y, radius + 3.5 * k, color_alpha(c->at[z].c, 0.35));
+            draw_disc(x, y, radius + 1.5 * k, 0xffffffff);
+            draw_disc(x, y, radius, c->at[z].c);
+        }
         int more = 0;
-        for (int i = 0; i < d->dot.n; i++) more += i != hit && d->dot.v[i].a1 > 0 && d->dot.v[i].x1 == c->x1 && d->dot.v[i].y1 == c->y1;
+        for (int i = 0; i < d->dot.n; i++) { const Spot *q = &d->dot.v[i].at[part]; more += i != hit && q->a1 > 0 && q->x1 == c->at[part].x1 && q->y1 == c->at[part].y1; }
         char tip[700];
         cell_text(tip, sizeof tip, c, more);
         snprintf(tip + strlen(tip), sizeof tip - strlen(tip), "\nClick to select, double-click to see it");
@@ -762,8 +947,8 @@ static void draw_dots(Rect p, const Ink *ink, bool can) {
             P.drag = false;
             for (int i = 0; i < d->dot.n; i++) {
                 Dot *c = &d->dot.v[i];
-                double x = p.x + c->x1 * p.w, y = p.y + p.h - c->y1 * p.h;
-                bool in = far_ && c->a1 > 0 && x >= x0 && x <= x1 && y >= y0 && y <= y1;
+                bool in = false;
+                for (int z = 0; z < N; z++) { double x, y; place(c, z, p, 1, &x, &y); in |= far_ && c->at[z].a1 > 0 && x >= x0 && x <= x1 && y >= y0 && y <= y1; }
                 c->sel = in || (add && c->sel);
             }
             selection_changed();
@@ -774,9 +959,17 @@ static void draw_plot(Rect r, const Ink *ink, bool can) {
     draw_rect(r, ink->back);
     Rect in = rect(r.x + S(28), r.y + S(20), r.w - S(56), r.h - S(32));
     char t[200], u[100];
-    measure_name(t, sizeof t, P.up);
+    if (!ink->paper) { int lanes = lane_count(in.w - S(44)); if (lanes != P.lanes) { P.lanes = lanes; P.relay = true; } }
+    if (P.lanes > 1) snprintf(t, sizeof t, genes_shown() ? "Each RNA, in mothers and buds" : "%s RNAs in mothers and buds", P.d.gene[P.up.gene]); else measure_name(t, sizeof t, (Measure){ P.up.kind, genes_shown() ? -1 : P.up.gene });
     Rect head = cut_top(&in, S(26));
     draw_text_in(head, t, FONT_BIG | FONT_BOLD, ink->text, ALIGN_LEFT);
+    if (P.up.kind != M_PHASE) {
+        bool rings = false;
+        for (int i = 0; P.col && P.lanes * P.hues == 1 && columns() && i < P.cats; i++) rings |= P.col[i].images > 1 && P.col[i].images <= 12 && P.col[i].x1 - P.col[i].x0 > S(90) / (double)MAX(in.w, 1);
+        draw_text_in(rect(in.x, in.y - S(2), in.w, S(18)), !columns() ? "Each dot is a cell" : P.lanes > 1 ? "Each dot is a cell, its line leads to its bud. Bar: median" : rings ? "Each dot is a cell. Bar: median, ring: median of one image" : "Each dot is a cell. Bar: median",
+                     FONT_SMALL, ink->dim, ALIGN_LEFT);
+        cut_top(&in, S(12));
+    }
     /* the colours, where they are not already named below the columns */
     bool named = columns() && (P.up.kind == M_PHASE || P.colour == P.split || P.hues > 1);
     cut_left(&head, text_width(t, FONT_BIG | FONT_BOLD) + S(20));
@@ -785,11 +978,22 @@ static void draw_plot(Rect r, const Ink *ink, bool can) {
         int w = text_width(n, FONT_SMALL) + S(26);
         if (w > head.w) break;
         Rect q = cut_right(&head, w);
-        draw_disc(q.x + S(12), q.y + q.h / 2.0, 4 * ui_scale, cat_color(P.colour, i, ink->paper));
+        bool none = P.colour == CAT_PHASE && i == PHASES - 1;
+        if (none) draw_ring(q.x + S(12), q.y + q.h / 2.0, 3.2 * ui_scale, 1.7 * ui_scale, phase_color(0, ink->paper));
+        else draw_disc(q.x + S(12), q.y + q.h / 2.0, 4 * ui_scale, cat_color(P.colour, i, ink->paper));
         draw_text_in(rect(q.x + S(20), q.y, q.w - S(20), q.h), n, FONT_SMALL, ink->dim, ALIGN_LEFT);
     }
     cut_top(&in, S(14));
-    Rect names = cut_bottom(&in, columns() ? P.hues > 1 ? S(62) : S(46) : S(48));
+    /* below a plot with phases: why some cells have none. Also in the saved figure */
+    char why[900];
+    if ((P.up.kind == M_PHASE || P.colour == CAT_PHASE || (columns() && P.split == CAT_PHASE)) && P.col && why_text(why, sizeof why, -1, "; ")) {
+        Rect foot = in;
+        int h = MIN(draw_text_wrap(foot, why, FONT_SMALL, ink->dim, false), 3 * line_height(FONT_SMALL));
+        foot = cut_bottom(&in, h);
+        draw_text_wrap(foot, why, FONT_SMALL, ink->dim, true);
+        cut_bottom(&in, S(8));
+    }
+    Rect names = cut_bottom(&in, columns() ? S(46) + (P.hues > 1 ? S(16) : 0) + (P.lanes > 1 ? S(16) : 0) : S(48));
     cut_left(&in, S(44)); cut_left(&names, S(44));
     Rect p = in;
     if (p.w < S(60) || p.h < S(60)) return;
@@ -823,11 +1027,27 @@ static void draw_plot(Rect r, const Ink *ink, bool can) {
     for (int k = 0; k < P.cats; k++) {
         Rect n = rect(p.x + p.w * k / P.cats + S(3), names.y + S(6), p.w / P.cats - S(6), names.h - S(6));
         int cells = 0;
+        int budded = 0;
+        for (int z = 0; z < P.hues * P.lanes; z++) {
+            const Column *c = &P.col[k * P.hues * P.lanes + z];
+            static const char *const lane[] = { "no bud", "mother", "bud" };
+            if (P.colour == CAT_GENE && P.hues > 1) {            /* for every RNA the same cells: counted once */
+                int here = c->cells + (P.lanes > 1 && z % 3 == 0 ? c[1].cells : 0);
+                if (P.lanes == 1 || z % 3 == 0) cells = MAX(cells, here);
+                if (P.lanes > 1 && z % 3 == 1) budded = MAX(budded, c->cells);
+            } else {
+                if (P.lanes == 1 || z % 3 < 2) cells += c->cells;
+                if (P.lanes > 1 && z % 3 == 1) budded += c->cells;
+            }
+            if (P.lanes == 1) continue;
+            Rect q = rect(p.x + (int)(c->x0 * p.w) - S(3), n.y, (int)((c->x1 - c->x0) * p.w) + S(6), S(16));
+            draw_text_in(q, text_width(lane[z % 3], FONT_SMALL) <= q.w ? lane[z % 3] : z % 3 == 1 ? "m" : z % 3 ? "b" : "\xe2\x80\x93", FONT_SMALL, ink->dim, ALIGN_CENTER);
+        }
+        if (P.lanes > 1) cut_top(&n, S(16));
         for (int h = 0; h < P.hues; h++) {
-            const Column *c = &P.col[k * P.hues + h];
-            cells += c->cells;
+            const Column *c = &P.col[(k * P.hues + h) * P.lanes], *end = c + P.lanes - 1;
             if (P.hues < 2) continue;
-            Rect q = rect(p.x + (int)(c->x0 * p.w), n.y, (int)((c->x1 - c->x0) * p.w), S(16));
+            Rect q = rect(p.x + (int)(c->x0 * p.w), n.y, (int)((end->x1 - c->x0) * p.w), S(16));
             const char *name = cat_value(P.colour, h);
             int w = MIN(text_width(name, FONT_SMALL), q.w - S(10));
             if (w < S(6)) { draw_disc(q.x + q.w / 2.0, q.y + q.h / 2.0, 3.4 * ui_scale, cat_color(P.colour, h, ink->paper)); continue; }
@@ -837,7 +1057,8 @@ static void draw_plot(Rect r, const Ink *ink, bool can) {
         }
         if (P.hues > 1) cut_top(&n, S(18));
         draw_text_in(cut_top(&n, S(19)), cat_value(P.split, k), FONT_NORMAL | FONT_BOLD, ink->text, ALIGN_CENTER);
-        snprintf(t, sizeof t, P.up.kind == M_BUD || P.up.kind == M_SHARE ? "%d with a bud" : "%d cells", cells);
+        if (P.lanes > 1) snprintf(t, sizeof t, "%d cells, %d with a bud", cells, budded);
+        else snprintf(t, sizeof t, P.up.kind == M_BUD || P.up.kind == M_SHARE ? "%d with a bud" : "%d cells", cells);
         draw_text_in(cut_top(&n, S(16)), t, FONT_SMALL, ink->dim, ALIGN_CENTER);
     }
 }
@@ -853,7 +1074,7 @@ void plots_canvas(Rect r) {
         tell(r, "No counts yet", *P.problem ? P.problem : "Run steps 1-3 of the pipeline, or add a results folder on the left.");
         return;
     }
-    Ink ink = { T.canvas, 0xffffffff, T.text_dim, 0xff1c1f25, false };
+    Ink ink = { 0xff0f1115, 0xfff4f6fa, T.text_dim, 0xff1e2229, false };
     clip_push(r);
     draw_plot(r, &ink, true);
     clip_pop();
@@ -864,6 +1085,7 @@ void plots_canvas(Rect r) {
 static bool is_same(Measure a, Measure b) { return a.kind == b.kind && (a.gene == b.gene || a.kind == M_AREA || a.kind == M_PHASE); }
 static int measures(Measure *m, bool up) {
     int n = 0;
+    for (int kind = M_RNA; up && P.d.genes > 1 && kind <= M_SHARE; kind++) m[n++] = (Measure){ kind, -1 };
     for (int kind = M_RNA; kind <= M_SHARE; kind++) for (int g = 0; g < P.d.genes; g++) m[n++] = (Measure){ kind, g };
     m[n++] = (Measure){ M_AREA, 0 };
     if (up) m[n++] = (Measure){ M_PHASE, 0 };
@@ -876,18 +1098,27 @@ static Rect field(Rect *col, const char *label) {
     return row;
 }
 static void axes(Rect *col) {
-    enum { MOST = 3 * GENES + 2 };
+    enum { MOST = 3 * GENES + 5 };
     static char up_name[MOST][100], along_name[MOST][100];       /* the open list keeps pointing at them */
-    static const char *up_item[MOST], *along_item[MOST + VARS + 2], *colour_item[VARS + 2];
+    static const char *up_item[MOST], *along_item[MOST + VARS + 3], *colour_item[VARS + 3];
     Measure m[MOST];
     int n = measures(m, true), at = 0, now_at;
-    for (int i = 0; i < n; i++) { measure_name(up_name[i], sizeof up_name[i], m[i]); up_item[i] = up_name[i]; if (is_same(m[i], P.up)) at = i; }
-    if (ui_combo(field(col, "Up"), "up", up_item, n, &at, 0)) { P.up = m[at]; changed(); }
+    for (int i = 0; i < n; i++) { measure_name(up_name[i], sizeof up_name[i], m[i]); up_item[i] = up_name[i]; if (is_same(m[i], (Measure){ P.up.kind, genes_shown() ? -1 : P.up.gene })) at = i; }
+    if (ui_combo(field(col, "Up"), "up", up_item, n, &at, 0)) {
+        bool all = m[at].gene < 0;
+        P.up = (Measure){ m[at].kind, all ? P.up.gene : m[at].gene };
+        if (all && !genes_shown()) { P.numbers = false; P.split = CAT_GENE; }      /* the RNAs along, the conditions beside each other in colour */
+        if (!all && P.split == CAT_GENE) P.split = P.colour >= 0 && P.colour < P.d.vars ? P.colour : 0;
+        if (!all && P.colour == CAT_GENE) { P.colour = CAT_NONE; P.own_colour = false; }
+        changed();
+    }
     /* along: what splits the cells first, then the numbers */
-    int cat[VARS + 2], cats = 0;
+    int cat[VARS + 3], cats = 0;
+    bool every = P.d.genes > 1 && P.up.kind <= M_SHARE;
     for (int i = 0; i < P.d.vars; i++) cat[cats++] = i;
     cat[cats++] = CAT_PHASE; cat[cats++] = CAT_IMAGE;
     if (P.up.kind == M_PHASE) cat[cats - 2] = CAT_IMAGE, cats--;
+    if (every) cat[cats++] = CAT_GENE;
     at = 0;
     for (int i = 0; i < cats; i++) { along_item[i] = cat_name(cat[i]); if (!P.numbers && cat[i] == P.split) at = i; }
     n = P.up.kind == M_PHASE ? 0 : measures(m, false);
@@ -899,13 +1130,21 @@ static void axes(Rect *col) {
         if (P.numbers) P.along = m[at - cats]; else P.split = cat[at];
         changed();
     }
-    int c = 0, colour[VARS + 2];
+    int c = 0, colour[VARS + 3];
     colour[c] = CAT_NONE; colour_item[c++] = "none";
     for (int i = 0; i < P.d.vars; i++) { colour[c] = i; colour_item[c++] = P.d.var[i].name; }
     colour[c] = CAT_PHASE; colour_item[c++] = "cell cycle phase";
+    if (every && !P.numbers) { colour[c] = CAT_GENE; colour_item[c++] = "RNA"; }
     at = 0;
     for (int i = 0; i < c; i++) if (colour[i] == P.colour) at = i;
-    if (ui_combo(field(col, "Colour"), "colour", colour_item, c, &at, P.up.kind == M_PHASE ? UI_DISABLED : 0)) { P.colour = colour[at]; changed(); }
+    if (ui_combo(field(col, "Colour"), "colour", colour_item, c, &at, P.up.kind == M_PHASE ? UI_DISABLED : 0)) { P.colour = colour[at]; P.own_colour = true; changed(); }
+    if (can_pair()) {
+        Rect row = cut_top(col, ROW);
+        cut_top(col, GAP);
+        cut_left(&row, S(58));
+        if (ui_check(row, P.pairs && P.narrow ? "link (too many columns)" : "link mothers and buds", &P.pairs, 0)) changed();
+        ui_tooltip(row, P.pairs && P.narrow ? "Too many columns to show it here: choose fewer along or in colour" : "A cell with a bud becomes two dots with a line between them:\nthe RNAs in the mother and those in the bud");
+    }
 }
 static void by_hand(void) { P.unsaved = true; changed(); }
 static void new_value(Variable *v) {
@@ -991,7 +1230,7 @@ static void conditions(Rect *col) {
         if (P.painting && in && im->value[P.var] != P.given) {
             bool first = true;                                    /* a new variable comes into the plot with its first image */
             for (int m = 0; m < d->image.n; m++) first &= d->image.v[m].value[P.var] < 0;
-            if (first && P.split != P.var && P.colour != P.var) { if (columns()) P.split = P.var; else P.colour = P.var; }
+            if (first && P.split != P.var && P.colour != P.var) { if (columns() && P.split != CAT_GENE) P.split = P.var; else P.colour = P.var; }
             im->value[P.var] = P.given;
             by_hand();
         }
@@ -1117,18 +1356,53 @@ char *plots_code(void) {
     if (columns()) column_name(along, sizeof along, P.split == CAT_PHASE ? "phase" : cat_name(P.split)); else python_column(along, sizeof along, P.along);
     column_name(name, sizeof name, P.colour == CAT_PHASE ? "phase" : cat_name(P.colour));
     if (P.up.kind == M_PHASE) {
-        buf_fmt(&b, "sns.histplot(cells, x=\"%s\", hue=\"phase\", multiple=\"fill\", shrink=0.7)\nplt.ylabel(\"share of the cells\")\nsns.despine()", along);
+        buf_fmt(&b, "sns.histplot(cells, x=\"%s\", hue=\"phase\", palette=phases, multiple=\"fill\", shrink=0.7)\nplt.ylabel(\"share of the cells\")\nsns.despine()", along);
+        return b.v;
+    }
+    if (genes_shown()) {                                        /* a row for every RNA of every cell */
+        const char *tail = P.up.kind == M_BUD ? "_bud" : "", *other = P.split == CAT_GENE ? P.colour == CAT_GENE || P.colour == CAT_NONE ? "" : name : along;
+        bool two = *other && P.colour != P.split && P.colour != CAT_NONE;
+        const char *by = two ? P.colour == CAT_GENE ? "RNA" : name : P.split == CAT_GENE ? "RNA" : along;
+        if (P.up.kind != M_RNA) { buf_str(&b, "budded = cells[cells.budded].copy()\n"); data = "budded"; }
+        if (P.up.kind == M_SHARE) {
+            buf_str(&b, "for rna in [");
+            for (int g = 0; g < P.d.genes; g++) buf_fmt(&b, "%s\"%s\"", g ? ", " : "", P.d.gene[g]);
+            buf_str(&b, "]:\n    budded[rna] = 100 * budded[rna + \"_bud\"] / budded[rna]\n");
+        }
+        buf_str(&b, "colours = {");
+        for (int g = 0; g < P.d.genes; g++) buf_fmt(&b, "%s\"%s%s\": \"#%06x\"", g ? ", " : "", P.d.gene[g], tail, (unsigned)(gene_color((Measure){ M_RNA, g }, true) & 0xffffff));
+        buf_fmt(&b, "}\nrnas = %s.melt([%s%s%s], list(colours), \"RNA\", \"RNAs\")\n", data, *other ? "\"" : "", other, *other ? "\"" : "");
+        char how[400];
+        snprintf(how, sizeof how, "rnas, x=\"%s\", y=\"RNAs\", hue=\"%s\"%s", P.split == CAT_GENE ? "RNA" : along, by, str_eq(by, "RNA") ? ", palette=colours" : str_eq(by, "phase") ? ", palette=phases" : "");
+        if (two) buf_fmt(&b, "sns.boxplot(%s, fill=False, fliersize=0, legend=False)\n", how);
+        else buf_fmt(&b, "sns.violinplot(%s, inner=\"quart\", cut=0, dodge=False, alpha=0.25, legend=False)\n", how);
+        buf_fmt(&b, "sns.stripplot(%s, size=4, alpha=0.6%s)\n", how, two ? ", dodge=True" : ", legend=False");
+        buf_fmt(&b, "plt.xlabel(\"\")\nplt.ylabel(\"%s\")\nsns.despine()", P.up.kind == M_RNA ? "RNAs per cell" : P.up.kind == M_BUD ? "RNAs in the bud" : "share in the bud (%)");
         return b.v;
     }
     if (P.up.kind == M_BUD || P.up.kind == M_SHARE || (!columns() && (P.along.kind == M_BUD || P.along.kind == M_SHARE))) { buf_str(&b, "budded = cells[cells.budded].copy()\n"); data = "budded"; }
     if (P.up.kind == M_SHARE) { buf_fmt(&b, "budded[\"up\"] = 100 * budded[\"%s\"] / budded[\"%s\"]\n", up, P.d.gene[P.up.gene]); snprintf(up, sizeof up, "up"); }
     if (!columns() && P.along.kind == M_SHARE) { buf_fmt(&b, "budded[\"along\"] = 100 * budded[\"%s\"] / budded[\"%s\"]\n", along, P.d.gene[P.along.gene]); snprintf(along, sizeof along, "along"); }
-    if (P.colour != CAT_NONE) snprintf(hue, sizeof hue, ", hue=\"%s\"%s", name, columns() && P.colour != P.split ? ", dodge=True" : "");
+    bool apart = columns() && P.colour != CAT_NONE && P.colour != P.split;
+    if (P.colour != CAT_NONE) snprintf(hue, sizeof hue, ", hue=\"%s\"%s", name, P.colour == CAT_PHASE ? ", palette=phases" : "");
+    bool narrow = P.narrow, pairs = lane_count(COLUMNS * S(40)) > 1;      /* the plot itself is not drawn while the console is open */
+    P.narrow = narrow;
+    if (pairs) {
+        const char *g = P.d.gene[P.up.gene];
+        buf_fmt(&b, "# every cell with a bud: a line from the mother to its bud\npairs = cells[cells.budded].melt([\"%s\"%s%s%s], [\"%s_mother\", \"%s_bud\"], \"part\", \"RNAs\", ignore_index=False)\n",
+                along, apart ? ", \"" : "", apart ? name : "", apart ? "\"" : "", g, g);
+        buf_fmt(&b, "pairs = pairs.reset_index(names=\"cell\").sort_values(\"%s\", kind=\"stable\")\n", along);
+        buf_fmt(&b, "pairs[\"x\"] = pairs.part.str.split(\"_\").str[-1] + \"\\n\" + pairs[\"%s\"].astype(str)\n", along);
+        buf_fmt(&b, "sns.lineplot(pairs, x=\"x\", y=\"RNAs\"%s, units=\"cell\", estimator=None, marker=\"o\", lw=1, alpha=0.6%s)\n", hue, apart || P.colour == CAT_NONE ? "" : ", legend=False");
+        buf_fmt(&b, "plt.xlabel(\"\")\nplt.ylabel(\"%s RNAs\")\nsns.despine()", g);
+        return b.v;
+    }
     if (columns()) {
-        if (strstr(hue, "dodge")) buf_fmt(&b, "sns.boxplot(%s, x=\"%s\", y=\"%s\", hue=\"%s\", fill=False, fliersize=0, legend=False)\n", data, along, up, name);
-        else buf_fmt(&b, "sns.violinplot(%s, x=\"%s\", y=\"%s\", color=\"0.9\", inner=\"quart\", cut=0)\n", data, along, up);
-        buf_fmt(&b, "sns.stripplot(%s, x=\"%s\", y=\"%s\"%s, size=4, alpha=0.7)\n", data, along, up, hue);
-    } else buf_fmt(&b, "sns.scatterplot(%s, x=\"%s\", y=\"%s\"%s, alpha=0.7)\n", data, along, up, hue);
+        const char *quiet = apart ? "" : ", legend=False";
+        if (apart) buf_fmt(&b, "sns.boxplot(%s, x=\"%s\", y=\"%s\"%s, fill=False, fliersize=0, legend=False)\n", data, along, up, hue);
+        else buf_fmt(&b, "sns.violinplot(%s, x=\"%s\", y=\"%s\"%s, inner=\"quart\", cut=0, dodge=False, alpha=0.25, legend=False)\n", data, along, up, hue);
+        buf_fmt(&b, "sns.%s(%s, x=\"%s\", y=\"%s\"%s%s, size=5, alpha=0.8%s)\n", P.d.dot.n < 600 ? "swarmplot" : "stripplot", data, along, up, hue, apart ? ", dodge=True" : "", P.colour == CAT_NONE ? "" : quiet);
+    } else buf_fmt(&b, "sns.scatterplot(%s, x=\"%s\", y=\"%s\"%s, s=45, alpha=0.75)\n", data, along, up, hue);
     measure_name(title, sizeof title, P.up);
     buf_fmt(&b, "plt.ylabel(\"%s\")\n", title);
     if (!columns()) { measure_name(title, sizeof title, P.along); buf_fmt(&b, "plt.xlabel(\"%s\")\n", title); }
@@ -1194,9 +1468,9 @@ void plots_bar(Rect r) {
     if (ui_button(b, "Image", UI_PRIMARY)) plots_flip();
     ui_tooltip(b, "Turn back to the image (key F)");
     cut_left(&r, S(14));
-    b = cut_right(&r, S(78));
-    if (ui_button(b, "Python", console_open() ? UI_ON : 0)) console_toggle();
-    ui_tooltip(b, "Make your own plot of these cells with seaborn");
+    b = cut_right(&r, S(130));
+    if (ui_button(b, "Python console", console_open() ? UI_ON : 0)) console_toggle();
+    ui_tooltip(b, "Write your own plot of these cells with seaborn (key P)");
     cut_right(&r, S(6));
     b = cut_right(&r, S(62));
     if (ui_button(b, "Figure", P.d.dot.n ? 0 : UI_DISABLED)) save_as("Save this plot", "plot.png", console_open() ? ".png .pdf .svg" : ".png", figure_picked);
@@ -1225,7 +1499,9 @@ void plots_strip(Rect r) {
     where_selected(&images, &here, &before, &after, &at);
     draw_rect(r, T.window);
     Rect in = rect(r.x + S(12), r.y + S(4), r.w - S(24), ROW);
-    if (ui_button(cut_right(&in, S(54)), "Clear", UI_FLAT)) { select_none(); return; }
+    Rect clear = cut_right(&in, S(54));
+    if (ui_button(clear, "Clear", UI_FLAT) || (!A.viewer->area_wanted && !A.viewer->area_drag && ui_key(KEY_ESCAPE, 0))) { select_none(); cells_choose(A.viewer, 0, false); return; }
+    ui_tooltip(clear, "Let the cells go (Escape, or a click beside them)");
     if (images > 1 || !here) {
         Rect b = cut_right(&in, S(28));
         if (ui_button(b, "\xe2\x96\xb6", after < 0 ? UI_DISABLED : 0)) go_to(after, 0);
@@ -1246,11 +1522,19 @@ void plots_strip(Rect r) {
 
 static struct { u32 *px; int w, h; double since; } turn;       /* the side that goes away */
 static Rect side;                                              /* where it was in the last frame */
+/* a click in the image beside the selected cells: they are let go. On one of them: that one comes into the light, all stay selected */
+static void clicked(Viewer *v, i32 label) {
+    (void)v;
+    if (!P.selected) return;
+    int at = open_image();
+    for (int i = 0; label && i < P.d.dot.n; i++) if (P.d.dot.v[i].sel && P.d.dot.v[i].image == at && P.d.dot.v[i].label == label) return;
+    select_none();
+}
 void plots_flip(void) { P.wanted = true; ui_refresh(); }
 void plots_before_frame(void) {
     static char folder[2048];
     static long emptied = -1;
-    if (!viewer_picked) viewer_picked = pick;
+    if (!viewer_picked) { viewer_picked = pick; viewer_clicked = clicked; }
     A.viewer->picking = !pipeline_running() && *review_open_folder_name();
     if (strcmp(folder, review_open_folder_name()) || emptied != A.viewer->emptied) { snprintf(folder, sizeof folder, "%s", review_open_folder_name()); emptied = A.viewer->emptied; to_image(); }
     if (figure_file) figure_write();

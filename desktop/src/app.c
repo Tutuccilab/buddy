@@ -434,6 +434,10 @@ static void frame(void) {
                  A.viewer->status[0] ? T.text : T.text_off, ALIGN_LEFT);
     /* keys */
     if (ui_key('F', 0)) plots_flip();
+    if (ui_key('P', 0)) {                                       /* the Python console, from the image as well */
+        if (plots || !console_open()) console_toggle();
+        if (!plots) plots_flip();
+    }
     if (!plots) { viewer_keys(A.viewer); review_keys(); }
     if (ui_key('O', MOD_CTRL)) dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", A.outputdir, NULL, open_folder_picked, NULL);
     ui_block(false);

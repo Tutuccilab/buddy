@@ -154,6 +154,7 @@ void viewer_forget_undo(Viewer *v);
 void viewer_lines_clear(Viewer *v);                        /* removes the drawn lines (v->lines) */
 
 extern void (*viewer_picked)(Viewer *v, Area a, bool click);   /* cells were asked for with Shift: those in this area, or the one at its corner */
+extern void (*viewer_clicked)(Viewer *v, i32 label);       /* a click with the move tool: the cell under it, 0: none */
 
 /* the parts of the window */
 extern bool (*viewer_empty)(Rect r);

@@ -91,15 +91,20 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 ## Plots: the image turned over
 - **Plots** below the image (or the key F) turns it over: every dot is one cell of the results, with the median of every group and a small ring for the
   median of every image. **Image** (or F) turns back. *Up*, *Along* and *Colour* on the left choose what is shown: RNAs per cell, in the bud, the share in the
-  bud, cell size, or the cell cycle phases.
+  bud, cell size, or the cell cycle phases. *Each RNA* puts all of them in one plot, and *RNA* can be chosen along or in colour, like a condition.
+- **link mothers and buds**: a cell with a bud becomes two dots, the RNAs in the mother and those in the bud, with a line between them. Cells without
+  a bud stand beside them.
+- The shape behind the dots shows how many cells there are around each number (a kernel density with Scott's width, folded back at 0, drawn from the
+  smallest to the largest number, for 10 cells or more).
+- Cells without a cell cycle phase are open dots; the line below the plot says why they have none (the column `why` of `cell_cycle.csv`).
 - Drag over dots or click them (Shift adds) and turn back: those cells are lit in the images, the others are dim, and the arrows above the image go to
   the next image with selected cells. It works the other way round too: hold Shift and drag over cells in the image, then turn it over.
-  A double-click on a dot opens the image of that cell.
+  A double-click on a dot opens the image of that cell. Escape, or a click in the image beside the selected cells, lets them go.
 - Conditions: the names of files, folders and experiments give a first guess. `+  New` makes a condition; type its name and click, or drag over, its
   images. `+  Variable` is for a second thing that differs, for example the time. They are kept in `plot_labels.json` in the output folder; the results
   themselves are not changed. `+  Add folder...` shows the results of another output folder next to these.
 - **Table** saves all cells with their conditions as one csv file, **Figure** saves the plot as a picture on white.
-- **Python** opens a console for plots of your own, with pandas as `pd`, matplotlib as `plt` and seaborn as `sns`. It starts with the code of the plot on
+- **Python console** (or the key P, also from the image) opens a console for plots of your own, with pandas as `pd`, matplotlib as `plt` and seaborn as `sns`. It starts with the code of the plot on
   screen. `cells` has one row per cell; `select(cells[cells.SRL1 > 20])` selects cells, also in the images. Ctrl+Enter runs. Figure then saves
   .png, .pdf or .svg.
   buddy brings no Python along: it uses one on the computer that has seaborn, first the one of the Python version of buddy (`buddy-app`), otherwise

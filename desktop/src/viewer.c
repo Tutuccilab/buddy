@@ -1159,6 +1159,7 @@ static void ghost_draw(const Viewer *v) {
     }
 }
 void (*viewer_picked)(Viewer *v, Area a, bool click);
+void (*viewer_clicked)(Viewer *v, i32 label);
 bool (*viewer_empty)(Rect r);
 void (*viewer_over)(Viewer *v, Rect r);
 static Area area_between(const Viewer *v, double y0, double x0, double y1, double x1) {
@@ -1261,6 +1262,7 @@ void viewer_canvas(Viewer *v, Rect r) {
                 Layer *cells = viewer_find(v, "DIC masks");
                 i32 label = cells && cells->kind == LAYER_LABELS && cells->visible ? viewer_label_at(cells, 0, (int)floor(iy), (int)floor(ix)) : 0;
                 cells_choose(v, label, false);
+                if (viewer_clicked) viewer_clicked(v, label);
             }
         }
         else {

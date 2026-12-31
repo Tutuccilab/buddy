@@ -999,7 +999,7 @@ bool view3d_canvas(Viewer *v, Rect r) {
         tip = spot;
         cell = 0;
     }
-    if (was_down && !V.dragging && !V.panning && !V.moved && hover) { int x, y; cells_choose(v, cell_under(v, &cam, &x, &y), false); }
+    if (was_down && !V.dragging && !V.panning && !V.moved && hover) { int x, y; i32 at = cell_under(v, &cam, &x, &y); cells_choose(v, at, false); if (viewer_clicked) viewer_clicked(v, at); }
     cells_canvas_3d(v, r, free_hand && cell, !tip, py0, px0, place_level);
     char height[40] = "";
     if (V.height > 1.01) snprintf(height, sizeof height, "   height \xc3\x97%.1f", V.height);

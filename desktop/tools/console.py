@@ -18,14 +18,18 @@ try:
 except ImportError as e:
     say(missing=str(e.name or e)); sys.exit()
 sns.set_theme(style="ticks", palette=["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"])
-plt.rcParams.update({"svg.fonttype": "none", "pdf.fonttype": 42})
+grey = "#3b414c"
+plt.rcParams.update({"svg.fonttype": "none", "pdf.fonttype": 42, "font.size": 11, "axes.labelsize": 12, "axes.titlesize": 14, "axes.titleweight": "bold",
+                     "axes.titlelocation": "left", "axes.edgecolor": "#aeb4bf", "axes.linewidth": 1, "axes.labelcolor": grey, "text.color": "#16181c",
+                     "xtick.color": grey, "ytick.color": grey, "xtick.major.size": 0, "ytick.major.size": 0, "axes.grid": True, "axes.grid.axis": "y",
+                     "axes.axisbelow": True, "grid.color": "#e9ebef", "grid.linewidth": 1, "legend.frameon": False})
 chosen = None
 def select(cells):
     """Selects these cells in buddy: select(cells[cells.SRL1 > 20]), or select(cells.SRL1 > 20)"""
     global chosen
     if isinstance(cells, pd.Series) and cells.dtype == bool: cells = cells[cells]
     chosen = [int(i) for i in cells.index]
-space = {"np": np, "pd": pd, "plt": plt, "sns": sns, "select": select, "__name__": "console"}
+space = {"np": np, "pd": pd, "plt": plt, "sns": sns, "select": select, "phases": {"G1": "#a3abb8", "S": "#2fa58c", "G2": "#8b6fd6", "M": "#d97b48", "NA": "#dfe2e7"}, "__name__": "console"}
 figure = None
 def run(code):
     tree = ast.parse(code, "console")
