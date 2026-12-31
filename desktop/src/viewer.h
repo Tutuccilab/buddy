@@ -156,6 +156,7 @@ void viewer_lines_clear(Viewer *v);                        /* removes the drawn 
 extern bool (*viewer_empty)(Rect r);
 extern void (*viewer_over)(Viewer *v, Rect r);              /* drawn over the layers of an open image */
 extern bool viewer_no_fade;                                 /* what viewer_over draws changes by itself: no fading from the last picture */
+extern bool viewer_covered;                                 /* viewer_over lies over the whole image: no cell lights up under the mouse */
 void viewer_wipe(void);                                     /* the next picture takes the place of this one from left to right */                       /* draws the canvas while no image is open; false: the card with the first steps */
 void viewer_canvas(Viewer *v, Rect r);
 /* for the 3D view: the images and masks of one plane in one picture (v->w x v->h, NULL: not wanted), and how the shown z-stacks are to be drawn

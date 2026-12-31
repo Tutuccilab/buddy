@@ -6,6 +6,7 @@
 #include <math.h>
 #include "app.h"
 #include "stage.h"
+#include "land.h"
 #include "check.h"
 #include "imgproc.h"
 
@@ -360,6 +361,7 @@ static void read_done(void *ctx, const char *error) {
     A.viewer->fit = true;
     viewer_changed(A.viewer);
     stage_end();
+    land_end();
     forget();
     set_status(false, "%d channel(s) read from %s. Only the first channel is shown: tick the others in the layer list.", j->channels, path_name(j->vsi));
     plat_title("spot tuning - buddy");
@@ -380,6 +382,7 @@ static void values_of_config(void) {
    "Try it on other images" looks beside. */
 static void of_pipeline(void) {
     stage_end();
+    land_end();
     forget();
     values_of_config();
     N.vsi[0] = N.dic[0] = 0;
@@ -841,14 +844,15 @@ static void threshold_tab(Rect *col) {
 }
 
 /* ---- Decompose ---- */
-typedef struct { Arr in; Area area; Table spots; EngineDecompose out; double scale[3], radius[3], alpha, beta, gamma, threshold; char channel[48]; } DecomposeJob;
+typedef struct { Arr in; Area area; Table spots; EngineDecompose out; double scale[3], radius[3], alpha, beta, gamma, threshold; char channel[48]; bool land; int oy, ox; } DecomposeJob;
 static void move_rows(Table t, i64 y, i64 x) { for (int i = 0; i < t.n; i++) { i64 *row = t.v + (size_t)i * (size_t)t.cols; row[1] += y; row[2] += x; } }
 static void decompose_work(void *ctx) {
     DecomposeJob *j = ctx;
     Area lies = wider(j->area, MARGIN, j->in);
     Arr part = cut_out(j->in, lies);
     move_rows(j->spots, -lies.y0, -lies.x0);
-    j->out = engine_decompose(part, j->spots, j->scale, j->radius, j->alpha, j->beta, j->gamma);
+    j->out = engine_decompose(part, j->spots, j->scale, j->radius, j->alpha, j->beta, j->gamma, j->land);
+    j->oy = lies.y0; j->ox = lies.x0;
     if (part.p != j->in.p) arr_free(&part);
     move_rows(j->out.spots, lies.y0, lies.x0);
     move_rows(j->out.regions, lies.y0, lies.x0);
@@ -863,6 +867,7 @@ static void decompose_done(void *ctx, const char *error) {
     r->z_range = 0;                                            /* on their own plane, as rings around the spots */
     spots_layer(name, j->channel, j->out.spots, SYM_DOT, 10);
     set_status(false, "%d dense region(s), %d spot(s) after decomposition in %s.", j->out.regions.n, j->out.spots.n, j->channel);
+    if (j->out.land) land_show(j->out.land, j->out.spots, j->out.regions, j->oy, j->ox, channel_color(j->channel));
     mem_free(regions); mem_free(name); mem_free(j->out.spots.v); mem_free(j->out.regions.v);
     free(j);
 }
@@ -896,6 +901,8 @@ static void decompose_tab(Rect *col) {
             for (int i = 0; i < l->points.n; i++) { j->spots.v[3 * i] = (i64)l->points.v[i].z; j->spots.v[3 * i + 1] = (i64)l->points.v[i].y; j->spots.v[3 * i + 2] = (i64)l->points.v[i].x; }
             j->area = area_now(j->in);
             for (int i = 0; i < j->spots.n; i++) if (!in_area(j->area, (double)j->spots.v[3 * i + 1], (double)j->spots.v[3 * i + 2])) j->area = whole_of(j->in);      /* spots of another run */
+            j->land = ui_motion;
+            land_end();
             app_job("Decomposing dense regions\xe2\x80\xa6", decompose_work, decompose_done, j);
         }
     }
@@ -909,7 +916,7 @@ static void decompose_tab(Rect *col) {
     }
     cut_top(col, GAP);
     app_note(col, "Splits bright, dense regions into single molecules (Big-FISH decompose_dense). The same settings are used for every channel. "
-             "Gives \"<channel> dense regions\" (rings) and \"<channel> spots decomposed\" (crosses).", false);
+             "Gives \"<channel> dense regions\" (rings) and \"<channel> spots decomposed\" (dots).", false);
 }
 
 void tuning_panel(Rect r) {

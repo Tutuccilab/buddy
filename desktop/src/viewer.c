@@ -1187,7 +1187,7 @@ static void area_draw(const Viewer *v, Area a, bool drag) {
     draw_line(cx - d, cy - d, cx + d, cy + d, 1.6 * k, on ? 0xffffffff : 0xff181b21);
     draw_line(cx - d, cy + d, cx + d, cy - d, 1.6 * k, on ? 0xffffffff : 0xff181b21);
 }
-bool viewer_no_fade;
+bool viewer_no_fade, viewer_covered;
 void viewer_canvas(Viewer *v, Rect r) {
     ghost_catch(v, r);
     if (v->doomed) {
@@ -1335,8 +1335,8 @@ void viewer_canvas(Viewer *v, Rect r) {
     }
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
     if (viewer_over && v->w > 0) { clip_push(r); viewer_over(v, r); clip_pop(); }
-    if (v->areas && v->w > 0 && (v->area_drag || v->area_on)) area_draw(v, v->area_drag ? area_between(v, v->line_y, v->line_x, iy, ix) : v->area, v->area_drag);
-    cells_canvas(v, r, hover && !v->area_drag && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
+    if (v->areas && v->w > 0 && !viewer_covered && (v->area_drag || v->area_on)) area_draw(v, v->area_drag ? area_between(v, v->line_y, v->line_x, iy, ix) : v->area, v->area_drag);
+    cells_canvas(v, r, hover && !viewer_covered && !v->area_drag && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
     ghost_draw(v);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
     if (tool == TOOL_LINE && !v->lining && !v->panning && (hover || v->grab >= 0)) {

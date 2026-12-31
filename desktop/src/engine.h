@@ -126,9 +126,19 @@ EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *netwo
 /* the folders with the model files besides "models" next to the program (see find_weights in pipeline.c) */
 void engine_models_folders(const char *chosen, const char *worked);
 const char *engine_models_found_in(void);
-typedef struct { Table spots, regions; } EngineDecompose;                           /* spots: z, y, x; dense regions: z, y, x, nb_rna, area */
+/* The landscape the dense regions stand out of, for the window to draw once the result is there: the brightest pixel of all
+   planes of the denoised stack, with the molecule that was fitted. A thread of its own makes it after the calculation. */
+typedef struct {
+    int h, w;
+    float *v; int ready;           /* h x w, where the brightness of one mRNA is 1 (ready 2: there was no memory for it) */
+    double level;                  /* dense regions are higher than this */
+    double sigma_z, sigma_yx;      /* pixels: the gaussian of one mRNA */
+    int refs;
+} EngineLand;
+void engine_land_release(EngineLand *k);
+typedef struct { Table spots, regions; EngineLand *land; } EngineDecompose;                           /* spots: z, y, x; dense regions: z, y, x, nb_rna, area */
 EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3], const double radius_nm[3],
-                                 double alpha, double beta, double gamma);
+                                 double alpha, double beta, double gamma, bool want_land);       /* land: NULL when not wanted, or without a molecule */
 
 /* ---- 5. bud masks by hand (buddy/buds/bud_tools.py); masks are h x w, cells I32, buds U8 ----------------------- */
 #ifndef BUD_MASK_VALUE
