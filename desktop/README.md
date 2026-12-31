@@ -85,8 +85,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - An image that the pipeline opened can be used in Spot tuning at once, with the values it was computed with. Its z-stacks are read when Run
   needs them. The results of the pipeline stay as they are.
 - Detect, after Run: "Try it on other images" shows three other images of the folder below this one. Their spots follow the threshold slider.
-  With Glint they show Glint's spots, with a cut of its own for every image. On a graphics card it looks at whole images, else (Glint is slow) at the
-  busiest 768 x 768 pixels of each; with an area selected at a part of that size, at least 512 x 512 pixels.
+  With Glint they show Glint's spots, with a cut of its own for every image. It looks at whole images when that takes this
+  computer at most 12 s each (measured on the open image), else at the busiest part of each that takes about 8 s; with an area selected at a part of that size, at least 512 x 512 pixels.
   Code: `src/check.c`.
 
 ## The 3D view
@@ -109,6 +109,8 @@ such as paint goes back to it. Nothing in the results depends on the 3D view.
 Runs steps 1-3 in the window by itself, opens the result, glides over twelve cells, turns the 3D view for 7 seconds, writes the run time and how long the pictures
 took to `buddy_window_timing.txt` in the output folder, and closes. Use a new output folder: images that are done are not run again.
 Exit code 0: done; 2: an error or a question stopped it (its text is in that file); 3: the window was closed before the end.
+- `buddy image.vsi --test-glint` runs Glint in Spot tuning on that image and then "Try it on other images", writes the times and any error to the same
+  file in the output folder of the config, and closes (exit codes as above). The config is `config.json` next to the image.
 
 ## Command line (no window)
     buddy.exe --run config.json --step all --outputdir D:\test_out

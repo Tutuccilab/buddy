@@ -19,7 +19,7 @@ typedef struct {
     u32 *above;
     double cut; bool no_valley, part;           /* Glint; part: only the busiest part of the image */
     double zoom, y, x;                          /* the point of the image in the middle of the picture; zoom relative to the first view */
-    double born;
+    double born, read, found;                   /* read, found: seconds it took to read and filter it, and to find its spots */
     bool done;
 } Tile;
 static struct {
@@ -100,6 +100,7 @@ static void contrast_of(CheckJob *j) {
 }
 static void glint_work(CheckJob *j) {
     Tile *t = &j->out;
+    double from = now();
     EngineRead r = engine_read_image(j->s.cfg, j->file[j->tile], NULL);
     Arr in[8];
     int n = 0, target = -1;
@@ -117,7 +118,10 @@ static void glint_work(CheckJob *j) {
     check_cancel();
     contrast_of(j);
     Area a = busiest(t->pic, j->s.part, (t->lo + t->hi) / 2);
+    t->read = now() - from;
+    from = now();
     GlintAnswer g = tuning_glint(in, n, target, a);
+    t->found = now() - from;
     for (int i = 0; i < n; i++) arr_free(&in[i]);
     if (a.y1 - a.y0 < t->pic.h || a.x1 - a.x0 < t->pic.w) {  /* only that part is shown */
         Arr part = arr_new(t->pic.type, 1, a.y1 - a.y0, a.x1 - a.x0);
@@ -191,6 +195,23 @@ void check_start(const CheckSettings *s) {
     CheckJob *j = calloc(1, sizeof *j);
     j->s = copy; j->turn = turn; j->run = K.run;
     app_job("Looking for other images\xe2\x80\xa6", look_work, look_done, j);
+}
+
+bool check_ready(void) {
+    if (K.looking || A.jobs) return false;
+    for (int i = 0; i < K.n; i++) if (!K.t[i].done) return false;
+    return true;
+}
+bool check_report(Buf *b) {
+    bool good = K.n > 0;
+    if (!good) buf_fmt(b, "no other images were tried\n");
+    for (int i = 0; i < K.n; i++) {
+        const Tile *t = &K.t[i];
+        if (*t->problem) { buf_fmt(b, "%s: ERROR %s\n", path_name(t->file), t->problem); good = false; }
+        else buf_fmt(b, "%s, %d x %d pixels%s: %d spots, cut %.3f%s; reading and filter %.1f s, Glint %.1f s\n", path_name(t->file), t->pic.h, t->pic.w,
+                     t->part ? " (the busiest part)" : "", t->peaks, t->cut, t->no_valley ? " (no clear gap)" : "", t->read, t->found);
+    }
+    return good;
 }
 
 /* ---- drawing ---- */

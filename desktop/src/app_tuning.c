@@ -16,7 +16,7 @@ typedef struct {
     const void *log;                            /* the LoG image that `above` was made from */
     u32 *above;                                 /* above[t]: how many spots there are above threshold t (COUNT_FROM..65535) */
     Peak *peak; int peaks;                      /* those spots, the brightest first */
-    Peak *glint; int candidates; double cut; bool on_card;    /* idem of Glint: all candidates with their score, and the cut it set */
+    Peak *glint; int candidates; double cut, pace;    /* idem of Glint: all candidates with their score, the cut it set, and its seconds per megapixel */
     const void *filtered; Area done;            /* this filtered stack is only filled in there (see "an area") */
 } Meta;
 static struct {
@@ -164,18 +164,22 @@ static void area_row(Rect *col, Arr in) {
     else if (ui_button(b, v->area_wanted ? "Drag over the image" : "Select an area", !in.p ? UI_DISABLED : v->area_wanted ? UI_ON : 0)) v->area_wanted = !v->area_wanted;
     ui_tooltip(all, "Drag over the image: only that part is computed, which is much faster.\nShift + drag does it at once. The pipeline always takes the whole image.");
 }
+/* for --test-glint: the button is pressed by the program. 1: Run, 2: Try it on other images */
+static int press;
+static bool press_now(int which) { if (press != which) return false; press = 0; return true; }
 /* the same settings on other images: check.c */
 static void try_on_others(Rect *col, const char *channel, bool glint, double threshold) {
     if (check_shows(channel, glint) || !N.vsi[0]) return;
     const Meta *m = meta_of(channel);
     Rect other = cut_top(col, ROW);
     if (!glint) { cut_left(&other, S(128)); other = cut_left(&other, S(210)); }
-    if (ui_button(other, "Try it on other images", A.jobs || pipeline_running() ? UI_DISABLED : 0)) {
+    if (ui_button(other, "Try it on other images", A.jobs || pipeline_running() ? UI_DISABLED : 0) || (glint && press_now(2))) {
         CheckSettings s = { .threshold = threshold, .color = channel_color(channel), .sigma = { N.sigma_z, N.sigma_yx, N.sigma_yx }, .glint = glint };
-        /* Glint needs about 1 s per 256 x 256 pixels without a graphics card. A smaller part than 512 holds too few spots for a steady cut */
+        /* Glint: whole images when this computer is quick enough (it has just done the open one), else a part that takes about 8 s.
+           A smaller part than 512 holds too few spots for a steady cut */
         const Viewer *v = A.viewer;
         if (glint && v->area_on) s.part = MAX(MAX(v->area.y1 - v->area.y0, v->area.x1 - v->area.x0), 512);
-        else if (glint && !m->on_card) s.part = 768;
+        else if (glint && m->pace * v->w * v->h / 1e6 > 12) s.part = MAX((int)(sqrt(8e6 / m->pace) / 64) * 64, 512);
         snprintf(s.cfg, sizeof s.cfg, "%s", A.cfg_file);
         snprintf(s.image, sizeof s.image, "%s", N.vsi);
         snprintf(s.channel, sizeof s.channel, "%s", channel);
@@ -624,14 +628,16 @@ static void detect_done(void *ctx, const char *error) {
     free(j);
 }
 /* Glint: the network sees the raw stack of the channel and those of the other spot channels */
-typedef struct { Arr in[8]; Area area; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; EngineLook *look; Peak *peak; } GlintJob;
+typedef struct { Arr in[8]; Area area; int n, target; EngineGlint out; double scale[3], radius[3]; char channel[48]; EngineLook *look; Peak *peak; double seconds; } GlintJob;
 static int by_score(const void *a, const void *b) { float x = ((const Peak *)a)->v, y = ((const Peak *)b)->v; return (x < y) - (x > y); }
 static void glint_work(void *ctx) {
     GlintJob *j = ctx;
+    double from = now();
     Area lies = wider(j->area, MARGIN, j->in[0]);
     Arr part[8];
     for (int i = 0; i < j->n; i++) part[i] = cut_out(j->in[i], lies);
     j->out = engine_glint(part, j->n, j->target, NULL, j->look);
+    j->seconds = now() - from;
     for (int i = 0; i < j->n; i++) if (part[i].p != j->in[i].p) arr_free(&part[i]);
     int kept = 0;
     for (int i = 0; i < j->out.spots.n; i++) {              /* the cut came from the margin too; the spots there do not count */
@@ -672,7 +678,7 @@ static void glint_done(void *ctx, const char *error) {
     Meta *m = meta_of(j->channel);
     m->threshold = j->out.cut;
     mem_free(m->glint);
-    m->glint = j->peak; m->candidates = j->out.candidates; m->cut = j->out.cut; m->on_card = j->out.on_card;
+    m->glint = j->peak; m->candidates = j->out.candidates; m->cut = j->out.cut; m->pace = j->seconds / ((double)(j->area.y1 - j->area.y0) * (j->area.x1 - j->area.x0) / 1e6);
     stage_result(m->glint, m->candidates, m->cut);
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
@@ -707,7 +713,7 @@ static bool glint_stacks(void) {                            /* false: one is on 
 static void detect_glint(Rect *col, Layer *l) {
     area_row(col, l ? l->data : (Arr){0});
     Rect row = cut_top(col, ROW);
-    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l);
+    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l) || press_now(1);
     if (l && run_now(run) && glint_stacks()) {
         GlintJob *j = calloc(1, sizeof *j);
         snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
@@ -960,4 +966,25 @@ void tuning_panel(Rect r) {
     app_note(&col, N.status, N.bad);
     ui_scroll_end(col);
     app_page_end(whole);
+}
+
+/* --test-glint: Glint on the open image, then on three others, as with the buttons; true: ready, and the report tells how it went */
+bool tuning_test_glint(Buf *report, bool *good) {
+    static int stage;
+    static double from;
+    A.panel = 1; A.sub[1] = 2; N.detector = 1;
+    if (busy() || press) return false;
+    if (stage == 0) { if (!A.viewer->w) return false; stage = 1; press = 1; from = now(); return false; }
+    const Meta *m = NULL;
+    for (int i = 0; i < N.metas; i++) if (N.meta[i].glint) m = &N.meta[i];
+    if (stage == 1) {
+        if (!m) { buf_fmt(report, "Glint did not run: %s\n", N.status); *good = false; return true; }
+        buf_fmt(report, "%s, %d x %d pixels: %s\n  %.1f s with drawing, Glint itself %.1f s per megapixel\n", path_name(N.vsi), A.viewer->h, A.viewer->w, N.status, now() - from, m->pace);
+        stage = 2; press = 2; from = now();
+        return false;
+    }
+    if (!check_ready()) return false;
+    *good = check_report(report);
+    buf_fmt(report, "all of them together: %.1f s\n", now() - from);
+    return true;
 }

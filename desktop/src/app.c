@@ -472,7 +472,7 @@ static void make_icon(void) { plat_icon(icon_argb, icon_size); }
 
 /* ---- --test-run: runs steps 1-3 by itself, opens the result, glides over some cells, writes how long the pictures took
    to buddy_window_timing.txt in the output folder and closes. For measuring on another computer; nothing is overwritten ---- */
-static struct { bool on; int stage, cell, code; double since, start, run, last; struct { float *v; int n, cap; } draw[3], gap[3]; } auto_run;
+static struct { bool on, glint; int stage, cell, code; double since, start, run, last; struct { float *v; int n, cap; } draw[3], gap[3]; } auto_run;
 static int by_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 static void auto_frame(double tic, double done) {          /* a picture was drawn; 0: during the run, 1: after it, 2: the 3D view turns */
     if (!auto_run.on || auto_run.stage < 1) return;
@@ -489,14 +489,14 @@ static void auto_line(Buf *b, const char *what, float *v, int n) {
 }
 static void auto_write(const char *text) {
     Guard g;
-    if (TRY(&g)) { char *file = path_join(A.outputdir, "buddy_window_timing.txt"); file_write(file, text, strlen(text)); guard_ok(&g); }
+    if (TRY(&g)) { make_dirs(A.outputdir); char *file = path_join(A.outputdir, "buddy_window_timing.txt"); file_write(file, text, strlen(text)); guard_ok(&g); }
     printf("%s", text);
 }
 static bool auto_step(void) {                              /* true: it did something, the window must be drawn */
     int stage = auto_run.stage, cell = auto_run.cell;
     double t = now() - auto_run.since;
     bool cells = A.viewer->w > 0 && !A.jobs;
-    if (auto_run.stage == 0 && t > 1) { auto_run.stage = 1; auto_run.start = now(); pipeline_run_all(); return true; }
+    if (auto_run.stage == 0 && t > 1 && !auto_run.glint) { auto_run.stage = 1; auto_run.start = now(); pipeline_run_all(); return true; }
     const char *asks = dialog_open() && !pipeline_running() && !A.jobs ? dialog_text() : NULL;
     if (asks) {                                            /* an error, or a question such as "already processed" */
         char *said = str_fmt("the test run stopped, because the window said:\n%s\n", asks);
@@ -504,6 +504,13 @@ static bool auto_step(void) {                              /* true: it did somet
         mem_free(said);
         auto_run.code = 2; A.quit = true;
         return true;
+    }
+    if (auto_run.glint) {                                  /* --test-glint */
+        static Buf b;
+        bool good = true;
+        if (t <= 1) return false;
+        if (tuning_test_glint(&b, &good)) { auto_write(b.v); auto_run.code = good ? 0 : 2; A.quit = true; }
+        return !A.jobs;
     }
     if (auto_run.stage == 1 && !pipeline_busy() && !dialog_open() && now() - auto_run.start > 0.2) {
         auto_run.run = now() - auto_run.start; auto_run.stage = 2; auto_run.since = now(); auto_run.last = 0;
@@ -536,6 +543,7 @@ int app_main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (str_eq(argv[i], "--animation") && i + 1 < argc) film = argv[++i];
         else if (str_eq(argv[i], "--test-run")) { auto_run.on = true; auto_run.code = 3; film = "none"; }     /* 3: closed before it was done */
+        else if (str_eq(argv[i], "--test-glint")) { auto_run.on = auto_run.glint = true; auto_run.code = 3; film = "none"; }
         else if (str_eq(argv[i], "--screenshot") && i + 1 < argc) shot_path = argv[++i];
         else if (str_eq(argv[i], "--scale") && i + 1 < argc) {
 #ifdef _WIN32
@@ -544,7 +552,7 @@ int app_main(int argc, char **argv) {
             setenv("BUDDY_SCALE", argv[++i], 1);
 #endif
         } else if (str_eq(argv[i], "--help") || str_eq(argv[i], "-h")) {
-            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|chase|lantern|lock|none]\n      [--test-run: runs steps 1-3 of the config, looks at the result, turns it in 3D, writes buddy_window_timing.txt in the output folder and closes;\n       exit code 0: done, 2: an error or a question stopped it (it is in that file), 3: the window was closed]\n");
+            printf("buddy [config.json | image folder | img.json] [--scale 1.5] [--screenshot file.ppm] [--animation dive|fish|escape|colony|stack|microscope|division|segmentation|\n      count|landscape|burst|cycle|petri|hunt|catch|school|fireworks|chase|lantern|lock|none]\n      [--test-run: runs steps 1-3 of the config, looks at the result, turns it in 3D, writes buddy_window_timing.txt in the output folder and closes;\n       exit code 0: done, 2: an error or a question stopped it (it is in that file), 3: the window was closed]\n      [image --test-glint: Spot tuning, Glint on that image and then \"Try it on other images\"; writes the times to the same file and closes, same exit codes]\n");
             return 0;
         } else if (argv[i][0] != '-' || !argv[i][1]) open = argv[i];
     }

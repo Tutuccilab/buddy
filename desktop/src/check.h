@@ -8,6 +8,8 @@ void check_start(const CheckSettings *s);                  /* takes up to three 
 bool check_shows(const char *channel, bool glint);                     /* they are there (or on their way) for this channel */
 void check_threshold(const char *channel, double threshold);       /* what the slider says in this frame */
 void check_end(void);
+bool check_ready(void);                                    /* all images are done (or there were none) */
+bool check_report(Buf *b);                                 /* for --test-glint; false: something went wrong */
 int check_height(Rect canvas);                             /* of the row below the image; 0: nothing to show */
 void check_draw(Rect r);
 typedef struct { Peak *spot; int spots; double cut; bool no_valley; } GlintAnswer;
