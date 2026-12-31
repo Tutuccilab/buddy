@@ -89,13 +89,13 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   area of at most that size is selected). The size never follows the speed of the computer, because the cut depends on what is in the part.
 
 ## Plots: the image turned over
-- **Plots** below the image (or the key F) turns it over: every dot is one cell of the results, with the median of every group and a small ring for the
-  median of every image. **Image** (or F) turns back. *Up*, *Along* and *Colour* on the left choose what is shown: RNAs per cell, in the bud, the share in the
+- **Plots** below the image (or the key F) turns it over: every dot is one cell of the results, with the median of every group. **Image** (or F) turns back. *Up*, *Along* and *Colour* on the left choose what is shown: RNAs per cell, in the bud, the share in the
   bud, cell size, or the cell cycle phases. *Each RNA* puts all of them in one plot, and *RNA* can be chosen along or in colour, like a condition.
-- **link mothers and buds**: a cell with a bud becomes two dots, the RNAs in the mother and those in the bud, with a line between them. Cells without
-  a bud stand beside them.
-- The shape behind the dots shows how many cells there are around each number (a kernel density with Scott's width, folded back at 0, drawn from the
-  smallest to the largest number, for 10 cells or more).
+- **link mothers and buds**: only the cells with a bud, with a thin grey line from the RNAs in the mother to those in its bud, and a thick line
+  between the two medians.
+- With so many cells that the dots lie over each other, a shape behind them shows how many there are around each number (a kernel density with
+  Scott's width, folded back at 0, drawn from the smallest to the largest number, for 10 cells or more).
+- With the mouse on a median: the medians of its images.
 - Cells without a cell cycle phase are open dots; the line below the plot says why they have none (the column `why` of `cell_cycle.csv`).
 - Drag over dots or click them (Shift adds) and turn back: those cells are lit in the images, the others are dim, and the arrows above the image go to
   the next image with selected cells. It works the other way round too: hold Shift and drag over cells in the image, then turn it over.
