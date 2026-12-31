@@ -223,7 +223,7 @@ EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *netwo
 void engine_land_release(EngineLand *k) {
     if (!k || __atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     for (int i = 0; i < k->n; i++) free(k->cut[i].v);
-    free(k->cut); free(k);
+    free(k->cut); free(k->spot); free(k);
 }
 typedef struct { EngineLand *k; Arr stack; } LandJob;
 static void land_thread(void *arg) {
@@ -261,6 +261,14 @@ static EngineLand *land_start(Decomposition *d, const double scale_nm[3]) {
     k->n = d->regions.n; k->refs = 2;
     k->voxel_z = scale_nm[0]; k->voxel_yx = scale_nm[2]; k->sigma_z = d->fit.sigma_z; k->sigma_yx = d->fit.sigma_yx;
     k->amplitude = d->fit.amplitude; k->background = d->fit.background; k->level = (double)d->region_threshold;
+    const Arr *spot = &d->reference;
+    size_t plane = (size_t)spot->h * (size_t)spot->w;
+    k->spot = spot->p ? calloc(plane + 1, sizeof *k->spot) : NULL;
+    if (k->spot) {
+        const u16 *v = spot->p;
+        k->spot_h = spot->h; k->spot_w = spot->w;
+        for (int z = 0; z < spot->d; z++) for (size_t i = 0; i < plane; i++, v++) k->spot[i] = MAX(k->spot[i], *v);
+    }
     j->k = k; j->stack = d->denoised;
     mem_disown(d->denoised.p);
     d->denoised.p = NULL;

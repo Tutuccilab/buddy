@@ -133,6 +133,7 @@ typedef struct {
     EngineCut *cut; int n; int ready;      /* one per region (v NULL: no memory for it) */
     double voxel_z, voxel_yx, sigma_z, sigma_yx;       /* nm */
     double amplitude, background, level;   /* grey values; dense regions are brighter than level */
+    u16 *spot; int spot_h, spot_w;         /* the average spot the gaussian was fitted to, the brightest of its planes */
     int refs;
 } EngineLand;
 void engine_land_release(EngineLand *k);

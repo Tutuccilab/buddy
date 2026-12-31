@@ -1,7 +1,9 @@
 /* land.c - Spot tuning, Decompose: how the dense regions were taken apart. Everything drawn is of the calculation: the denoised
    pixels, the gaussian of one mRNA that was fitted, the places where the mRNAs were found and their order. The lines are the
    brightness along the straight line that lies closest to the mRNAs of the region: grey the pixels, in colour the fit with 1, 2, 3 .. mRNAs, which
-   is the background and the sum of their gaussians. Both are the brightest of all planes, as in the image.
+   is the background and the sum of their gaussians. Both are the brightest of all planes, as in the image. Dashed: the average spot of
+   the image, the measured one to which the gaussian was fitted, on the same scales; it stands under the highest point of the grey line to
+   compare them, not because one was found there.
    Made for the eye are the pace and the smooth line between two pixels (it goes through the pixels). The result is in the
    layer list before this begins; a click or the wheel ends it. */
 #include <stdio.h>
@@ -31,12 +33,13 @@ static struct {
     Reg *reg; int regs;
     Card card[CARDS]; int cards;
     float top;                     /* the brightest pixel of all cards: they share one scale */
+    float *spot;                   /* the average spot, one mRNA = 1 */
 } W;
 
 void land_end(void) {
     if (!W.land) return;
     engine_land_release(W.land);
-    free(W.mol); free(W.reg);
+    free(W.mol); free(W.reg); free(W.spot);
     for (int i = 0; i < CARDS; i++) { free(W.card[i].pixels); free(W.card[i].fit); }
     memset(&W, 0, sizeof W);
 }
@@ -121,13 +124,14 @@ static inline void curve(float t, float *w) {               /* Catmull-Rom: smoo
     w[0] = ((-t + 2) * t - 1) * t / 2; w[1] = ((3 * t - 5) * t * t + 2) / 2; w[2] = ((-3 * t + 4) * t + 1) * t / 2; w[3] = (t - 1) * t * t / 2;
 }
 /* a picture at a point between its pixels */
-static float height_at(const Card *o, const float *m, double y, double x) {
+static float height_in(const float *m, int h, int w, double y, double x) {
     int iy = (int)floor(y), ix = (int)floor(x);
     float a[4], b[4], s = 0;
     curve((float)(y - iy), a); curve((float)(x - ix), b);
-    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) s += a[j] * b[i] * m[(size_t)CLAMP(iy + j - 1, 0, o->h - 1) * (size_t)o->w + (size_t)CLAMP(ix + i - 1, 0, o->w - 1)];
+    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) s += a[j] * b[i] * m[(size_t)CLAMP(iy + j - 1, 0, h - 1) * (size_t)w + (size_t)CLAMP(ix + i - 1, 0, w - 1)];
     return MAX(s, 0);
 }
+static float height_at(const Card *o, const float *m, double y, double x) { return height_in(m, o->h, o->w, y, x); }
 static double ramp(double t, double from, double len) { return ui_smooth(CLAMP((t - from) / len, 0, 1)); }
 static void ring(double x, double y, double rad, double thick, Color c) {
     int n = CLAMP((int)rad, 16, 90);
@@ -194,6 +198,11 @@ static void choose(const Viewer *v, Rect r) {
     }
 }
 
+/* apart from the grey line and from the colour of the channel */
+static Color spot_color(void) {
+    int r = W.color >> 16 & 255, g = W.color >> 8 & 255, b = W.color & 255;
+    return r > 150 && g > 90 && b < 150 ? 0xff8fc4ff : 0xffffc466;
+}
 static void card_draw(const Viewer *v, Rect r, const Card *o, double at, double first, double pace, double alpha) {
     const Reg *g = &W.reg[o->reg];
     double done = CLAMP((at - first) / (pace * g->n), 0, 1), step = done * o->steps, rx, ry, mark = mark_of(v, g);
@@ -240,9 +249,32 @@ static void card_draw(const Viewer *v, Rect r, const Card *o, double at, double 
             before = y; on = true;
         }
     }
-    double bar = card.y + ch - S(10);                       /* how high one mRNA is */
-    draw_line(card.x + S(10), bar, card.x + S(10), bar - up, 2 * ui_scale, color_alpha(0xffd5d9e0, alpha));
-    draw_text(card.x + S(15), (int)(bar - up / 2) - S(7), "1 mRNA", FONT_SMALL, color_alpha(0xffd5d9e0, alpha * ramp(at, 0.3, 0.3)));
+    if (W.spot) {
+        int sh = W.land->spot_h, sw = W.land->spot_w;
+        double my = (sh - 1) / 2.0, mx = (sw - 1) / 2.0, top = -1, under = 0, before = 0, high = 0, scale = wd / (2.0 * half), way = 0;
+        for (int x = 0; x <= (int)wd; x++) {                 /* the highest point of the grey line */
+            double q = (x / wd * 2 - 1) * half, py = o->y + q * o->dy, px = o->x + q * o->dx;
+            if (px < 0 || py < 0 || px > o->w - 1 || py > o->h - 1) continue;
+            double h = height_at(o, o->pixels, py, px);
+            if (h > top) { top = h; under = x; }
+        }
+        Color c = color_alpha(spot_color(), alpha);
+        bool on = false;
+        for (int x = 0; x <= (int)wd; x++) {
+            double q = (x - under) / scale, py = my + q * o->dy, px = mx + q * o->dx;
+            if (px < 0 || py < 0 || px > sw - 1 || py > sh - 1) { on = false; continue; }
+            double h = height_in(W.spot, sh, sw, py, px), y = base - h * up;
+            high = MAX(high, h);
+            if (on) {
+                if (fmod(way, 6 * ui_scale) < 3.8 * ui_scale) draw_line(left + x - 1, before, left + x, y, 1.6 * ui_scale, c);
+                way += hypot(1, y - before);
+            }
+            before = y; on = true;
+        }
+        int ty_ = (int)MIN(base - high * up / 2 - S(14), base - S(27));
+        draw_text(card.x + S(10), ty_, "average", FONT_SMALL, c);
+        draw_text(card.x + S(10), ty_ + S(13), "spot", FONT_SMALL, c);
+    }
     char text[80];
     int now_ = CLAMP((int)(done * g->n + 0.3), 0, g->n);
     if (now_) snprintf(text, sizeof text, "fitted with %d mRNA%s", now_, now_ == 1 ? "" : "s"); else snprintf(text, sizeof text, "measured (denoised)");
@@ -255,6 +287,9 @@ void land_draw(Viewer *v, Rect r) {
     if (!__atomic_load_n(&W.land->ready, __ATOMIC_ACQUIRE)) { ui_ticking(); return; }
     if (!W.start) {
         W.start = t; W.top = 1;
+        size_t n = (size_t)W.land->spot_h * (size_t)W.land->spot_w;
+        W.spot = n ? malloc(n * sizeof *W.spot) : NULL;
+        if (W.spot) for (size_t i = 0; i < n; i++) W.top = MAX(W.top, W.spot[i] = (float)(W.land->spot[i] / (W.land->amplitude + W.land->background)));
         choose(v, r);
         if (!W.cards) { land_end(); return; }
     }
