@@ -193,7 +193,7 @@ static void draw_try(Viewer *v, Rect r) {                   /* the slider is off
     }
 }
 void stage_draw(Viewer *v, Rect r) {
-    if (land_draw(v, r)) { P.peak = NULL; return; }
+    land_draw(v, r);
     if (P.peak && !Q.kind) draw_try(v, r);
     P.peak = NULL;
     if (!Q.kind) return;

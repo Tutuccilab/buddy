@@ -1,4 +1,4 @@
-/* land.h - the decomposition of dense regions as a landscape: see land.c */
+/* land.h - the decomposition of dense regions as lines: see land.c */
 #ifndef LAND_H
 #define LAND_H
 #include "app.h"
@@ -7,5 +7,5 @@
    y, x, nb_rna, area; both in pixels of the image, copied; oy, ox: where the land lies in the image */
 void land_show(EngineLand *land, Table spots, Table regions, int oy, int ox, Color c);
 void land_end(void);
-bool land_draw(Viewer *v, Rect r);                          /* false: there is none */
+void land_draw(Viewer *v, Rect r);
 #endif

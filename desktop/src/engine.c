@@ -219,40 +219,49 @@ EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *netwo
     mem_free(found.v);
     return out;
 }
-/* ---- the landscape of a decomposition ---- */
+/* ---- what a decomposition saw ---- */
 void engine_land_release(EngineLand *k) {
     if (!k || __atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
-    free(k->v); free(k);
+    for (int i = 0; i < k->n; i++) free(k->cut[i].v);
+    free(k->cut); free(k);
 }
-typedef struct { EngineLand *k; Arr stack; double one; } LandJob;
-__attribute__((optimize("O3"))) static void row_max_u16(u16 *restrict a, const u16 *restrict b, int n) { for (int i = 0; i < n; i++) a[i] = b[i] > a[i] ? b[i] : a[i]; }
+typedef struct { EngineLand *k; Arr stack; } LandJob;
 static void land_thread(void *arg) {
     LandJob *j = arg;
     EngineLand *k = j->k;
-    size_t w = (size_t)k->w, n = (size_t)k->h * w;
-    float *v = malloc(n * sizeof *v + 1);
-    u16 *top = malloc(n * sizeof *top + 1);
-    if (v && top) {
-        memcpy(top, j->stack.p, n * sizeof *top);
-        for (int z = 1; z < j->stack.d; z++) for (int y = 0; y < k->h; y++) row_max_u16(top + (size_t)y * w, (const u16 *)arr_plane(j->stack, z) + (size_t)y * w, k->w);
-        for (size_t i = 0; i < n; i++) v[i] = (float)(top[i] / j->one);
-    } else { free(v); v = NULL; }
-    free(top);
+    for (int i = 0; i < k->n; i++) {
+        EngineCut *c = &k->cut[i];
+        c->v = malloc(sizeof(u16) * (size_t)c->d * (size_t)c->h * (size_t)c->w);
+        if (c->v) for (int z = 0; z < c->d; z++) for (int y = 0; y < c->h; y++)
+            memcpy(c->v + ((size_t)z * (size_t)c->h + (size_t)y) * (size_t)c->w, (const u16 *)arr_plane(j->stack, c->z0 + z) + (size_t)(c->y0 + y) * (size_t)j->stack.w + c->x0, sizeof(u16) * (size_t)c->w);
+    }
     mem_free(j->stack.p);
-    k->v = v;
-    __atomic_store_n(&k->ready, v ? 1 : 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&k->ready, 1, __ATOMIC_RELEASE);
     engine_land_release(k);
     free(j);
 }
 static EngineLand *land_start(Decomposition *d, const double scale_nm[3]) {
-    double one = d->fit.amplitude + d->fit.background;
-    EngineLand *k = d->denoised.p && d->fit.status > 0 && one > 0 && d->region_threshold >= 0 ? calloc(1, sizeof *k) : NULL;
+    enum { AROUND = 12, PLANES = 6 };
+    EngineLand *k = d->denoised.p && d->fit.status > 0 && d->regions.n ? calloc(1, sizeof *k) : NULL;
     LandJob *j = k ? calloc(1, sizeof *j) : NULL;
-    if (!j) { free(k); arr_free(&d->denoised); return NULL; }
-    k->h = d->denoised.h; k->w = d->denoised.w; k->refs = 2;
-    k->level = (double)d->region_threshold / one;
-    k->sigma_z = d->fit.sigma_z / scale_nm[0]; k->sigma_yx = d->fit.sigma_yx / scale_nm[2];
-    j->k = k; j->stack = d->denoised; j->one = one;
+    if (j) k->cut = calloc((size_t)d->regions.n, sizeof *k->cut);
+    if (!j || !k->cut) { free(k); free(j); arr_free(&d->denoised); return NULL; }
+    const i64 *m = d->spots.v + (size_t)d->spots.n * 3;      /* the molecules of the regions are the last ones, region after region */
+    for (int i = d->regions.n - 1; i >= 0; i--) {
+        i64 lo[3], hi[3];
+        int n = (int)d->regions.v[(size_t)i * (size_t)d->regions.cols + 3], size[3] = { d->denoised.d, d->denoised.h, d->denoised.w };
+        m -= (size_t)n * 3;
+        for (int a = 0; a < 3; a++) {
+            lo[a] = hi[a] = m[a];
+            for (int g = 1; g < n; g++) { lo[a] = MIN(lo[a], m[g * 3 + a]); hi[a] = MAX(hi[a], m[g * 3 + a]); }
+            lo[a] = MAX(lo[a] - (a ? AROUND : PLANES), 0); hi[a] = MIN(hi[a] + (a ? AROUND : PLANES) + 1, size[a]);
+        }
+        k->cut[i] = (EngineCut){ (int)lo[0], (int)lo[1], (int)lo[2], (int)(hi[0] - lo[0]), (int)(hi[1] - lo[1]), (int)(hi[2] - lo[2]), NULL };
+    }
+    k->n = d->regions.n; k->refs = 2;
+    k->voxel_z = scale_nm[0]; k->voxel_yx = scale_nm[2]; k->sigma_z = d->fit.sigma_z; k->sigma_yx = d->fit.sigma_yx;
+    k->amplitude = d->fit.amplitude; k->background = d->fit.background; k->level = (double)d->region_threshold;
+    j->k = k; j->stack = d->denoised;
     mem_disown(d->denoised.p);
     d->denoised.p = NULL;
     thread_start(land_thread, j);
@@ -270,8 +279,8 @@ EngineDecompose engine_decompose(Arr stack, Table spots, const double scale_nm[3
     EngineDecompose out = { d.spots, { NULL, d.regions.n, 5 }, NULL };
     out.regions.v = NEW(i64, (size_t)d.regions.n * 5 + 1);
     for (int i = 0; i < d.regions.n; i++) memcpy(out.regions.v + (size_t)i * 5, d.regions.v + (size_t)i * (size_t)d.regions.cols, 5 * sizeof(i64));
+    if (want_land) out.land = land_start(&d, scale_nm);
     mem_free(d.regions.v);
     arr_free(&d.reference);
-    if (want_land) out.land = land_start(&d, scale_nm);
     return out;
 }

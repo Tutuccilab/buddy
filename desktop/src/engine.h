@@ -126,13 +126,13 @@ EngineGlint engine_glint(const Arr *stacks, int n, int target, const char *netwo
 /* the folders with the model files besides "models" next to the program (see find_weights in pipeline.c) */
 void engine_models_folders(const char *chosen, const char *worked);
 const char *engine_models_found_in(void);
-/* The landscape the dense regions stand out of, for the window to draw once the result is there: the brightest pixel of all
-   planes of the denoised stack, with the molecule that was fitted. A thread of its own makes it after the calculation. */
+/* What the decomposition of dense regions saw and fitted, for the window to draw once the result is there: around every region
+   the denoised pixels, and the gaussian of one mRNA. A thread of its own copies the pixels after the calculation. */
+typedef struct { int z0, y0, x0, d, h, w; u16 *v; } EngineCut;           /* a piece of the denoised stack */
 typedef struct {
-    int h, w;
-    float *v; int ready;           /* h x w, where the brightness of one mRNA is 1 (ready 2: there was no memory for it) */
-    double level;                  /* dense regions are higher than this */
-    double sigma_z, sigma_yx;      /* pixels: the gaussian of one mRNA */
+    EngineCut *cut; int n; int ready;      /* one per region (v NULL: no memory for it) */
+    double voxel_z, voxel_yx, sigma_z, sigma_yx;       /* nm */
+    double amplitude, background, level;   /* grey values; dense regions are brighter than level */
     int refs;
 } EngineLand;
 void engine_land_release(EngineLand *k);
