@@ -60,7 +60,7 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   chose. The spots are in the layer list before the last part starts; a click or the wheel ends it. The results do not depend on it.
 - Decompose shows how up to four dense regions in view were fitted, each in a small card beside it, all on one scale (`src/land.c`). The grey
   line is the brightness of the denoised pixels along the straight line closest to its mRNAs (marked in the ring). Every mRNA adds a coloured curve in the order in which
-  they were found: the fit with it and those before it. Dashed, from the start: the average spot of the image, to which one mRNA was fitted, on the same scales. It starts after the calculation (`EngineLand` in
+  they were found: the fit with it and those before it. Dashed, from the start: the average spot of the image, to which one mRNA was fitted, on the same scales, under every clear peak of the grey line. It starts after the calculation (`EngineLand` in
   `src/engine.h`), which does not wait for it, and takes about 3 seconds; a click ends it.
 - Below the threshold slider: how many spots there are of every LoG value. While the slider is not where the last Run was, the image shows
   the spots that stay (blue; orange for a blue channel), would go (red) and would come (white), with their numbers below the slider.

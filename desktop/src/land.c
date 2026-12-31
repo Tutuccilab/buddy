@@ -2,8 +2,8 @@
    pixels, the gaussian of one mRNA that was fitted, the places where the mRNAs were found and their order. The lines are the
    brightness along the straight line that lies closest to the mRNAs of the region: grey the pixels, in colour the fit with 1, 2, 3 .. mRNAs, which
    is the background and the sum of their gaussians. Both are the brightest of all planes, as in the image. Dashed: the average spot of
-   the image, the measured one to which the gaussian was fitted, on the same scales; it stands under the highest point of the grey line to
-   compare them, not because one was found there.
+   the image, the measured one to which the gaussian was fitted, on the same scales; it stands under every clear peak of the grey line
+   (find_peaks) to compare them, not because one was found there.
    Made for the eye are the pace and the smooth line between two pixels (it goes through the pixels). The result is in the
    layer list before this begins; a click or the wheel ends it. */
 #include <stdio.h>
@@ -203,6 +203,42 @@ static Color spot_color(void) {
     int r = W.color >> 16 & 255, g = W.color >> 8 & 255, b = W.color & 255;
     return r > 150 && g > 90 && b < 150 ? 0xff8fc4ff : 0xffffc466;
 }
+/* The peaks of the grey line, in steps of 1/FINE pixel from its left end: the highest point, and every other one with a valley
+   (at least 0.05 mRNA deep) before the next higher one and an mRNA of the fit within 1.5 pixels along the line. */
+enum { FINE = 8, PEAKS = 6 };
+static int find_peaks(const Card *o, int half, int *peak) {
+    int n = 2 * half * FINE + 1, found = 0, best = -1;
+    float *h = malloc((size_t)n * sizeof *h);
+    if (!h) return 0;
+    for (int i = 0; i < n; i++) {
+        double q = (double)i / FINE - half, py = o->y + q * o->dy, px = o->x + q * o->dx;
+        h[i] = px < 0 || py < 0 || px > o->w - 1 || py > o->h - 1 ? -1 : height_at(o, o->pixels, py, px);
+        if (h[i] >= 0 && (best < 0 || h[i] > h[best])) best = i;
+    }
+    if (best >= 0) peak[found++] = best;
+    const Reg *g = &W.reg[o->reg];
+    const EngineCut *cut = &W.land->cut[o->reg];
+    for (int i = 1; i + 1 < n && found < PEAKS; i++) {
+        if (i == best || h[i - 1] < 0 || h[i + 1] < 0 || h[i] <= h[i - 1] || h[i] < h[i + 1]) continue;
+        float low[2] = { h[i], h[i] };
+        bool higher[2] = { false, false };
+        for (int e = 0; e < 2; e++) for (int k = i; k >= 0 && k < n && h[k] >= 0; k += e ? 1 : -1) {
+            if (h[k] > h[i]) { higher[e] = true; break; }
+            low[e] = MIN(low[e], h[k]);
+        }
+        float valley = higher[0] && higher[1] ? MAX(low[0], low[1]) : higher[0] ? low[0] : low[1];
+        if (h[i] - valley < 0.05f) continue;
+        bool fitted = false;
+        for (int k = 0; k < g->n && !fitted; k++) {
+            const Mol *m = &W.mol[g->first + k];
+            double q = (m->y - cut->y0 - o->y) * o->dy + (m->x - cut->x0 - o->x) * o->dx;
+            fitted = fabs(q - ((double)i / FINE - half)) <= 1.5;
+        }
+        if (fitted) peak[found++] = i;
+    }
+    free(h);
+    return found;
+}
 static void card_draw(const Viewer *v, Rect r, const Card *o, double at, double first, double pace, double alpha) {
     const Reg *g = &W.reg[o->reg];
     double done = CLAMP((at - first) / (pace * g->n), 0, 1), step = done * o->steps, rx, ry, mark = mark_of(v, g);
@@ -250,26 +286,23 @@ static void card_draw(const Viewer *v, Rect r, const Card *o, double at, double 
         }
     }
     if (W.spot) {
-        int sh = W.land->spot_h, sw = W.land->spot_w;
-        double my = (sh - 1) / 2.0, mx = (sw - 1) / 2.0, top = -1, under = 0, before = 0, high = 0, scale = wd / (2.0 * half), way = 0;
-        for (int x = 0; x <= (int)wd; x++) {                 /* the highest point of the grey line */
-            double q = (x / wd * 2 - 1) * half, py = o->y + q * o->dy, px = o->x + q * o->dx;
-            if (px < 0 || py < 0 || px > o->w - 1 || py > o->h - 1) continue;
-            double h = height_at(o, o->pixels, py, px);
-            if (h > top) { top = h; under = x; }
-        }
+        int sh = W.land->spot_h, sw = W.land->spot_w, peak[PEAKS], peaks = find_peaks(o, half, peak);
+        double my = (sh - 1) / 2.0, mx = (sw - 1) / 2.0, high = 0;
         Color c = color_alpha(spot_color(), alpha);
-        bool on = false;
-        for (int x = 0; x <= (int)wd; x++) {
-            double q = (x - under) / scale, py = my + q * o->dy, px = mx + q * o->dx;
-            if (px < 0 || py < 0 || px > sw - 1 || py > sh - 1) { on = false; continue; }
-            double h = height_in(W.spot, sh, sw, py, px), y = base - h * up;
-            high = MAX(high, h);
-            if (on) {
-                if (fmod(way, 6 * ui_scale) < 3.8 * ui_scale) draw_line(left + x - 1, before, left + x, y, 1.6 * ui_scale, c);
-                way += hypot(1, y - before);
+        for (int k = 0; k < peaks; k++) {
+            double under = (double)peak[k] / FINE / (2 * half) * wd, before = 0, way = 0;
+            bool on = false;
+            for (int x = 0; x <= (int)wd; x++) {
+                double q = (x - under) / wd * 2 * half, py = my + q * o->dy, px = mx + q * o->dx;
+                if (px < 0 || py < 0 || px > sw - 1 || py > sh - 1) { on = false; continue; }
+                double h = height_in(W.spot, sh, sw, py, px), y = base - h * up;
+                high = MAX(high, h);
+                if (on) {
+                    if (fmod(way, 6 * ui_scale) < 3.8 * ui_scale) draw_line(left + x - 1, before, left + x, y, 1.6 * ui_scale, c);
+                    way += hypot(1, y - before);
+                }
+                before = y; on = true;
             }
-            before = y; on = true;
         }
         int ty_ = (int)MIN(base - high * up / 2 - S(14), base - S(27));
         draw_text(card.x + S(10), ty_, "average", FONT_SMALL, c);
