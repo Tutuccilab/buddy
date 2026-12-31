@@ -963,10 +963,11 @@ static void draw_plot(Rect r, const Ink *ink, bool can) {
     if (P.lanes > 1) snprintf(t, sizeof t, genes_shown() ? "Each RNA, in mothers and buds" : "%s RNAs in mothers and buds", P.d.gene[P.up.gene]); else measure_name(t, sizeof t, (Measure){ P.up.kind, genes_shown() ? -1 : P.up.gene });
     Rect head = cut_top(&in, S(26));
     draw_text_in(head, t, FONT_BIG | FONT_BOLD, ink->text, ALIGN_LEFT);
+    bool brief = P.lanes > 1 && P.col && (P.col[0].x1 - P.col[0].x0) * (in.w - S(44)) < text_width("no bud", FONT_SMALL) + S(6);      /* the names below the columns */
     if (P.up.kind != M_PHASE) {
         bool rings = false;
         for (int i = 0; P.col && P.lanes * P.hues == 1 && columns() && i < P.cats; i++) rings |= P.col[i].images > 1 && P.col[i].images <= 12 && P.col[i].x1 - P.col[i].x0 > S(90) / (double)MAX(in.w, 1);
-        draw_text_in(rect(in.x, in.y - S(2), in.w, S(18)), !columns() ? "Each dot is a cell" : P.lanes > 1 ? "Each dot is a cell, its line leads to its bud. Bar: median" : rings ? "Each dot is a cell. Bar: median, ring: median of one image" : "Each dot is a cell. Bar: median",
+        draw_text_in(rect(in.x, in.y - S(2), in.w, S(18)), !columns() ? "Each dot is a cell" : brief ? "Each dot is a cell, its line leads to its bud. Bar: median. m: mother, b: bud, \xe2\x80\x93: no bud" : P.lanes > 1 ? "Each dot is a cell, its line leads to its bud. Bar: median" : rings ? "Each dot is a cell. Bar: median, ring: median of one image" : "Each dot is a cell. Bar: median",
                      FONT_SMALL, ink->dim, ALIGN_LEFT);
         cut_top(&in, S(12));
     }
@@ -1041,7 +1042,7 @@ static void draw_plot(Rect r, const Ink *ink, bool can) {
             }
             if (P.lanes == 1) continue;
             Rect q = rect(p.x + (int)(c->x0 * p.w) - S(3), n.y, (int)((c->x1 - c->x0) * p.w) + S(6), S(16));
-            draw_text_in(q, text_width(lane[z % 3], FONT_SMALL) <= q.w ? lane[z % 3] : z % 3 == 1 ? "m" : z % 3 ? "b" : "\xe2\x80\x93", FONT_SMALL, ink->dim, ALIGN_CENTER);
+            draw_text_in(q, !brief ? lane[z % 3] : z % 3 == 1 ? "m" : z % 3 ? "b" : "\xe2\x80\x93", FONT_SMALL, ink->dim, ALIGN_CENTER);
         }
         if (P.lanes > 1) cut_top(&n, S(16));
         for (int h = 0; h < P.hues; h++) {
