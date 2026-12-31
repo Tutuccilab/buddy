@@ -832,7 +832,7 @@ static void stack_done(void *ctx, const char *error) {
     stack_job = false;
     Layer *l = v->emptied == j->as ? viewer_find(v, j->name) : NULL;
     if (error) {
-        if (l) { v->want_stacks = v->three = false; v->max_proj = true; app_error("The z-stack could not be read", error); }
+        if (l) { if (l->needed) l->needed = -1; v->want_stacks = v->three = false; v->max_proj = true; app_error("The z-stack could not be read", error); }
     } else if (l && l->kind == LAYER_IMAGE && l->data.d <= 1 && !j->flat) viewer_stack_arrived(v, l, j->data);
     else {
         if (l) l->flat = true;
@@ -845,10 +845,13 @@ static void stacks_tick(void) {
     Viewer *v = A.viewer;
     if (!v->projections) return;
     R.max_project = !v->want_stacks;
-    if (!(v->want_stacks || v->three) || stack_job || pipeline_running() || R.loading) return;
+    if (stack_job || pipeline_running() || R.loading) return;
+    bool shown = v->want_stacks || v->three, needed = false;
+    for (int i = 0; i < v->layers.n; i++) needed |= v->layers.v[i]->needed > 0 && viewer_stack_to_come(v, v->layers.v[i]);
+    if (!shown && !needed) return;
     for (int i = v->layers.n - 1; i >= 0; i--) {
         Layer *l = v->layers.v[i];
-        if (l->kind != LAYER_IMAGE || !l->visible || l->flat || l->data.d > 1) continue;
+        if (l->kind != LAYER_IMAGE || (needed ? l->needed <= 0 : !l->visible) || l->flat || l->data.d > 1) continue;
         bool filtered = str_eq(l->group, "filtered");
         const char *channel = str_eq(l->name, "DAPI") ? "DAPI" : l->channel;
         if (!*channel) { l->flat = true; continue; }        /* DIC: one plane */
@@ -1387,6 +1390,7 @@ void review_result_browse(Rect *line) {
     draw_text_in(cut_right(line, w), t, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_RIGHT);
     cut_right(line, S(12));
 }
+const char *review_open_folder_name(void) { return R.folder; }
 const char *review_open_name(void) { return R.current >= 0 || R.showing || R.folder[0] ? R.stem : ""; }
 /* step 4 starts at the first image, or at the one the user went to; when that one is in view it is not read again */
 void review_check(void) {

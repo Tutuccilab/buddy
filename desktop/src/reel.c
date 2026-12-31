@@ -7,7 +7,7 @@
 #include "app.h"
 #include "reel.h"
 
-typedef struct { char name[160]; u32 *pic; int size, done, cells; bool failed; char counts[400]; double born; } Tile;       /* done: steps of this run */
+typedef struct { char name[160]; u32 *pic; int size, done, cells; bool failed, wrong; char counts[400]; double born; } Tile;       /* done: steps of this run; wrong: the running step said that it failed */
 static struct {
     Tile *v;
     int n, steps, step, first, at;        /* step: the running one, counted from 0; at: the image it works on, -1: none */
@@ -31,6 +31,7 @@ void reel_step(int step, int steps, int images, int engine_step) {
         for (int i = K.n; i < images; i++) v[i].cells = -1;
         K.v = v; K.n = images;
     }
+    for (int i = 0; i < K.n; i++) K.v[i].wrong = false;
     K.steps = steps; K.step = step; K.first = engine_step - step; K.at = -1; K.running = true; K.by_hand = false;
 }
 void reel_image(const char *name) {
@@ -42,11 +43,20 @@ void reel_image(const char *name) {
     snprintf(K.v[K.at].name, sizeof K.v[K.at].name, "%s", name);
     K.by_hand = false;
 }
-void reel_end(int engine_step) {
+void reel_failed(const char *text) {                        /* "Spots: <image> failed: why" */
+    for (int i = 0; K.running && i < K.n; i++) {
+        char *what = str_fmt(": %s failed: ", K.v[i].name);
+        if (K.v[i].name[0] && strstr(text, what)) K.v[i].wrong = true;
+        mem_free(what);
+    }
+}
+void reel_end(int engine_step, bool stopped_short) {
     for (int i = 0; i < K.n; i++) {
         Tile *t = &K.v[i];
         if (!t->name[0]) continue;
-        bool there = review_stage_of(t->name) > engine_step;    /* as it says on disk: an image can have failed, or the run was stopped before it */
+        /* as it says on disk: an image can have failed, or the run was stopped before it. Reassigning spots leaves no such mark there */
+        bool there = !t->wrong && (engine_step == STEP_REASSIGN ? t->done > K.step || (i == K.at && !stopped_short) : review_stage_of(t->name) > engine_step);
+        if (t->wrong) t->done = MAX(t->done, K.step + 1);
         t->failed = !there && t->done > K.step;
         t->done = there ? MAX(t->done, K.step + 1) : MIN(t->done, K.step);
     }

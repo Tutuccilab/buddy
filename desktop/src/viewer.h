@@ -33,6 +33,7 @@ typedef struct Layer {
     double lo, hi, range_lo, range_hi, auto_lo, auto_hi;
     bool recalled;                 /* the contrast remembered for a layer of this name has been looked up */
     bool flat;                     /* an image without a z-stack to read */
+    int needed;                    /* 1: Spot tuning waits for the z-stack of this projection; -1: it could not be read */
     u8 *lut;
     double lut_lo, lut_hi;
     PType file_type;               /* labels: the type the file had, used again when saving */
@@ -161,6 +162,7 @@ void viewer_canvas(Viewer *v, Rect r);
    (contrast, colour and balance as in 2D), from the bottom up; returns their number */
 typedef struct { Layer *layer; double lo, hi, bend, opacity; Color color; bool over; } StackLook;
 int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most);
+bool viewer_stack_to_come(const Viewer *v, const Layer *l);   /* a projection of a z-stack that can be read */
 bool viewer_stack_missing(const Viewer *v);                /* a shown layer has a z-stack that is not read yet */
 void viewer_corners(double x0, double y0, double x1, double y1, Color c, double near);     /* a box, only its corners */
 Color viewer_phase_color(const char *phase);

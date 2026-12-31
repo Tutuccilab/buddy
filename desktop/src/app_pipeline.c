@@ -297,7 +297,8 @@ void pipeline_event(const EngineEvent *e) {
         snprintf(P.step_status[e->step], sizeof P.step_status[e->step], "%.*s", dot ? (int)(dot - e->text) : (int)strlen(e->text), e->text);
         break;
     }
-    case ENGINE_STATUS: case ENGINE_DETAIL: set_status(false, "%s", e->text); break;
+    case ENGINE_STATUS: reel_failed(e->text); set_status(false, "%s", e->text); break;
+    case ENGINE_DETAIL: set_status(false, "%s", e->text); break;
     case ENGINE_WAITING:
         snprintf(P.waiting, sizeof P.waiting, "%s", e->text);
         P.waiting_since = now();
@@ -311,7 +312,7 @@ void pipeline_event(const EngineEvent *e) {
         if (!e->failed && !P.stop_asked && P.todo > 0) remember_seconds(e->step, (now() - P.started) / P.todo);
         show_done();
         review_results_changed();
-        reel_end(e->step);
+        reel_end(e->step, e->failed < 0);
         if (Q.running && P.stop_asked) { Q.running = false; Q.list.v[Q.at].state = Q_WAITING; P.chained = 0; review_show_result(live_image()); }
         else if (Q.running && e->failed) {                          /* one image that goes wrong does not stop the others of its folder */
             Queued *q = &Q.list.v[Q.at];

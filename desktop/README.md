@@ -58,7 +58,7 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   the network reads it, then block by block its answer (the highest score over all planes), then all candidates and the cut it
   chose. The spots are in the layer list before the last part starts; a click or the wheel ends it. The results do not depend on it.
 - Below the threshold slider: how many spots there are of every LoG value. While the slider is not where the last Run was, the image shows
-  the spots that would come (white) and go (red).
+  the spots that stay (blue; orange for a blue channel), would go (red) and would come (white), with their numbers below the slider.
 - The time left of a run is shown next to "Stop after this image"; how long the steps took on this computer is remembered for it
   (per megapixel, `step_seconds_per_megapixel` in the settings). On Windows the button in the taskbar shows the progress and flashes when the run is done.
 - To turn it off: "movement in the window" in the middle of the empty window (`"movement": false` in `.buddy-desktop/settings.json`).
@@ -77,6 +77,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - Filter and Detect: "Select an area", then drag over the image (or hold Shift and drag). Only that part is computed, at once. LoG detection finds the same
   spots there as with the whole image; Glint sets its cut from the candidates in the area, so its result can differ. The cross at the corner, or
   "Whole image", takes the area away. The pipeline always takes whole images. Code: "an area" in `src/app_tuning.c`, `area_draw` in `src/viewer.c`.
+- An image that the pipeline opened can be used in Spot tuning at once, with the values it was computed with. Its z-stacks are read when Run
+  needs them. The results of the pipeline stay as they are.
 - Detect, after Run: "Try it on other images" shows three other images of the folder below this one. Their spots follow the threshold slider.
   Code: `src/check.c`.
 

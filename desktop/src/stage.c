@@ -155,16 +155,40 @@ static double sx(const Viewer *v, Rect r, double x) { return r.x + (x + 0.5 - v-
 static double sy(const Viewer *v, Rect r, double y) { return r.y + (y + 0.5 - v->oy) * v->zoom; }
 static double dot_size(const Viewer *v) { return CLAMP(3.2 * v->zoom, 1.9 * ui_scale, 9 * ui_scale); }
 
-static void draw_try(Viewer *v, Rect r) {                   /* the slider is off the last Run: which spots would come, which would go */
-    int was = stage_count(P.peak, P.n, floor(P.set) + 1), is = stage_count(P.peak, P.n, floor(P.level) + 1), pw;
+/* a dot laid over what is there, so that its colour is the same on a bright spot and on the dark: added light would turn white there */
+static void dot(const Rect *c, u32 *px, int pw, double x, double y, double rad, Color color, double alpha) {
+    double dark = rad + ui_scale;                              /* with a fine dark edge */
+    int x0 = MAX((int)(x - dark - 1), c->x), x1 = MIN((int)(x + dark + 1), c->x + c->w - 1), y0 = MAX((int)(y - dark - 1), c->y), y1 = MIN((int)(y + dark + 1), c->y + c->h - 1);
+    float al = (float)(alpha * 256), R = (float)rad + 0.5f, D = (float)dark + 0.5f, D2 = D * D;
+    for (int b = y0; b <= y1; b++) {
+        float dy = (float)(b + 0.5 - y);
+        for (int a = x0; a <= x1; a++) {
+            float dx = (float)(a + 0.5 - x), d2 = dx * dx + dy * dy;
+            if (d2 >= D2) continue;
+            float d = sqrtf(d2);
+            u32 in = (u32)(CLAMP(R - d, 0.f, 1.f) * 256), out = (u32)(MIN(D - d, 1.f) * al * 0.6f), m = (u32)(al * (float)in / 256), *p = &px[(size_t)b * (size_t)pw + (size_t)a], o = *p;
+            o = ((o & 0xff00ff) * (256 - out) >> 8 & 0xff00ff) | ((o & 0x00ff00) * (256 - out) >> 8 & 0x00ff00);
+            *p = (((color & 0xff00ff) * m + (o & 0xff00ff) * (256 - m)) >> 8 & 0xff00ff) | (((color & 0x00ff00) * m + (o & 0x00ff00) * (256 - m)) >> 8 & 0x00ff00);
+        }
+    }
+}
+Color stage_kept_color(Color channel) {                     /* blue: no FISH channel, not the red and white of the others; for a blue channel orange */
+    int r = channel >> 16 & 255, g = channel >> 8 & 255, b = channel & 255;
+    return b > 150 && b > 1.25 * r && b > 1.25 * g ? 0xffffa53a : 0xff4a90ff;
+}
+static void draw_try(Viewer *v, Rect r) {                   /* the slider is off the last Run: which spots stay, which would come, which would go */
+    int was = stage_count(P.peak, P.n, floor(P.set) + 1), is = stage_count(P.peak, P.n, floor(P.level) + 1), pw, both = MIN(was, is);
     u32 *px = ui_pixels(&pw);
     Rect c = rect_and(r, clip_now());
-    double rad = dot_size(v) * 1.5;
+    double rad = dot_size(v);
     bool plane = v->nz > 1 && !v->max_proj;
-    for (int i = MIN(was, is); i < MIN(MAX(was, is), MIN(was, is) + 40000); i++) {
+    for (int i = MIN(MAX(was, is), both + 40000) - 1; i >= 0; i--) {      /* the brightest last, on top */
+        if (i == both - 1 && both > 60000) i = 59999;
         const Peak *q = &P.peak[i];
         if (plane && fabs(q->z - v->z) > 3) continue;
-        glow(&c, px, pw, sx(v, r, q->x), sy(v, r, q->y), rad, is > was ? 0xffffffff : 0xffff3b30, 0.95);
+        double x = sx(v, r, q->x), y = sy(v, r, q->y);
+        if (x < c.x - 2 * rad || x > c.x + c.w + 2 * rad || y < c.y - 2 * rad || y > c.y + c.h + 2 * rad) continue;
+        dot(&c, px, pw, x, y, i < both || is > was ? rad * 1.35 : rad * 0.95, i < both ? stage_kept_color(P.color) : is > was ? STAGE_ADDED : STAGE_DROPPED, i < both || is > was ? 1 : 0.85);
     }
 }
 void stage_draw(Viewer *v, Rect r) {

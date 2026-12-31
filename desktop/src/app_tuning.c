@@ -29,6 +29,9 @@ static struct {
     const char *names[64];
     Layer *layers[64];
     int count;
+    bool again, again_drawn; int again_tab; long again_as;     /* Run was pressed and waits for a z-stack */
+    long as;                                    /* the image in the viewer that all this is about: Viewer.emptied */
+    char of[48];                                /* the channel that the threshold belongs to */
 } N;
 
 static void set_status(bool bad, const char *fmt, ...) PRINTF(2, 3);
@@ -191,15 +194,17 @@ static void live_count(Rect *col, const char *channel, double threshold, double 
     int w = text_width(t, FONT_BIG);
     draw_text_in(cut_left(&row, w + S(8)), t, FONT_BIG, T.text, ALIGN_LEFT);
     draw_text_in(rect(row.x, row.y + S(2), row.w, row.h), "spots above this threshold", FONT_NORMAL, T.text_dim, ALIGN_LEFT);
-    if (threshold >= COUNT_FROM && threshold != m->threshold) {      /* what the dots in the image are */
-        int d = (int)m->above[(int)CLAMP(threshold, 0, 65535)] - (int)m->above[(int)CLAMP(m->threshold, 0, 65535)];
-        Rect why = cut_top(col, S(20));
-        cut_left(&why, S(128));
-        char w2[120];
-        snprintf(w2, sizeof w2, d < 0 ? "%d fewer than at %g (red in the image)" : "%d more than at %g (white in the image)", abs(d), m->threshold);
-        draw_disc(why.x + S(5), why.y + why.h / 2.0, 3.5 * ui_scale, d < 0 ? 0xffff3b30 : 0xffffffff);
-        cut_left(&why, S(16));
-        draw_text_in(why, w2, FONT_SMALL, T.text_dim, ALIGN_LEFT);
+    Rect why = cut_top(col, S(20));                            /* what the dots in the image are; the row stays, so that nothing below it jumps */
+    cut_left(&why, S(128));
+    if (threshold >= COUNT_FROM && threshold != m->threshold) {
+        int is = (int)m->above[(int)CLAMP(threshold, 0, 65535)], was = (int)m->above[(int)CLAMP(m->threshold, 0, 65535)];
+        for (int k = 0; k < (is == was ? 1 : 2); k++) {
+            char w2[64];
+            if (!k) snprintf(w2, sizeof w2, "%d kept", MIN(is, was)); else snprintf(w2, sizeof w2, "%d %s", abs(is - was), is < was ? "dropped" : "added");
+            draw_disc(why.x + S(5), why.y + why.h / 2.0, 4 * ui_scale, !k ? stage_kept_color(channel_color(channel)) : is < was ? STAGE_DROPPED : STAGE_ADDED);
+            cut_left(&why, S(14));
+            draw_text_in(cut_left(&why, text_width(w2, FONT_SMALL) + S(14)), w2, FONT_SMALL, T.text, ALIGN_LEFT);
+        }
     }
     cut_top(col, S(4));
     check_threshold(channel, threshold);
@@ -222,17 +227,21 @@ static void live_count(Rect *col, const char *channel, double threshold, double 
     ui_tooltip(other, "Shows three other images of the same folder below this one. Their spots follow the slider.");
     cut_top(col, GAP);
 }
-static void list_layers(LayerKind kind) {
+static void list_layers(LayerKind kind, bool unfiltered) {
     Viewer *v = A.viewer;
     N.count = 0;
     for (int i = v->layers.n - 1; i >= 0 && N.count < COUNT(N.names); i--) {
         Layer *l = v->layers.v[i];
-        if (l->kind != kind || (kind == LAYER_POINTS && l->symbol == SYM_SQUARE) || (kind == LAYER_IMAGE && l->data.d < 2)) continue;
+        if (l->kind != kind) continue;
+        /* spots to start from: not the signs on the cells, and not what a decomposition made of them */
+        if (kind == LAYER_POINTS && (l->symbol == SYM_SQUARE || l->symbol == SYM_TEXT || strstr(l->name, "decomposed") || strstr(l->name, "dense regions"))) continue;
+        if (kind == LAYER_IMAGE && l->data.d < 2 && !(viewer_stack_to_come(v, l) && (*l->channel || str_eq(l->name, "DAPI")))) continue;
+        if (unfiltered && (str_eq(l->group, "filtered") || str_ends(l->name, " LoG filtered"))) continue;
         N.layers[N.count] = l; N.names[N.count++] = l->name;
     }
 }
-static Layer *layer_row(Rect *col, const char *label, LayerKind kind, int *choice) {
-    list_layers(kind);
+static Layer *layer_row(Rect *col, const char *label, LayerKind kind, bool unfiltered, int *choice) {
+    list_layers(kind, unfiltered);
     Rect r = app_field(col, label);
     *choice = CLAMP(*choice, 0, MAX(N.count - 1, 0));
     if (!N.count) { ui_label(r, kind == LAYER_IMAGE ? "(no z-stack open)" : "(no spots yet)", T.text_off); return NULL; }
@@ -253,6 +262,22 @@ static void slider_row(Rect *col, const char *label, const char *tip, double *v,
 }
 static bool busy(void) { return A.jobs > 0 || pipeline_running(); }
 
+/* An image that the pipeline opened is there as projections; its z-stacks are read when Run needs them, and then Run goes on by itself */
+static bool have_stack(Layer *l) {
+    if (l->data.d > 1 || !A.viewer->projections) return true;
+    if (l->flat) l->needed = -1;
+    N.again = l->needed >= 0; N.again_tab = A.sub[1]; N.again_as = A.viewer->emptied;
+    if (N.again) { l->needed = 1; set_status(false, "Reading the z-stack of %s\xe2\x80\xa6", l->name); ui_refresh(); }
+    else { l->needed = 0; set_status(true, "The z-stack of %s could not be read.", l->name); }
+    return false;
+}
+static bool run_now(bool pressed) {
+    if (busy() || !(pressed || N.again)) return false;
+    if (pressed) N.again_drawn = false;
+    N.again = false;
+    return true;
+}
+
 /* replaces a layer of that name (running a stage again gives the new result, not a second layer) */
 static void drop_layer(const char *name) { Layer *old = viewer_find(A.viewer, name); if (old) viewer_remove(A.viewer, old); }
 static Layer *spots_layer(const char *name, const char *channel, Table t, Symbol symbol, double size) {
@@ -270,6 +295,12 @@ static Layer *spots_layer(const char *name, const char *channel, Table t, Symbol
         viewer_point(l, (double)row[0], (double)row[1], (double)row[2], size, viewer_marker_color(cm, in_cell), NULL, NULL);     /* the channel's colour, duller outside the cells */
     }
     viewer_select(v, l);
+    char *counted = str_fmt("%s decomposed spots", channel);   /* of the pipeline: they belong to its own threshold */
+    Layer *old = viewer_find(v, counted);
+    if (old) old->visible = false;
+    mem_free(counted);
+    list_layers(LAYER_POINTS, false);                          /* the next tab goes on with these spots */
+    for (int i = 0; i < N.count; i++) if (N.layers[i] == l) N.points = i;
     return l;
 }
 
@@ -311,6 +342,13 @@ static void read_work(void *ctx) {
     projections_of(nv);
     j->channels = r.n;
 }
+static void forget(void) {                                  /* another image is open */
+    for (int i = 0; i < N.metas; i++) { mem_free(N.meta[i].above); mem_free(N.meta[i].peak); mem_free(N.meta[i].glint); }
+    N.metas = 0;
+    N.as = A.viewer->emptied;
+    N.to_filter = N.image = N.points = 0;
+    N.again = false; N.of[0] = 0;
+}
 static void read_done(void *ctx, const char *error) {
     ReadJob *j = ctx;
     if (error) { set_status(true, "%.800s", error); app_error("The image could not be read", error); free(j); return; }
@@ -322,18 +360,12 @@ static void read_done(void *ctx, const char *error) {
     A.viewer->fit = true;
     viewer_changed(A.viewer);
     stage_end();
-    for (int i = 0; i < N.metas; i++) { mem_free(N.meta[i].above); mem_free(N.meta[i].peak); mem_free(N.meta[i].glint); }
-    N.metas = 0;
+    forget();
     set_status(false, "%d channel(s) read from %s. Only the first channel is shown: tick the others in the layer list.", j->channels, path_name(j->vsi));
     plat_title("spot tuning - buddy");
     free(j);
 }
-static void read_start(void *ctx) {
-    (void)ctx;
-    ReadJob *j = calloc(1, sizeof *j);
-    snprintf(j->cfg, sizeof j->cfg, "%s", A.cfg_file);
-    snprintf(j->vsi, sizeof j->vsi, "%s", N.vsi);
-    snprintf(j->dic, sizeof j->dic, "%s", N.dic);
+static void values_of_config(void) {
     /* the settings of the config are the starting values of the other tabs */
     double v[3];
     ConfigForm *f = &A.form;
@@ -343,6 +375,37 @@ static void read_start(void *ctx) {
         if (sscanf(f->spot_radius, "%lf , %lf , %lf", &v[0], &v[1], &v[2]) == 3) { N.radius_z = v[0]; N.radius_yx = v[1]; }
         N.alpha = f->alpha; N.beta = f->beta; N.gamma = f->gamma;
     }
+}
+/* The pipeline (or Correct images) opened an image: go on with the values it was computed with. Its own file is the one that
+   "Try it on other images" looks beside. */
+static void of_pipeline(void) {
+    stage_end();
+    forget();
+    values_of_config();
+    N.vsi[0] = N.dic[0] = 0;
+    char *path = path_join(review_open_folder_name(), "img.json");
+    Guard g;
+    if (TRY(&g)) {
+        Json *img = json_load(path);
+        const Json *s = json_get(json_get(json_get(img, "results"), "settings"), "spots");
+        const Json *sigma = json_get(s, "sigma"), *scale = json_get(s, "scale"), *radius = json_get(s, "spot_radius");
+        if (sigma && sigma->type == J_LIST && sigma->n == 3) { N.sigma_z = json_num(sigma->v[0], N.sigma_z); N.sigma_yx = json_num(sigma->v[1], N.sigma_yx); }
+        if (scale && scale->type == J_LIST && scale->n == 3) { N.scale_z = json_num(scale->v[0], N.scale_z); N.scale_yx = json_num(scale->v[1], N.scale_yx); }
+        if (radius && radius->type == J_LIST && radius->n == 3) { N.radius_z = json_num(radius->v[0], N.radius_z); N.radius_yx = json_num(radius->v[1], N.radius_yx); }
+        const char *file = json_text(json_get(img, "vsi_file"), ""), *dic = json_text(json_get(img, "cell_file"), "");
+        char *a = path_join(A.inputdir, file), *b = path_join(A.inputdir, dic);
+        if (*file && file_exists(a)) { snprintf(N.vsi, sizeof N.vsi, "%s", a); if (*dic && file_exists(b)) snprintf(N.dic, sizeof N.dic, "%s", b); }
+        guard_ok(&g);
+    }
+    set_status(false, "%s is open from the pipeline. What you try here does not change its results.", review_open_name());
+}
+static void read_start(void *ctx) {
+    (void)ctx;
+    ReadJob *j = calloc(1, sizeof *j);
+    snprintf(j->cfg, sizeof j->cfg, "%s", A.cfg_file);
+    snprintf(j->vsi, sizeof j->vsi, "%s", N.vsi);
+    snprintf(j->dic, sizeof j->dic, "%s", N.dic);
+    values_of_config();
     app_job("Reading the image\xe2\x80\xa6", read_work, read_done, j);
 }
 static void vsi_chosen(void) {
@@ -430,11 +493,10 @@ static void filter_show(const FilterJob *j) {
     Layer *raw = viewer_find(A.viewer, j->name);               /* it would lie over the result; its box in the list brings it back */
     if (raw && str_eq(raw->group, "raw")) raw->visible = false;
     viewer_wipe();
-    list_layers(LAYER_IMAGE);                                  /* Detect goes on with the result, Filter keeps the channel it has */
-    for (int i = 0; i < N.count; i++) {
-        if (str_eq(N.layers[i]->name, name)) N.image = i;
-        if (str_eq(N.layers[i]->name, j->name)) N.to_filter = i;
-    }
+    list_layers(LAYER_IMAGE, false);                           /* Detect goes on with the result, Filter keeps the channel it has */
+    for (int i = 0; i < N.count; i++) if (str_eq(N.layers[i]->name, name)) N.image = i;
+    list_layers(LAYER_IMAGE, true);
+    for (int i = 0; i < N.count; i++) if (str_eq(N.layers[i]->name, j->name)) N.to_filter = i;
     Meta *m = meta_of(j->channel);
     m->filtered = j->out; m->done = j->done;
     mem_free(name);
@@ -462,12 +524,13 @@ static bool go_for_area(const Layer *l) {                    /* an area was draw
     return true;
 }
 static void filter_tab(Rect *col) {
-    Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.to_filter);
+    Layer *l = layer_row(col, "img layer", LAYER_IMAGE, true, &N.to_filter);
     slider_row(col, "sigma z", "Width of the background filter along z, in planes", &N.sigma_z, 0, 5, 0.05, 2);
     slider_row(col, "sigma yx", "Width of the background filter in the plane, in pixels", &N.sigma_yx, 0, 5, 0.05, 2);
     area_row(col, l ? l->data : (Arr){0});
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l)) {
+    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l);
+    if (l && run_now(run) && have_stack(l)) {
         FilterJob *j = calloc(1, sizeof *j);
         filter_fill(j, l);
         app_job("Filtering the background\xe2\x80\xa6", filter_work, filter_done, j);
@@ -542,7 +605,7 @@ static void detect_done(void *ctx, const char *error) {
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
     N.threshold2 = j->threshold;
-    list_layers(LAYER_IMAGE);                                  /* the filtered channel stays chosen, not the new LoG image */
+    list_layers(LAYER_IMAGE, false);                           /* the filtered channel stays chosen, not the new LoG image */
     for (int i = 0; i < N.count; i++) if (N.layers[i]->data.p == j->in.p) N.image = i;
     set_status(false, "%d spot(s) detected in %s at threshold %g.", j->spots.n, j->channel, j->threshold);
     mem_free(log_name); mem_free(max_name); mem_free(name); mem_free(j->spots.v);
@@ -613,10 +676,18 @@ static bool glint_inputs(GlintJob *j, const char *channel) {
     }
     return j->target >= 0;
 }
+static bool glint_stacks(void) {                            /* false: one is on its way */
+    for (int i = 0; i < A.viewer->layers.n; i++) {
+        Layer *l = A.viewer->layers.v[i];
+        if (l->kind == LAYER_IMAGE && str_eq(l->group, "raw") && !str_eq(l->name, "DAPI") && viewer_stack_to_come(A.viewer, l)) return have_stack(l);
+    }
+    return true;
+}
 static void detect_glint(Rect *col, Layer *l) {
     area_row(col, l ? l->data : (Arr){0});
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l)) {
+    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || go_for_area(l);
+    if (l && run_now(run) && glint_stacks()) {
         GlintJob *j = calloc(1, sizeof *j);
         snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
         j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
@@ -658,11 +729,42 @@ static void write_threshold(const char *channel, double threshold) {
     write_config("threshold", block, "threshold", json_int((double)(i64)threshold));
     mem_free(block);
 }
+/* an image of the pipeline: every channel starts at the threshold its spots were found with */
+static void threshold_of(const char *channel) {
+    if (!A.viewer->projections || str_eq(N.of, channel)) return;
+    snprintf(N.of, sizeof N.of, "%s", channel);
+    char *prefix = str_fmt("%s spots detected thr=", channel);
+    double t;
+    for (int i = 0; i < A.viewer->layers.n; i++) {
+        const char *name = A.viewer->layers.v[i]->name;
+        if (str_starts(name, prefix) && sscanf(name + strlen(prefix), "%lf", &t) == 1 && t > 0) N.threshold = N.threshold2 = t;
+    }
+    mem_free(prefix);
+}
+static void detect_start(Layer *l, double threshold) {
+    if (N.scale_z <= 0 || N.scale_yx <= 0 || N.radius_z <= 0 || N.radius_yx <= 0) { set_status(true, "scale and spot radius must be above 0."); return; }
+    char channel[48];
+    snprintf(channel, sizeof channel, "%s", channel_of(l));
+    const Meta *m = meta_of(channel);
+    Layer *raw = viewer_find(A.viewer, channel);
+    if (!have_stack(l)) return;
+    DetectJob *j = calloc(1, sizeof *j);
+    j->in = l->data; j->threshold = threshold; j->cmap = l->cmap;
+    j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
+    j->radius[0] = N.radius_z; j->radius[1] = j->radius[2] = N.radius_yx;
+    snprintf(j->channel, sizeof j->channel, "%s", channel);
+    j->area = area_now(j->in);
+    bool missing = m->filtered && m->filtered == l->data.p && !inside(j->area, m->done);
+    if (raw && raw->kind == LAYER_IMAGE && raw->data.d > 1 && (missing || (N.again_drawn && l == raw))) filter_fill(&j->filter, raw);
+    j->look = stage_start(false, j->channel, channel_color(j->channel), wider(j->area, MARGIN, j->in));
+    app_job("Detecting spots\xe2\x80\xa6", detect_work, detect_done, j);
+}
 static void detect_tab(Rect *col) {
     static const char *const DETECTORS[] = { "LoG detection (standard)", "Glint (neural network)" };
     Rect choice = app_field(col, "detector");
     ui_combo(choice, "detector", DETECTORS, 2, &N.detector, 0);
-    Layer *l = layer_row(col, "img layer", LAYER_IMAGE, &N.image);
+    Layer *l = layer_row(col, "img layer", LAYER_IMAGE, false, &N.image);
+    if (l) threshold_of(channel_of(l));
     if (N.detector == 1) { detect_glint(col, l); return; }
     area_row(col, l ? l->data : (Arr){0});
     slider_row(col, "threshold", "Spots are the local maxima of the LoG-filtered image above this value", &N.threshold, 0, 200, 1, 0);
@@ -674,23 +776,8 @@ static void detect_tab(Rect *col) {
     slider_row(col, "spot radius z", "Expected radius of a spot along z in nm", &N.radius_z, 0, 2000, 10, 1);
     slider_row(col, "spot radius yx", "Expected radius of a spot in the plane in nm", &N.radius_yx, 0, 2000, 10, 1);
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || (drawn = go_for_area(l))) {
-        if (N.scale_z <= 0 || N.scale_yx <= 0 || N.radius_z <= 0 || N.radius_yx <= 0) set_status(true, "scale and spot radius must be above 0.");
-        else {
-            DetectJob *j = calloc(1, sizeof *j);
-            j->in = l->data; j->threshold = N.threshold; j->cmap = l->cmap;
-            j->scale[0] = N.scale_z; j->scale[1] = j->scale[2] = N.scale_yx;
-            j->radius[0] = N.radius_z; j->radius[1] = j->radius[2] = N.radius_yx;
-            snprintf(j->channel, sizeof j->channel, "%s", channel_of(l));
-            j->area = area_now(j->in);
-            const Meta *m = meta_of(j->channel);
-            Layer *raw = viewer_find(A.viewer, j->channel);
-            bool missing = m->filtered && m->filtered == l->data.p && !inside(j->area, m->done);
-            if (raw && raw->kind == LAYER_IMAGE && raw->data.d > 1 && (missing || (drawn && l == raw))) filter_fill(&j->filter, raw);
-            j->look = stage_start(false, j->channel, channel_color(j->channel), wider(j->area, MARGIN, j->in));
-            app_job("Detecting spots\xe2\x80\xa6", detect_work, detect_done, j);
-        }
-    }
+    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED) || (drawn = go_for_area(l));
+    if (l && run_now(run)) { if (drawn) N.again_drawn = true; detect_start(l, N.threshold); }
     cut_top(col, GAP);
     row = cut_top(col, ROW);
     if (ui_button(row, "Write scale, spot radius and threshold to the config", l && !busy() ? 0 : UI_DISABLED)) {
@@ -724,15 +811,21 @@ static void threshold_done(void *ctx, const char *error) {
     free(j);
 }
 static void threshold_tab(Rect *col) {
-    Layer *l = layer_row(col, "spots layer", LAYER_POINTS, &N.points);
+    Layer *l = layer_row(col, "spots layer", LAYER_POINTS, false, &N.points);
+    if (l) threshold_of(channel_of(l));
     slider_row(col, "threshold", "Keep the local maxima of the LoG-filtered image above this value", &N.threshold2, 0, 2000, 1, 0);
     if (l) live_count(col, channel_of(l), N.threshold2, 2000, NULL, NULL);
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
+    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED);
+    if (l && run_now(run)) {
         const char *channel = channel_of(l);
         char *log_name = str_fmt("%s LoG filtered", channel), *max_name = str_fmt("%s local maxima", channel);
         Layer *lg = viewer_find(A.viewer, log_name), *mx = viewer_find(A.viewer, max_name);
-        if (!lg || !mx) set_status(true, "Run Detect for %s first: its \"LoG filtered\" and \"local maxima\" layers are needed.", channel);
+        char *filtered = str_fmt("%s background filtered", channel);
+        Layer *f = viewer_find(A.viewer, filtered);
+        mem_free(filtered);
+        if ((!lg || !mx) && f && A.viewer->projections) { N.threshold = N.threshold2; detect_start(f, N.threshold2); }      /* the pipeline does not keep these two: Detect makes them */
+        else if (!lg || !mx) set_status(true, "Run Detect for %s first: its \"LoG filtered\" and \"local maxima\" layers are needed.", channel);
         else {
             ThresholdJob *j = calloc(1, sizeof *j);
             j->log = lg->data; j->maxima = mx->data; j->threshold = N.threshold2;
@@ -774,18 +867,25 @@ static void decompose_done(void *ctx, const char *error) {
     free(j);
 }
 static void decompose_tab(Rect *col) {
-    Layer *l = layer_row(col, "point layer", LAYER_POINTS, &N.points);
+    Layer *l = layer_row(col, "point layer", LAYER_POINTS, false, &N.points);
     slider_row(col, "alpha", "Intensity of one molecule as a fraction of the reference spot; lower = more molecules per dense region", &N.alpha, 0, 1, 0.05, 2);
     slider_row(col, "beta", "A dense region must be at least beta x the reference spot; lower = more regions", &N.beta, 0, 100, 0.5, 2);
     slider_row(col, "gamma", "Width of the denoising filter before the regions are found (x spot radius)", &N.gamma, 0, 10, 0.5, 2);
     Rect row = cut_top(col, ROW);
-    if (ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED)) {
+    bool run = ui_button(cut_left(&row, S(100)), "Run", l && !busy() ? UI_PRIMARY : UI_DISABLED);
+    if (l && run_now(run)) {
         const char *channel = channel_of(l);
         Layer *raw = viewer_find(A.viewer, channel);
         Meta *m = meta_of(channel);
+        if (m->scale[0] <= 0 && A.viewer->projections) {       /* spots of the pipeline, with its settings */
+            const char *thr = strstr(l->name, "thr=");
+            m->threshold = thr ? strtod(thr + 4, NULL) : 0;
+            m->scale[0] = N.scale_z; m->scale[1] = m->scale[2] = N.scale_yx;
+            m->radius[0] = N.radius_z; m->radius[1] = m->radius[2] = N.radius_yx;
+        }
         if (!raw || raw->kind != LAYER_IMAGE) set_status(true, "The raw channel layer \"%s\" is needed for the decomposition.", channel);
         else if (m->scale[0] <= 0) set_status(true, "Run Detect for %s first (the decomposition uses its scale and spot radius).", channel);
-        else {
+        else if (have_stack(raw)) {
             DecomposeJob *j = calloc(1, sizeof *j);
             j->in = raw->data; j->alpha = N.alpha; j->beta = N.beta; j->gamma = N.gamma; j->threshold = m->threshold;
             memcpy(j->scale, m->scale, sizeof j->scale);
@@ -815,6 +915,8 @@ static void decompose_tab(Rect *col) {
 void tuning_panel(Rect r) {
     if (A.viewer->w > 0 && !A.viewer->projections) { A.viewer->voxel_z = N.scale_z; A.viewer->voxel_xy = N.scale_yx; }      /* for the 3D view */
     start_once();
+    if (N.as != A.viewer->emptied && !busy()) { if (A.viewer->projections) of_pipeline(); else forget(); }
+    if (N.again && (N.again_tab != A.sub[1] || N.again_as != A.viewer->emptied)) N.again = false;
     static const char *const tabs[] = { "Read image", "Filter", "Detect", "Threshold", "Decompose" };
     ui_tabs(cut_top(&r, S(28)), tabs, 5, &A.sub[1]);
     cut_top(&r, S(8));

@@ -101,6 +101,7 @@ void review_tick(void);                                    /* once per frame: op
 bool review_shows_result(void);
 const char *review_result_name(void);                      /* the image that is shown after a run; NULL: none */
 int review_stage_of(const char *name);                     /* EngineStage of an image in the output folder; reads the list when asked for the first time after a step */
+const char *review_open_folder_name(void);                 /* the folder with its files */
 const char *review_open_name(void);                        /* the image that is open for corrections or shown after a run, "" without one */
 void review_go(const char *name);                          /* shows that image of the run */
 void review_result_browse(Rect *line);                     /* the arrows to the other images of the run */

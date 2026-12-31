@@ -574,9 +574,9 @@ static void composite(Viewer *v) {
     v->mips_old = true;
 }
 /* ---- the same for the 3D view: what has one plane as a picture, the z-stacks apart ---- */
-static bool stack_to_come(const Viewer *v, const Layer *l) { return v->projections && l->kind == LAYER_IMAGE && l->data.d <= 1 && !l->flat; }
+bool viewer_stack_to_come(const Viewer *v, const Layer *l) { return v->projections && l->kind == LAYER_IMAGE && l->data.d <= 1 && !l->flat; }
 bool viewer_stack_missing(const Viewer *v) {
-    for (int i = 0; i < v->layers.n; i++) if (v->layers.v[i]->visible && stack_to_come(v, v->layers.v[i])) return true;
+    for (int i = 0; i < v->layers.n; i++) if (v->layers.v[i]->visible && viewer_stack_to_come(v, v->layers.v[i])) return true;
     return false;
 }
 int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most) {
@@ -584,7 +584,7 @@ int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most) {
     for (int i = 0; i < v->layers.n && j.n < 64; i++) {
         Layer *l = v->layers.v[i];
         if (!l->visible || !l->data.p || l->opacity <= 0 || (l->kind != LAYER_IMAGE && l->kind != LAYER_LABELS)) continue;
-        j.skip[j.n] = (l->kind == LAYER_IMAGE && l->data.d > 1) || stack_to_come(v, l);
+        j.skip[j.n] = (l->kind == LAYER_IMAGE && l->data.d > 1) || viewer_stack_to_come(v, l);
         if (out && !j.skip[j.n] && l->kind == LAYER_IMAGE && l->data.type != F32) make_lut(l);
         j.plane[j.n] = j.skip[j.n] ? NULL : shown_plane(v, l);
         j.layer[j.n++] = l;
