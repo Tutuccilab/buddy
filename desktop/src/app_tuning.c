@@ -16,7 +16,7 @@ typedef struct {
     const void *log;                            /* the LoG image that `above` was made from */
     u32 *above;                                 /* above[t]: how many spots there are above threshold t (COUNT_FROM..65535) */
     Peak *peak; int peaks;                      /* those spots, the brightest first */
-    Peak *glint; int candidates; double cut;    /* idem of Glint: all candidates with their score, and the cut it set */
+    Peak *glint; int candidates; double cut; bool on_card;    /* idem of Glint: all candidates with their score, and the cut it set */
     const void *filtered; Area done;            /* this filtered stack is only filled in there (see "an area") */
 } Meta;
 static struct {
@@ -164,6 +164,32 @@ static void area_row(Rect *col, Arr in) {
     else if (ui_button(b, v->area_wanted ? "Drag over the image" : "Select an area", !in.p ? UI_DISABLED : v->area_wanted ? UI_ON : 0)) v->area_wanted = !v->area_wanted;
     ui_tooltip(all, "Drag over the image: only that part is computed, which is much faster.\nShift + drag does it at once. The pipeline always takes the whole image.");
 }
+/* the same settings on other images: check.c */
+static void try_on_others(Rect *col, const char *channel, bool glint, double threshold) {
+    if (check_shows(channel, glint) || !N.vsi[0]) return;
+    const Meta *m = meta_of(channel);
+    Rect other = cut_top(col, ROW);
+    if (!glint) { cut_left(&other, S(128)); other = cut_left(&other, S(210)); }
+    if (ui_button(other, "Try it on other images", A.jobs || pipeline_running() ? UI_DISABLED : 0)) {
+        CheckSettings s = { .threshold = threshold, .color = channel_color(channel), .sigma = { N.sigma_z, N.sigma_yx, N.sigma_yx }, .glint = glint };
+        /* Glint needs about 1 s per 256 x 256 pixels without a graphics card. A smaller part than 512 holds too few spots for a steady cut */
+        const Viewer *v = A.viewer;
+        if (glint && v->area_on) s.part = MAX(MAX(v->area.y1 - v->area.y0, v->area.x1 - v->area.x0), 512);
+        else if (glint && !m->on_card) s.part = 768;
+        snprintf(s.cfg, sizeof s.cfg, "%s", A.cfg_file);
+        snprintf(s.image, sizeof s.image, "%s", N.vsi);
+        snprintf(s.channel, sizeof s.channel, "%s", channel);
+        char *filtered = str_fmt("%s background filtered", channel);
+        Layer *f = viewer_find(A.viewer, filtered);
+        if (f && f->kind == LAYER_IMAGE) s.bright = f->auto_hi;
+        mem_free(filtered);
+        memcpy(s.scale, m->scale, sizeof s.scale);
+        memcpy(s.radius, m->radius, sizeof s.radius);
+        check_start(&s);
+    }
+    ui_tooltip(other, glint ? "Shows Glint's spots in three other images of the same folder. It sets its cut for each of them." : "Shows three other images of the same folder below this one. Their spots follow the slider.");
+    cut_top(col, GAP);
+}
 static void live_count(Rect *col, const char *channel, double threshold, double hi, const double *scale, const double *radius) {
     Meta *m = meta_of(channel);
     char *name = str_fmt("%s LoG filtered", channel);
@@ -209,24 +235,7 @@ static void live_count(Rect *col, const char *channel, double threshold, double 
     }
     cut_top(col, S(4));
     check_threshold(channel, threshold);
-    if (check_shows(channel) || !N.vsi[0]) return;
-    Rect other = cut_top(col, ROW);
-    cut_left(&other, S(128));
-    if (ui_button(cut_left(&other, S(210)), "Try it on other images", A.jobs || pipeline_running() ? UI_DISABLED : 0)) {
-        CheckSettings s = { .threshold = threshold, .color = channel_color(channel), .sigma = { N.sigma_z, N.sigma_yx, N.sigma_yx } };
-        snprintf(s.cfg, sizeof s.cfg, "%s", A.cfg_file);
-        snprintf(s.image, sizeof s.image, "%s", N.vsi);
-        snprintf(s.channel, sizeof s.channel, "%s", channel);
-        char *filtered = str_fmt("%s background filtered", channel);
-        Layer *f = viewer_find(A.viewer, filtered);
-        if (f && f->kind == LAYER_IMAGE) s.bright = f->auto_hi;
-        mem_free(filtered);
-        memcpy(s.scale, m->scale, sizeof s.scale);
-        memcpy(s.radius, m->radius, sizeof s.radius);
-        check_start(&s);
-    }
-    ui_tooltip(other, "Shows three other images of the same folder below this one. Their spots follow the slider.");
-    cut_top(col, GAP);
+    try_on_others(col, channel, false, threshold);
 }
 static void list_layers(LayerKind kind, bool unfiltered) {
     Viewer *v = A.viewer;
@@ -643,6 +652,15 @@ static void glint_work(void *ctx) {
     qsort(j->peak, (size_t)j->out.candidates, sizeof *j->peak, by_score);
     mem_free(j->out.all);
 }
+GlintAnswer tuning_glint(const Arr *stacks, int n, int target, Area area) {
+    GlintJob j = { .area = area, .n = n, .target = target };
+    for (int i = 0; i < n; i++) j.in[i] = stacks[i];
+    glint_work(&j);
+    GlintAnswer a = { NEW(Peak, j.out.spots.n + 1), j.out.spots.n, j.out.cut, j.out.no_valley };
+    for (int i = 0; i < a.spots; i++) { const i64 *row = j.out.spots.v + (size_t)i * (size_t)j.out.spots.cols; a.spot[i] = (Peak){ (float)row[0], (float)row[1], (float)row[2], 1 }; }
+    mem_free(j.peak); mem_free(j.out.spots.v);
+    return a;
+}
 static void glint_done(void *ctx, const char *error) {
     GlintJob *j = ctx;
     engine_look_release(j->look);
@@ -654,7 +672,7 @@ static void glint_done(void *ctx, const char *error) {
     Meta *m = meta_of(j->channel);
     m->threshold = j->out.cut;
     mem_free(m->glint);
-    m->glint = j->peak; m->candidates = j->out.candidates; m->cut = j->out.cut;
+    m->glint = j->peak; m->candidates = j->out.candidates; m->cut = j->out.cut; m->on_card = j->out.on_card;
     stage_result(m->glint, m->candidates, m->cut);
     memcpy(m->scale, j->scale, sizeof m->scale);
     memcpy(m->radius, j->radius, sizeof m->radius);
@@ -717,6 +735,7 @@ static void detect_glint(Rect *col, Layer *l) {
         if (m->cut == 0.8) snprintf(t, sizeof t, "No valley between background and spots: the cut stays at 0.8 and keeps almost nothing.");
         app_note(col, t, false);
         cut_top(col, GAP);
+        try_on_others(col, channel_of(l), true, 0);
     }
     row = cut_top(col, ROW);
     if (ui_button(row, "Use Glint in the pipeline (write to the config)", !busy() ? 0 : UI_DISABLED)) write_config("detector", "spots", "detector", json_str("network"));

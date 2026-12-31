@@ -1,7 +1,9 @@
 /* check.c - a threshold is set on one image, but it is used for all of them. This row of small pictures below the image shows
    what it does to three others from the same folder: the channel after the background filter, with a ring around every spot
    above the threshold and their number, which follow the slider. Each image is read, filtered and searched in the background,
-   exactly as Filter and Detect do it; only the projection and the list of spots are kept. */
+   exactly as Filter and Detect do it; only the projection and the list of spots are kept.
+   Idem for Glint, which has no threshold: it sets its cut for every image by itself. It is slow, so without a graphics card
+   it only looks at the busiest part of each image. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -15,6 +17,7 @@ typedef struct {
     double lo, hi;
     Peak *peak; int peaks;
     u32 *above;
+    double cut; bool no_valley, part;           /* Glint; part: only the busiest part of the image */
     double zoom, y, x;                          /* the point of the image in the middle of the picture; zoom relative to the first view */
     double born;
     bool done;
@@ -34,8 +37,8 @@ void check_end(void) {
     K.n = 0; K.on = K.looking = false; K.held = -1;
     K.run++;
 }
-bool check_shows(const char *channel) { return K.on && K.as == A.viewer->emptied && str_eq(K.s.channel, channel); }
-void check_threshold(const char *channel, double threshold) { if (K.on && str_eq(K.s.channel, channel)) K.s.threshold = threshold; }
+bool check_shows(const char *channel, bool glint) { return K.on && K.s.glint == glint && K.as == A.viewer->emptied && str_eq(K.s.channel, channel); }
+void check_threshold(const char *channel, double threshold) { if (K.on && !K.s.glint && str_eq(K.s.channel, channel)) K.s.threshold = threshold; }
 
 /* ---- one image after the other, in the background ---- */
 typedef struct { CheckSettings s; long run; int turn, tile; char file[TILES][2048]; int files; Tile out; } CheckJob;
@@ -68,8 +71,67 @@ static void look_done(void *ctx, const char *error) {
     j->tile = 0;
     next_image(j);
 }
+/* where the signal is: counted in blocks, by the bright pixels of the filtered projection */
+static Area busiest(Arr pic, int part, double bright) {
+    enum { B = 32 };
+    Area all = { 0, 0, pic.h, pic.w };
+    if (!part || (pic.h <= part && pic.w <= part)) return all;
+    int bh = (pic.h + B - 1) / B, bw = (pic.w + B - 1) / B, ph = MIN(part, pic.h), pw = MIN(part, pic.w);
+    i64 *sum = NEW(i64, (size_t)(bh + 1) * (size_t)(bw + 1)), best = -1;
+    const u16 *p = pic.p;
+    for (int y = 0; y < pic.h; y++) for (int x = 0; x < pic.w; x++) if (p[(size_t)y * (size_t)pic.w + (size_t)x] > bright) sum[(y / B + 1) * (bw + 1) + x / B + 1]++;
+    for (int y = 1; y <= bh; y++) for (int x = 1; x <= bw; x++) sum[y * (bw + 1) + x] += sum[(y - 1) * (bw + 1) + x] + sum[y * (bw + 1) + x - 1] - sum[(y - 1) * (bw + 1) + x - 1];
+    Area a = all;
+    for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) {
+        int y1 = MIN(y + ph / B, bh), x1 = MIN(x + pw / B, bw);
+        i64 n = sum[y1 * (bw + 1) + x1] - sum[y * (bw + 1) + x1] - sum[y1 * (bw + 1) + x] + sum[y * (bw + 1) + x];
+        if (n > best) { best = n; a.y0 = MIN(y * B, pic.h - ph); a.x0 = MIN(x * B, pic.w - pw); }
+    }
+    a.y1 = a.y0 + ph; a.x1 = a.x0 + pw;
+    mem_free(sum);
+    return a;
+}
+static void contrast_of(CheckJob *j) {
+    Tile *t = &j->out;
+    double shown[2], full[2];
+    t->lo = 0; t->hi = 1000;
+    if (app_auto_contrast(t->pic, "filtered", NULL, shown, full)) { t->lo = shown[0]; t->hi = MAX(shown[1], shown[0] + 1); }
+    t->hi = MAX(t->hi, 0.3 * j->s.bright);                    /* an image without spots stays dark, its noise is not blown up */
+}
+static void glint_work(CheckJob *j) {
+    Tile *t = &j->out;
+    EngineRead r = engine_read_image(j->s.cfg, j->file[j->tile], NULL);
+    Arr in[8];
+    int n = 0, target = -1;
+    arr_free(&r.dic);
+    for (int i = 0; i < r.n; i++) {
+        if (str_eq(r.channel[i].name, "DAPI")) { arr_free(&r.channel[i].stack); continue; }
+        if (n == COUNT(in)) fail("Glint: at most 8 spot channels");
+        if (str_eq(r.channel[i].name, j->s.channel)) target = n;
+        in[n++] = r.channel[i].stack;
+    }
+    if (target < 0) fail("%s has no channel %s", path_name(j->file[j->tile]), j->s.channel);
+    Arr filtered = engine_filter(in[target], j->s.sigma);
+    t->pic = max_project_all_cores(filtered);
+    arr_free(&filtered);
+    check_cancel();
+    contrast_of(j);
+    Area a = busiest(t->pic, j->s.part, (t->lo + t->hi) / 2);
+    GlintAnswer g = tuning_glint(in, n, target, a);
+    for (int i = 0; i < n; i++) arr_free(&in[i]);
+    if (a.y1 - a.y0 < t->pic.h || a.x1 - a.x0 < t->pic.w) {  /* only that part is shown */
+        Arr part = arr_new(t->pic.type, 1, a.y1 - a.y0, a.x1 - a.x0);
+        for (int y = 0; y < part.h; y++) memcpy((u16 *)part.p + (size_t)y * (size_t)part.w, (const u16 *)t->pic.p + (size_t)(y + a.y0) * (size_t)t->pic.w + a.x0, (size_t)part.w * sizeof(u16));
+        arr_free(&t->pic);
+        t->pic = part;
+        t->part = true;
+        for (int i = 0; i < g.spots; i++) { g.spot[i].y -= (float)a.y0; g.spot[i].x -= (float)a.x0; }
+    }
+    t->peak = g.spot; t->peaks = g.spots; t->cut = g.cut; t->no_valley = g.no_valley;
+}
 static void read_work(void *ctx) {
     CheckJob *j = ctx;
+    if (j->s.glint) { glint_work(j); return; }
     Tile *t = &j->out;
     Arr raw = engine_read_channel(j->s.cfg, j->file[j->tile], j->s.channel);
     Arr filtered = engine_filter(raw, j->s.sigma);
@@ -82,16 +144,15 @@ static void read_work(void *ctx) {
     arr_free(&d.log); arr_free(&d.maxima);
     if (!t->above) fail("the image is not in the expected form");
     t->pic = pic;
-    double shown[2], full[2];
-    t->lo = 0; t->hi = 1000;
-    if (app_auto_contrast(pic, "filtered", NULL, shown, full)) { t->lo = shown[0]; t->hi = MAX(shown[1], shown[0] + 1); }
-    t->hi = MAX(t->hi, 0.3 * j->s.bright);                    /* an image without spots stays dark, its noise is not blown up */
+    contrast_of(j);
 }
 /* the first view: the part with the most to see. Counted in blocks, by the brightest candidates, so that it does not depend on the threshold */
 static void first_view(Tile *t) {
     enum { B = 64 };
-    int bh = t->pic.h / B + 1, bw = t->pic.w / B + 1, best = -1, n = stage_count(t->peak, t->peaks, 20);
+    int bh = t->pic.h / B + 1, bw = t->pic.w / B + 1, best = -1, n = K.s.glint ? t->peaks : stage_count(t->peak, t->peaks, 20);
     if (n < 30) n = MIN(t->peaks, 30);
+    t->zoom = 1;
+    if (!n) { t->y = t->pic.h / 2.0; t->x = t->pic.w / 2.0; return; }
     int *c = NEW(int, (size_t)bh * (size_t)bw);
     for (int i = 0; i < n; i++) c[(int)t->peak[i].y / B * bw + (int)t->peak[i].x / B]++;
     for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) {
@@ -100,7 +161,6 @@ static void first_view(Tile *t) {
         if (sum > best) { best = sum; t->y = (y + 0.5) * B; t->x = (x + 0.5) * B; }
     }
     mem_free(c);
-    t->zoom = 1;
 }
 static void read_done(void *ctx, const char *error) {
     CheckJob *j = ctx;
@@ -118,7 +178,8 @@ static void read_done(void *ctx, const char *error) {
     if (j->tile < K.n) next_image(j); else free(j);
 }
 static void next_image(CheckJob *j) {
-    char *what = K.n > 1 ? str_fmt("Trying the threshold on other images\xe2\x80\xa6 %d of %d", j->tile + 1, K.n) : str_dup("Trying the threshold on another image\xe2\x80\xa6");
+    const char *it = j->s.glint ? "Glint" : "the threshold";
+    char *what = K.n > 1 ? str_fmt("Trying %s on other images\xe2\x80\xa6 %d of %d", it, j->tile + 1, K.n) : str_fmt("Trying %s on another image\xe2\x80\xa6", it);
     app_job(what, read_work, read_done, j);
     mem_free(what);
 }
@@ -187,9 +248,9 @@ static void draw_tile(int i, Rect r) {
         draw_name(head, name);
         draw_text_wrap(rect_inset(pic, S(10)), t->problem, FONT_SMALL, T.error, true);
     } else {
-        int level = (int)CLAMP(K.s.threshold, 4, 65535);
+        int level = (int)CLAMP(K.s.threshold, 4, 65535), spots = K.s.glint ? t->peaks : (int)t->above[level];
         char num[40];
-        snprintf(num, sizeof num, "%d spots", ui_count("spots", (int)t->above[level]));
+        snprintf(num, sizeof num, "%d spots", ui_count("spots", spots));
         int w = text_width(num, FONT_NORMAL | FONT_BOLD) + S(4);
         draw_text_in(cut_right(&head, w), num, FONT_NORMAL | FONT_BOLD, T.text, ALIGN_RIGHT);
         cut_right(&head, S(8));
@@ -211,14 +272,21 @@ static void draw_tile(int i, Rect r) {
         clip_push(pic);
         draw_picture(t, pic, k, a);
         double rad = CLAMP(4.5 * k, 2.2 * ui_scale, 13 * ui_scale), wide = CLAMP(0.45 * k, 0.9, 1.3) * ui_scale;
-        int n = stage_count(t->peak, t->peaks, floor(K.s.threshold) + 1);          /* the brightest first */
+        int n = K.s.glint ? t->peaks : stage_count(t->peak, t->peaks, floor(K.s.threshold) + 1);          /* the brightest first */
         for (int m = 0; m < n; m++) {
             double x = pic.x + pic.w / 2.0 + (t->peak[m].x + 0.5 - t->x) * k, y = pic.y + pic.h / 2.0 + (t->peak[m].y + 0.5 - t->y) * k;
             if (x < pic.x - rad || y < pic.y - rad || x > pic.x + pic.w + rad || y > pic.y + pic.h + rad) continue;
             draw_ring(x, y, rad, wide, color_alpha(0xffffffff, 0.8 * a));
         }
         clip_pop();
-        if (hand.hover && K.held < 0) ui_tooltip(pic, "Drag to move, wheel to zoom. The rings are the spots at this threshold.");
+        if (t->no_valley) {                                  /* Glint kept almost nothing: that says nothing about the image */
+            Rect low = rect(pic.x, pic.y + pic.h - S(22), pic.w, S(22));
+            draw_rect(low, 0xc0181b21);
+            draw_text_in(low, "no clear gap between spots and background", FONT_SMALL, T.warn, ALIGN_CENTER);
+        }
+        char tip[200] = "Drag to move, wheel to zoom. The rings are the spots at this threshold.";
+        if (K.s.glint) snprintf(tip, sizeof tip, "Drag to move, wheel to zoom. The rings are Glint's spots.\nIt put its cut at %.2f in this image.", t->cut);
+        if (hand.hover && K.held < 0) ui_tooltip(pic, tip);
     }
     ui_pop_id();
 }
@@ -235,6 +303,10 @@ void check_draw(Rect r) {
     ui_tooltip(b, "Try three other images of this folder");
     char t[160];
     snprintf(t, sizeof t, "%s, threshold %g, in other images", K.s.channel, K.s.threshold);
+    bool part = false;
+    for (int i = 0; i < K.n; i++) part |= K.t[i].part;
+    if (part) snprintf(t, sizeof t, "%s, Glint, in other images: the busiest %d x %d pixels", K.s.channel, K.s.part, K.s.part);
+    else if (K.s.glint) snprintf(t, sizeof t, "%s, Glint, in other images", K.s.channel);
     draw_text_in(head, t, FONT_NORMAL, T.text_dim, ALIGN_LEFT);
     int n = K.n ? K.n : TILES, w = (in.w - (n - 1) * S(8)) / n;
     for (int i = 0; i < n; i++) {

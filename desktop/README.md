@@ -85,6 +85,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - An image that the pipeline opened can be used in Spot tuning at once, with the values it was computed with. Its z-stacks are read when Run
   needs them. The results of the pipeline stay as they are.
 - Detect, after Run: "Try it on other images" shows three other images of the folder below this one. Their spots follow the threshold slider.
+  With Glint they show Glint's spots, with a cut of its own for every image. On a graphics card it looks at whole images, else (Glint is slow) at the
+  busiest 768 x 768 pixels of each; with an area selected at a part of that size, at least 512 x 512 pixels.
   Code: `src/check.c`.
 
 ## The 3D view
