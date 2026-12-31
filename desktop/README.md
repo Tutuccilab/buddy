@@ -93,6 +93,16 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   bud, cell size, or the cell cycle phases. *Each RNA* puts all of them in one plot, and *RNA* can be chosen along or in colour, like a condition.
 - **link mothers and buds**: only the cells with a bud, with a thin grey line from the RNAs in the mother to those in its bud, and a thick line
   between the two medians.
+- **Figure**, the first choice on the left, has the figures of the buddy paper (Jnied et al. 2026, doi 10.64898/2026.11.17.763897) with your cells: RNAs
+  per cell by phase (2B, 3B), the share of the RNAs in the bud by phase (2C, 3C) and by replicate (2D), RNAs by cell size (4A), the share of the RNAs in the
+  bud by the bud's share of the area (4B), t tests between conditions (S5, S7) and nascent RNAs by size (S6). There is a row for every RNA and a column for
+  every condition. In 4B the grey line is what a bud holds when the RNAs are spread evenly over the cell; above it they are enriched in the bud.
+  The calculations follow the paper's R code (doi 10.5281/zenodo.24315447): boxes with whiskers of at most 1.5 times their height; the smoothed line
+  is mgcv's `s(x, bs = "cs")` with REML and its 95 % band (`src/trend.c`); Welch's t test over the cells, which takes cells of one image as independent.
+  With the paper's own table (9,018 cells of five strains) the boxes and tests are those of R; the lines differ from R's by less than a third of their
+  band, because rounding decides a small part of mgcv's penalty. A click on a box selects its cells. Replicates are found in names such as `BR3` or
+  `rep2`, of the folders around the images or else of the images; otherwise every image counts as one.
+- *Each RNA, per um2* and *RNAs per um2* are counts divided by the area of the cell; with *link mothers and buds* the mother and the bud each by their own area.
 - With so many cells that the dots lie over each other, a shape behind them shows how many there are around each number (a kernel density with
   Scott's width, folded back at 0, drawn from the smallest to the largest number, for 10 cells or more).
 - With the mouse on a median: the medians of its images.
