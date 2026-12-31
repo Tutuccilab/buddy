@@ -172,16 +172,15 @@ bool align_image(const AlignFiles *f, Table spots, const Alignment *previous, bo
 {
     if (aligned_masks) memset(aligned_masks, 0, sizeof *aligned_masks);
     if (aligned_dic) memset(aligned_dic, 0, sizeof *aligned_dic);
-    if (spots.n == 0) { log_line("..no spots found, skipping alignment"); return false; }
-    if (spots.cols < 3) fail("alignment: the spots need the columns z, y, x");
+    if (spots.n && spots.cols < 3) fail("alignment: the spots need the columns z, y, x");
     if (!file_exists(f->cell_masks)) { log_line("..no cell masks found, skipping alignment"); return false; }
     Arr cells = read_plane(f->cell_masks), dic = { U8, 0, 0, 0, NULL };
     bool has_dic = f->dic && file_exists(f->dic);
     if (has_dic) dic = read_plane(f->dic);
 
     /* one canvas for all, so that every spot lies on every image */
-    i64 max_y = spots.v[1], max_x = spots.v[2];
-    for (int i = 1; i < spots.n; i++) {
+    i64 max_y = 0, max_x = 0;
+    for (int i = 0; i < spots.n; i++) {
         max_y = MAX(max_y, spots.v[(size_t)i * (size_t)spots.cols + 1]);
         max_x = MAX(max_x, spots.v[(size_t)i * (size_t)spots.cols + 2]);
     }
@@ -191,7 +190,12 @@ bool align_image(const AlignFiles *f, Table spots, const Alignment *previous, bo
 
     Alignment r;
     memset(&r, 0, sizeof r);
-    if (f->shift_masks && file_exists(f->shift_masks)) {
+    if (!spots.n) {
+        /* an image without any spot, such as a control without probes: its cells count too, with 0 RNAs. There is nothing to
+           find a shift with, so the one of an earlier run stays, or none */
+        if (previous) { memcpy(r.mask_shift, previous->mask_shift, sizeof r.mask_shift); memcpy(r.spot_shift, previous->spot_shift, sizeof r.spot_shift); }
+        log_line("..no spots found in any channel: the masks can't be aligned, the cells are counted with 0 spots");
+    } else if (f->shift_masks && file_exists(f->shift_masks)) {
         /* spots of cells that the clean-up removed (at the edge, without a nucleus) pull the shift off: with every cell in
            the masks each spot has its cell */
         Arr every = read_plane(f->shift_masks), every_padded = pad_image(every, MAX(h, every.h), MAX(w, every.w));

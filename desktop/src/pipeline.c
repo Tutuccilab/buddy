@@ -692,7 +692,7 @@ static void align_spots(const Config *c, Image *im, Table spots, Arr *moved) {
         json_set(im->results, "alignment", alignment_json(&record));
         PREVIEW(preview_shift(im->stem, record.mask_shift[0], record.mask_shift[1], record.target_h, record.target_w));
         json_set(json_get(im->results, "alignment"), "shift_masks", json_str(!shift_masks ? "pp" : str_eq(which, "all") ? "all" : "pp+edge"));
-    } else log_line("..no spots or no cell masks: nothing aligned");
+    } else log_line("..no cell masks: nothing aligned");
     if (moved) *moved = aligned_masks; else arr_free(&aligned_masks);
     arr_free(&aligned_dic);
     set_time(im, "align", now() - tic);
