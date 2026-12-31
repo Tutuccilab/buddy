@@ -63,6 +63,23 @@ static void count_band(void *ctx, int b) {
         }
     }
 }
+/* A bud that was in no mask is dealt with as soon as it is painted and linked: the cell beside it, which had none, has a bud in the
+   ring, however roughly it was painted, or the middle of the ring belongs to a cell (another mother). Paint alone is not enough.
+   After an undo the question is open again. */
+bool cells_mark_done(Viewer *v, const VPoint *p) {
+    if (!p->ring) return false;
+    const Layer *cl = mask(v, CELLS, I32), *bl = buds_like(v, cl);
+    if (!cl) return false;
+    int r = MAX((int)(p->size / 2), 1), core = MAX((int)((p->size - 10) * 0.3), 1), middle = 0, taken = 0, painted = 0, linked = 0;
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) {
+        int d = y * y + x * x;
+        if (d > r * r) continue;
+        i32 label = viewer_label_at(cl, 0, (int)p->y + y, (int)p->x + x);
+        if (d <= core * core) { middle++; taken += label > 0; }
+        if (bl && viewer_label_at(bl, 0, (int)p->y + y, (int)p->x + x) == 1 && (label == 0 || label == p->cell)) { painted++; linked += label != 0; }
+    }
+    return taken * 4 > middle || (linked >= 15 && linked * 10 >= painted * 9);
+}
 static void index_make(Viewer *v, const Layer *cl, const Layer *bl) {
     Cells *c = &I.c;
     int h = cl->data.h, w = cl->data.w;
@@ -114,7 +131,7 @@ static void index_make(Viewer *v, const Layer *cl, const Layer *bl) {
             /* a cell is marked once: what is said of two cells together goes before what is said of one */
             for (int pass = 0; l->symbol == SYM_SQUARE && pass < 2; pass++) for (int s = 0; s < l->points.n; s++) {
                 const VPoint *p = &l->points.v[s];
-                if ((p->other > 0) != !pass) continue;
+                if ((p->other > 0) != !pass || cells_mark_done(v, p)) continue;
                 for (int k = 0; k < 2; k++) {
                     i32 label = k ? p->other : p->cell;
                     Cell *x = label > 0 && label <= top && c->at[label] >= 0 ? &c->v[c->at[label]] : NULL;
@@ -507,7 +524,7 @@ static bool to_check(Viewer *v, const Cells *cs, i32 label) {
         const Layer *l = v->layers.v[i];
         if (l->kind == LAYER_POINTS && l->symbol == SYM_SQUARE) {      /* two cells of one question count once */
             for (int k = 0; k < l->points.n; k++) if (l->points.v[k].other == label && cell_find(cs, l->points.v[k].cell)) return false;
-            for (int k = 0; k < l->points.n; k++) if (l->points.v[k].cell == label) return true;
+            for (int k = 0; k < l->points.n; k++) if (l->points.v[k].cell == label && !cells_mark_done(v, &l->points.v[k])) return true;
         } else if (l->kind == LAYER_SHAPES && mark_of(l->name)) {
             for (int k = 0; k < l->shapes.n; k++) {
                 const VShape *s = &l->shapes.v[k];

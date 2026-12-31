@@ -26,6 +26,7 @@ const Cell *cell_find(const Cells *c, i32 label);
 /* The soft line around cells that somebody should look at (a layer of SYM_SQUARE points with their cells), and the letters of the
    cell cycle at the edge of their cells (SYM_TEXT). y, x: the pixel under the mouse. False: no cell there, draw it in another way */
 bool cells_mark(Viewer *v, i32 label, i32 other, Color c, double alpha);
+bool cells_mark_done(Viewer *v, const VPoint *p);    /* a mark that has been dealt with: nothing of it is shown or counted any more */
 bool cells_phase(Viewer *v, i32 label, const char *phase, double alpha, Rect *place);
 void cells_check_button(Viewer *v, Rect r);                 /* "3 of 12 to check": how many there are, and a click (or N) goes to the next one */
 int cells_to_check(Viewer *v);

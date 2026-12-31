@@ -1,6 +1,7 @@
 /* marks.c - see marks.h. */
 #include <string.h>
 #include "marks.h"
+#include "cells.h"
 
 /* two short lines each: they are read while correcting, more is too much */
 static const Mark marks[] = {
@@ -25,12 +26,12 @@ char *mark_tip(const char *flag) {
 }
 
 /* for the layer list: how many there are */
-char *marks_about(const Layer *l) {
+char *marks_about(Viewer *v, const Layer *l) {
     int n = 0;
     for (int i = 0; i < COUNT(marks); i++) {
         if (l->kind == LAYER_SHAPES && str_eq(l->name, marks[i].flag)) n += l->shapes.n;
         else if (l->kind == LAYER_POINTS && l->symbol == SYM_SQUARE)
-            for (int k = 0; k < l->points.n; k++) n += l->points.v[k].text && str_eq(l->points.v[k].text, marks[i].flag);
+            for (int k = 0; k < l->points.n; k++) n += !cells_mark_done(v, &l->points.v[k]) && l->points.v[k].text && str_eq(l->points.v[k].text, marks[i].flag);
     }
     return n ? str_fmt("%d %s to check\nThe mouse on a cell says why. N goes to the next one.", n, n == 1 ? "cell" : "cells") : NULL;
 }

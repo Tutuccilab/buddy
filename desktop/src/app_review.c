@@ -638,6 +638,11 @@ static void flag_counts(Buf *b, const Csv *c) {
     }
     if (!kinds) buf_str(b, "none");
 }
+/* what is said of an image when it opens; f: 0 = bud_flags.csv, 1 = cell_flags.csv */
+static void count_open(int f, const Csv *c, const Layer *buds, Buf *summary, Buf *high) {
+    if (f == 0 && buds) { buf_str(summary, "bud model result loaded; cells to check: "); flag_counts(summary, c); }
+    if (f == 1 && c->rows) { buf_str(high, "; high ASH1/CLB2: "); flag_counts(high, c); }
+}
 
 /* All layers of one image, grouped and ordered from the bottom up (read_smfish_json + _open of the plugin). */
 static const char *colormap_in(const Json *c, const char *channel) {         /* "channels": {channel: {"colormap": ...}} somewhere in a config */
@@ -742,9 +747,8 @@ static void load_image(void *ctx) {
         if (f == 0) bud_flags = true;
         int cf = csv_col(&c, "flag"), cr = csv_col(&c, "reason"), cl = csv_col(&c, "label");
         int y0 = csv_col(&c, "y0"), x0 = csv_col(&c, "x0"), y1 = csv_col(&c, "y1"), x1 = csv_col(&c, "x1");
-        if (f == 0 && buds) { buf_str(&summary, "bud model result loaded; cells to check: "); flag_counts(&summary, &c); }
-        if (f == 1 && c.rows) { buf_str(&high, "; high ASH1/CLB2: "); flag_counts(&high, &c); }
-        if (cf < 0 || y0 < 0 || x0 < 0 || y1 < 0 || x1 < 0) continue;
+        if (cf < 0 || y0 < 0 || x0 < 0 || y1 < 0 || x1 < 0) { count_open(f, &c, buds, &summary, &high); continue; }
+        Csv open = { c.names, 0, NEW(char **, c.rows + 1) };         /* the rows that have not been dealt with yet */
         for (int r = 0; r < c.rows; r++) {
             if (!boxes) { boxes = viewer_add_points(nv, "check these buds", SYM_SQUARE); snprintf(boxes->group, sizeof boxes->group, "masks"); }
             double ya = csv_num(&c, r, y0, 0), xa = csv_num(&c, r, x0, 0), yb = csv_num(&c, r, y1, 0), xb = csv_num(&c, r, x1, 0);
@@ -757,7 +761,9 @@ static void load_image(void *ctx) {
             if (cr >= 0 && sscanf(c.cell[r][cr], "cells %d and %d:", &one, &two) == 2) { p->cell = one; p->other = two; }
             /* a bud that is in no mask: the mark is on the cell beside it, and a ring where the bud is */
             if (cr >= 0 && str_eq(c.cell[r][cf], "bud without nucleus") && sscanf(c.cell[r][cr], "beside cell %d:", &one) == 1) { p->cell = one; p->ring = true; }
+            if (!cells_mark_done(nv, p)) open.cell[open.rows++] = c.cell[r];
         }
+        count_open(f, &open, buds, &summary, &high);
     }
     if (!(buds && bud_flags)) {
         /* no bud model output: pre-mark small cells as buds and circle the cells that are not round */

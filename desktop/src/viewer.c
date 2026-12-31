@@ -935,13 +935,10 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 bool inside = false;
                 switch (l->symbol) {
                 case SYM_SQUARE:
+                    if (cells_mark_done(v, p)) break;
                     /* around the cells it is about; without them around the place where they were */
                     if (cells_mark_wanted(v, p) && !cells_mark(v, p->cell, p->other, p->color, alpha)) viewer_corners(x - half, y - half, x + half, y + half, c, 0);
-                    /* the ring goes when the bud has been painted and linked: the place then belongs to a cell */
-                    if (p->ring) {
-                        const Layer *cells = viewer_find(v, "DIC masks");
-                        if (!cells || cells->kind != LAYER_LABELS || !viewer_label_at(cells, 0, (int)p->y, (int)p->x)) draw_ring(x, y, half, 2.1 * ui_scale, c);
-                    }
+                    if (p->ring) draw_ring(x, y, half, 2.1 * ui_scale, c);
                     /* beside a cell its card says it; while links are drawn there is no card */
                     if (v->tool == TOOL_LINE) { i32 on = cells_under(v, mx, my); inside = on && (on == p->cell || on == p->other); }
                     break;
@@ -1482,7 +1479,7 @@ static void layer_row(Viewer *v, Rect *col, int i, int indent) {
     kind_icon(icon, l);
     cut_left(&rest, S(4));
     draw_text_in(rest, l->name, FONT_NORMAL, l->visible ? T.text : T.text_off, ALIGN_LEFT);
-    char *about = ui_hovered(rest) ? marks_about(l) : NULL;
+    char *about = ui_hovered(rest) ? marks_about(v, l) : NULL;
     if (about || text_width(l->name, FONT_NORMAL) > rest.w) ui_tooltip(rest, about ? about : l->name);
     mem_free(about);
 }

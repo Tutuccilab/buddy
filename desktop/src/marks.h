@@ -9,5 +9,5 @@
 typedef struct { const char *flag, *name, *check; Color color; } Mark;
 const Mark *mark_of(const char *flag);                     /* NULL: a kind this program does not know */
 char *mark_tip(const char *flag);                          /* two short lines: what it is, what to check */
-char *marks_about(const Layer *l);                         /* for the layer list: how many there are; NULL: not a layer of marks */
+char *marks_about(Viewer *v, const Layer *l);                       /* for the layer list: how many there are; NULL: not a layer of marks */
 #endif

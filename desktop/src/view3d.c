@@ -782,6 +782,7 @@ static const char *flat_marks(Viewer *v, const Cam *c, bool hover) {
             place(c, x, y, l->symbol == SYM_TEXT ? c->top : 0, &sx, &sy, NULL);
             bool under = false;
             if (l->symbol == SYM_SQUARE) {
+                if (cells_mark_done(v, p)) continue;
                 if (!cells_mark_3d(v, p->cell, p->other, p->color, l->opacity, place_level)) corners(c, x - h, y - h, x + h, y + h, z, 1.8 * ui_scale, e);
                 under = hypot(mx - sx, my - sy) < h * v->zoom * 0.5;
             } else if (l->symbol == SYM_TEXT && p->text) {
