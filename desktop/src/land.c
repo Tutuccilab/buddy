@@ -13,7 +13,14 @@
 
 typedef struct { int z, y, x; } Mol;                         /* pixels of the land, in the order in which they were found */
 typedef struct { int first, n; double y, x, reach; } Reg;
-enum { STEPS = 32 };
+enum { STEPS = 32, CARDS = 4 };
+typedef struct {
+    int reg;                       /* the region it is about */
+    int bright;                    /* the row with the highest point of the fit */
+    int h, w, steps;               /* its pixels, and how many pictures there are of the fit */
+    float *pixels, *fit;           /* fit: with 0, 1, .. steps mRNAs found; one mRNA = 1 */
+    Rect at;                       /* on the canvas, counted from its corner */
+} Card;
 static struct {
     EngineLand *land;
     Color color;
@@ -21,16 +28,16 @@ static struct {
     int oy, ox;
     double start, end_at;
     Mol *mol; int n;
-    Reg *reg; int regs, main;
-    int h, w, steps;               /* the region that is shown: its pixels, and how many pictures there are of it */
-    float *pixels, *fit;           /* fit: with 0, 1, .. steps mRNAs found; one mRNA = 1 */
-    float top;                     /* the brightest */
+    Reg *reg; int regs;
+    Card card[CARDS]; int cards;
+    float top;                     /* the brightest pixel of all cards: they share one scale */
 } W;
 
 void land_end(void) {
     if (!W.land) return;
     engine_land_release(W.land);
-    free(W.mol); free(W.reg); free(W.pixels); free(W.fit);
+    free(W.mol); free(W.reg);
+    for (int i = 0; i < CARDS; i++) { free(W.card[i].pixels); free(W.card[i].fit); }
     memset(&W, 0, sizeof W);
 }
 void land_show(EngineLand *land, Table spots, Table regions, int oy, int ox, Color c) {
@@ -43,7 +50,7 @@ void land_show(EngineLand *land, Table spots, Table regions, int oy, int ox, Col
     W.reg = calloc((size_t)regions.n + 1, sizeof *W.reg);
     if (!W.mol || !W.reg || inside > spots.n || land->n != regions.n) { land_end(); return; }
     const i64 *p = spots.v + (size_t)(spots.n - inside) * (size_t)spots.cols;
-    W.n = inside; W.regs = regions.n; W.main = -1;
+    W.n = inside; W.regs = regions.n;
     for (int k = 0, first = 0; k < regions.n; k++) {
         Reg *g = &W.reg[k];
         g->first = first; g->n = (int)regions.v[(size_t)k * (size_t)regions.cols + 3];
@@ -64,19 +71,19 @@ static double over_voxel(int k, double voxel, double sigma) {
     double d = floor(abs(k) * voxel), f = 1 / (sqrt(2.0) * sigma);
     return sigma * sqrt(M_PI / 2) * (erf((d + voxel / 2) * f) - erf((d - voxel / 2) * f));
 }
-static bool make_maps(void) {
+static bool make_maps(Card *o) {
     const EngineLand *k = W.land;
-    const EngineCut *c = &k->cut[W.main];
-    const Reg *g = &W.reg[W.main];
+    const EngineCut *c = &k->cut[o->reg];
+    const Reg *g = &W.reg[o->reg];
     if (!c->v) return false;
     size_t plane = (size_t)c->h * (size_t)c->w, n = plane * (size_t)c->d;
-    W.h = c->h; W.w = c->w; W.steps = MIN(g->n, STEPS);
+    o->h = c->h; o->w = c->w; o->steps = MIN(g->n, STEPS);
     float *sum = calloc(n, sizeof *sum);
-    W.pixels = calloc(plane, sizeof(float)); W.fit = calloc(plane * (size_t)(W.steps + 1), sizeof(float));
-    if (!sum || !W.pixels || !W.fit) { free(sum); return false; }
+    o->pixels = calloc(plane, sizeof(float)); o->fit = calloc(plane * (size_t)(o->steps + 1), sizeof(float));
+    if (!sum || !o->pixels || !o->fit) { free(sum); return false; }
     double one = k->amplitude + k->background, f = k->amplitude / (k->voxel_z * k->voxel_yx * k->voxel_yx);
-    for (int s = 0; s <= W.steps; s++) {                    /* (with more mRNAs than pictures several come at once) */
-        for (int i = s ? (int)((i64)g->n * (s - 1) / W.steps) : 0; i < (int)((i64)g->n * s / W.steps); i++) {
+    for (int s = 0; s <= o->steps; s++) {                    /* (with more mRNAs than pictures several come at once) */
+        for (int i = s ? (int)((i64)g->n * (s - 1) / o->steps) : 0; i < (int)((i64)g->n * s / o->steps); i++) {
             const Mol *m = &W.mol[g->first + i];
             float *v = sum;
             for (int z = 0; z < c->d; z++) {
@@ -87,7 +94,7 @@ static bool make_maps(void) {
                 }
             }
         }
-        float *fit = W.fit + (size_t)s * plane, back = s ? (float)k->background : 0;
+        float *fit = o->fit + (size_t)s * plane, back = s ? (float)k->background : 0;
         for (size_t i = 0; i < plane; i++) {
             float a = 0;
             for (int z = 0; z < c->d; z++) a = MAX(a, back + sum[(size_t)z * plane + i]);
@@ -95,12 +102,15 @@ static bool make_maps(void) {
         }
     }
     free(sum);
-    W.top = 1;
+    const float *all = o->fit + (size_t)o->steps * plane;
+    size_t best = 0;
+    for (size_t i = 0; i < plane; i++) if (all[i] > all[best]) best = i;
+    o->bright = (int)(best / (size_t)c->w);
     for (size_t i = 0; i < plane; i++) {
         u16 a = 0;
         for (int z = 0; z < c->d; z++) a = MAX(a, c->v[(size_t)z * plane + i]);
-        W.pixels[i] = (float)(a / one);
-        W.top = MAX(W.top, W.pixels[i]);
+        o->pixels[i] = (float)(a / one);
+        W.top = MAX(W.top, o->pixels[i]);
     }
     return true;
 }
@@ -108,13 +118,12 @@ static inline void curve(float t, float *w) {               /* Catmull-Rom: smoo
     w[0] = ((-t + 2) * t - 1) * t / 2; w[1] = ((3 * t - 5) * t * t + 2) / 2; w[2] = ((-3 * t + 4) * t + 1) * t / 2; w[3] = (t - 1) * t * t / 2;
 }
 /* the row y of a picture, between its pixels */
-static float along(const float *m, int y, double x) {
-    if (y < 0 || y >= W.h) return 0;
-    m += (size_t)y * (size_t)W.w;
+static float along(const Card *o, const float *m, int y, double x) {
+    m += (size_t)y * (size_t)o->w;
     int ix = (int)floor(x);
     float b[4], s = 0;
     curve((float)(x - ix), b);
-    for (int i = 0; i < 4; i++) s += b[i] * m[CLAMP(ix + i - 1, 0, W.w - 1)];
+    for (int i = 0; i < 4; i++) s += b[i] * m[CLAMP(ix + i - 1, 0, o->w - 1)];
     return MAX(s, 0);
 }
 static double ramp(double t, double from, double len) { return ui_smooth(CLAMP((t - from) / len, 0, 1)); }
@@ -122,67 +131,133 @@ static void ring(double x, double y, double rad, double thick, Color c) {
     int n = CLAMP((int)rad, 16, 90);
     for (int i = 0; i < n; i++) draw_line(x + rad * cos(2 * M_PI * i / n), y + rad * sin(2 * M_PI * i / n), x + rad * cos(2 * M_PI * (i + 1) / n), y + rad * sin(2 * M_PI * (i + 1) / n), thick, c);
 }
+
+/* ---- which regions, and where their cards stand ---- */
+static double shared(Rect a, Rect b) { Rect c = rect_and(a, b); return c.w > 0 && c.h > 0 ? (double)c.w * c.h : 0; }
+static int half_of(const Reg *g) { return (int)ceil(g->reach) + 7; }                      /* pixels that are shown to each side */
+static void middle_of(const Viewer *v, const Reg *g, double *x, double *y) { *x = (g->x + W.ox + 0.5 - v->ox) * v->zoom; *y = (g->y + W.oy + 0.5 - v->oy) * v->zoom; }
+static double mark_of(const Viewer *v, const Reg *g) { return MAX(half_of(g) * v->zoom, 9 * ui_scale); }
+static Rect mark_box(const Viewer *v, const Reg *g) {
+    double x, y, m = mark_of(v, g);
+    middle_of(v, g, &x, &y);
+    return rect((int)(x - m), (int)(y - m), (int)(2 * m) + 1, (int)(2 * m) + 1);
+}
+/* beside the region, where it covers no other card and no region of a card; false: there is no such place */
+static bool find_place(const Viewer *v, Rect r, Card *o, int before, const int *chosen, int n) {
+    static const signed char side[8][2] = { {1, 0}, {-1, 0}, {0, -1}, {0, 1}, {1, -1}, {-1, -1}, {1, 1}, {-1, 1} };
+    const Reg *g = &W.reg[o->reg];
+    double x, y, m = mark_of(v, g) + S(26);
+    middle_of(v, g, &x, &y);
+    for (int i = 0; i < 8; i++) {
+        Rect c = rect((int)(side[i][0] ? side[i][0] > 0 ? x + m : x - m - o->at.w : x - o->at.w / 2.0), (int)(side[i][1] ? side[i][1] > 0 ? y + m : y - m - o->at.h : y - o->at.h / 2.0), o->at.w, o->at.h);
+        if (side[i][0]) c.y = CLAMP(c.y, S(12), r.h - c.h - S(12)); else c.x = CLAMP(c.x, S(12), r.w - c.w - S(12));
+        if (c.x < S(12) || c.y < S(12) || c.x + c.w > r.w - S(12) || c.y + c.h > r.h - S(12)) continue;
+        bool free_ = true;
+        Rect wide = rect(c.x - S(8), c.y - S(8), c.w + S(16), c.h + S(16));
+        for (int k = 0; k < before && free_; k++) free_ = shared(wide, W.card[k].at) == 0;
+        for (int k = 0; k < n && free_; k++) free_ = shared(c, mark_box(v, &W.reg[chosen[k]])) == 0;
+        if (free_) { o->at = c; return true; }
+    }
+    return false;
+}
+static void choose(const Viewer *v, Rect r) {
+    int order[24], n = 0, w = S(200), h = S(130), most = CLAMP((int)(0.2 * r.w * r.h / ((double)w * h)), 1, CARDS);       /* four fifths of the canvas stay free */
+    for (int k = 0; k < W.regs; k++) {                      /* the regions in view, the most mRNAs first */
+        double x, y;
+        middle_of(v, &W.reg[k], &x, &y);
+        if (x < 0 || y < 0 || x >= r.w || y >= r.h) continue;
+        int i = n < 24 ? n++ : 24;
+        for (; i > 0 && W.reg[order[i - 1]].n < W.reg[k].n; i--) if (i < 24) order[i] = order[i - 1];
+        if (i < 24) order[i] = k;
+    }
+    int chosen[CARDS];
+    for (int i = 0; i < n && W.cards < most; i++) {
+        const Reg *g = &W.reg[order[i]];
+        double x, y, a, b;
+        bool close = false;                                   /* one of every group of regions, so that the rings stay apart */
+        middle_of(v, g, &x, &y);
+        for (int k = 0; k < W.cards; k++) {
+            middle_of(v, &W.reg[chosen[k]], &a, &b);
+            close |= hypot(a - x, b - y) < mark_of(v, g) + mark_of(v, &W.reg[chosen[k]]) + S(6) || shared(mark_box(v, g), W.card[k].at) > 0;
+        }
+        if (close) continue;
+        Card *o = &W.card[W.cards];
+        *o = (Card){ .reg = order[i], .at = rect(0, 0, w, h) };
+        if (!find_place(v, r, o, W.cards, chosen, W.cards)) {
+            if (W.cards || i + 1 < n) continue;
+            o->at = rect((r.w - w) / 2, MAX(r.h - h - S(12), 0), w, h);      /* a small window or a large region: over it, but there */
+        }
+        if (!make_maps(o)) { free(o->pixels); free(o->fit); memset(o, 0, sizeof *o); continue; }
+        chosen[W.cards++] = order[i];
+    }
+}
+
+static void card_draw(const Viewer *v, Rect r, const Card *o, double at, double first, double pace, double alpha) {
+    const Reg *g = &W.reg[o->reg];
+    double done = CLAMP((at - first) / (pace * g->n), 0, 1), step = done * o->steps, rx, ry, mark = mark_of(v, g);
+    int half = half_of(g), cw = o->at.w, ch = o->at.h;
+    middle_of(v, g, &rx, &ry);
+    rx += r.x; ry += r.y;
+    Rect card = rect(r.x + o->at.x, r.y + o->at.y, cw, ch);
+    double tx = CLAMP(rx, card.x + S(10), card.x + cw - S(10)), ty = CLAMP(ry, card.y + S(10), card.y + ch - S(10)), d = hypot(tx - rx, ty - ry);
+    if (card.x > rx) tx = card.x; else if (card.x + cw < rx) tx = card.x + cw; else ty = card.y > ry ? card.y : card.y + ch;
+    d = hypot(tx - rx, ty - ry);
+    if (d > mark) draw_line(rx + (tx - rx) / d * mark, ry + (ty - ry) / d * mark, tx, ty, 1.2 * ui_scale, color_alpha(0xffffffff, 0.45 * alpha));
+    ring(rx, ry, mark, 1.2 * ui_scale, color_alpha(0xffffffff, 0.6 * alpha));
+    const Color paper = 0xff1b1e24;
+    draw_round(card, S(9), color_alpha(paper, alpha));
+
+    /* from the back to the front; every line covers what is behind it */
+    double left = card.x + S(63), wd = cw - S(75), top = card.y + 0.55 * ch, room = 0.36 * ch;
+    int every = room / (2 * half) < 2.8 * ui_scale ? 2 : 1, side = half / every;      /* little room: every second row, always with the brightest */
+    int middle_y = o->bright, s0 = CLAMP((int)step, 0, o->steps), s1 = MIN(s0 + 1, o->steps);
+    size_t plane = (size_t)o->h * (size_t)o->w;
+    double middle_x = g->x - W.land->cut[o->reg].x0, down = room / (2 * side);
+    double up = ramp(at, 0.1, 0.5) * 0.44 * ch / MAX(W.top, 1.5), come = ramp(step - s0, 0, 0.6);
+    Color fit = color_mix(W.color, 0xffffffff, 0.15);
+    for (int i = -side; i <= side; i++) {
+        int row = middle_y + i * every;
+        double base = top + (i + side) * down, pa = 0, pb = 0;
+        bool on = false;
+        if (row < 0 || row >= o->h) continue;               /* past the border of the image there is nothing to show */
+        for (int x = 0; x <= (int)wd; x++) {
+            double px = middle_x - half + x / wd * 2 * half;
+            if (px < 0 || px > o->w - 1) { on = false; continue; }
+            double f0 = along(o, o->fit + (size_t)s0 * plane, row, px), f1 = along(o, o->fit + (size_t)s1 * plane, row, px);
+            double a = base - along(o, o->pixels, row, px) * up, b = base - (f0 + (f1 - f0) * come) * up;
+            draw_rect(rect((int)left + x, (int)MIN(a, b), 1, MAX((int)(base + down) - (int)MIN(a, b), 1)), color_alpha(paper, alpha));
+            if (on) {
+                draw_line(left + x - 1, pa, left + x, a, 1.1 * ui_scale, color_alpha(0xffa9b0bc, 0.85 * alpha));
+                double seen = CLAMP((base - b) / MAX(up, 1) * 4 - 0.4, 0, 1) * MIN(step * 2, 1);       /* where the fit is next to nothing the grey line is enough */
+                if (seen > 0) draw_line(left + x - 1, pb, left + x, b, 1.3 * ui_scale, color_alpha(fit, alpha * seen));
+            }
+            pa = a; pb = b; on = true;
+        }
+    }
+    double bar = card.y + ch - S(10);                       /* how high one mRNA is */
+    draw_line(card.x + S(10), bar, card.x + S(10), bar - up, 2 * ui_scale, color_alpha(0xffd5d9e0, alpha));
+    draw_text(card.x + S(15), (int)(bar - up / 2) - S(7), "1 mRNA", FONT_SMALL, color_alpha(0xffd5d9e0, alpha * ramp(at, 0.3, 0.3)));
+    char text[80];
+    int now_ = CLAMP((int)(done * g->n + 0.3), 0, g->n);
+    if (now_) snprintf(text, sizeof text, "fitted with %d mRNA%s", now_, now_ == 1 ? "" : "s"); else snprintf(text, sizeof text, "measured (denoised)");
+    draw_text_in(rect(card.x + S(10), card.y + S(6), cw - S(20), S(18)), text, FONT_SMALL, color_alpha(T.text, alpha), ALIGN_LEFT);
+}
 void land_draw(Viewer *v, Rect r) {
     if (!W.land) return;
     double t = ui_time();
     if (W.as != v->emptied || !ui_motion) { land_end(); return; }
     if (!__atomic_load_n(&W.land->ready, __ATOMIC_ACQUIRE)) { ui_ticking(); return; }
     if (!W.start) {
-        W.start = t;
-        double cy = v->oy + r.h / 2.0 / v->zoom - W.oy, cx = v->ox + r.w / 2.0 / v->zoom - W.ox, hy = r.h / 2.0 / v->zoom, hx = r.w / 2.0 / v->zoom;
-        for (int k = 0; k < W.regs; k++) {                  /* of the regions in view the one with the most mRNAs */
-            const Reg *g = &W.reg[k];
-            if (fabs(g->y - cy) < hy && fabs(g->x - cx) < hx && (W.main < 0 || g->n > W.reg[W.main].n)) W.main = k;
-        }
-        if (W.main < 0 || !make_maps()) { land_end(); return; }
+        W.start = t; W.top = 1;
+        choose(v, r);
+        if (!W.cards) { land_end(); return; }
     }
     if (!W.end_at && t > W.start + 0.25 && (ui_mouse_pressed(0) || ui_mouse_pressed(1) || ui_mouse_pressed(2) || ui_wheel() != 0)) W.end_at = t;
-    const Reg *g = &W.reg[W.main];
-    double at = t - W.start, first = 0.7, count = CLAMP(0.17 * g->n, 0.5, 1.5), leave = W.end_at ? CLAMP((t - W.end_at) / 0.15, 0, 1) : ramp(at, first + count + 1.0, 0.3);
+    int most = 1;
+    for (int i = 0; i < W.cards; i++) most = MAX(most, W.reg[W.card[i].reg].n);
+    /* an mRNA takes the same time in every card */
+    double at = t - W.start, first = 0.7, count = CLAMP(0.17 * most, 0.5, 1.5), leave = W.end_at ? CLAMP((t - W.end_at) / 0.15, 0, 1) : ramp(at, first + count + 1.1, 0.3);
     if (leave >= 1) { land_end(); return; }
     ui_moving();
-    double alpha = ramp(at, 0, 0.3) * (1 - leave), done = CLAMP((at - first) / count, 0, 1), step = done * W.steps;
-
-    /* the card stands beside the region, which has a ring */
-    int half = (int)ceil(g->reach) + 9, cw = MIN(S(320), r.w - S(24)), ch = S(214), gap = S(40);
-    double rx = r.x + (g->x + W.ox + 0.5 - v->ox) * v->zoom, ry = r.y + (g->y + W.oy + 0.5 - v->oy) * v->zoom, mark = MAX(half * v->zoom, 9 * ui_scale);
-    Rect card = rect((int)(rx + mark) + gap, (int)ry - ch / 2, cw, ch);
-    if (card.x + cw > r.x + r.w - S(12)) card.x = (int)(rx - mark) - gap - cw;
-    card.x = CLAMP(card.x, r.x + S(12), MAX(r.x + r.w - cw - S(12), r.x + S(12))); card.y = CLAMP(card.y, r.y + S(12), MAX(r.y + r.h - ch - S(12), r.y + S(12)));
-    if (card.x > rx + mark || card.x + cw < rx - mark) {
-        bool right = card.x > rx;
-        draw_line(right ? rx + mark : rx - mark, ry, right ? card.x : card.x + cw, CLAMP(ry, card.y + S(12), card.y + ch - S(12)), 1.2 * ui_scale, color_alpha(0xffffffff, 0.45 * alpha));
-    }
-    ring(rx, ry, mark, 1.2 * ui_scale, color_alpha(0xffffffff, 0.6 * alpha));
-    const Color paper = 0xff1b1e24;
-    draw_round(card, S(10), color_alpha(paper, alpha));
-
-    /* from the back to the front; every line covers what is behind it */
-    int rows = 2 * half + 1, middle_y = (int)floor(g->y + 0.5) - W.land->cut[W.main].y0, s0 = CLAMP((int)step, 0, W.steps), s1 = MIN(s0 + 1, W.steps);
-    size_t plane = (size_t)W.h * (size_t)W.w;
-    double middle_x = g->x - W.land->cut[W.main].x0, left = card.x + S(76), wd = cw - S(94), top = card.y + 0.52 * ch, down = 0.38 * ch / (rows - 1);
-    double up = ramp(at, 0.1, 0.5) * 0.50 * ch / MAX(W.top, 1.5), come = ramp(step - s0, 0, 0.6);
-    Color fit = color_mix(W.color, 0xffffffff, 0.15);
-    for (int i = 0; i < rows; i++) {
-        int row = middle_y - half + i;
-        double base = top + i * down, pa = 0, pb = 0;
-        for (int x = 0; x <= (int)wd; x++) {
-            double px = middle_x - half + x / wd * 2 * half, f0 = along(W.fit + (size_t)s0 * plane, row, px), f1 = along(W.fit + (size_t)s1 * plane, row, px);
-            double a = base - along(W.pixels, row, px) * up, b = base - (f0 + (f1 - f0) * come) * up;
-            draw_rect(rect((int)left + x, (int)MIN(a, b), 1, MAX((int)(base + down) - (int)MIN(a, b), 1)), color_alpha(paper, alpha));
-            if (x) {
-                draw_line(left + x - 1, pa, left + x, a, 1.2 * ui_scale, color_alpha(0xffa9b0bc, 0.85 * alpha));
-                double seen = CLAMP((base - b) / MAX(up, 1) * 4 - 0.4, 0, 1) * MIN(step * 2, 1);       /* where the fit is next to nothing the grey line is enough */
-                if (seen > 0) draw_line(left + x - 1, pb, left + x, b, 1.4 * ui_scale, color_alpha(fit, alpha * seen));
-            }
-            pa = a; pb = b;
-        }
-    }
-    double bar = card.y + ch - S(14);                       /* how high one mRNA is */
-    draw_line(card.x + S(16), bar, card.x + S(16), bar - up, 2 * ui_scale, color_alpha(0xffd5d9e0, alpha));
-    draw_text(card.x + S(22), (int)(bar - up / 2) - S(7), "1 mRNA", FONT_SMALL, color_alpha(0xffd5d9e0, alpha * ramp(at, 0.3, 0.3)));
-    char text[80];
-    int now_ = CLAMP((int)(done * g->n + 0.3), 0, g->n);
-    if (now_) snprintf(text, sizeof text, "fitted with %d mRNA%s", now_, now_ == 1 ? "" : "s"); else snprintf(text, sizeof text, "measured (denoised)");
-    draw_text_in(rect(card.x + S(14), card.y + S(8), cw - S(28), S(22)), text, FONT_NORMAL, color_alpha(T.text, alpha), ALIGN_LEFT);
+    for (int i = 0; i < W.cards; i++) card_draw(v, r, &W.card[i], at, first, count / most, ramp(at, 0, 0.3) * (1 - leave));
 }
