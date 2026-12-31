@@ -82,6 +82,7 @@ bool pipeline_busy(void);                                  /* idem, or another s
 void pipeline_run_all(void);                               /* Run 1-3 */
 extern bool pipeline_away;
 void pipeline_queue_add(const char *folder);                 /* one more folder for steps 1-3, or all experiments in it */
+const char *pipeline_queue_output(int i);                  /* the results folder of row i of the queue; NULL: no such row */
 double pipeline_run_seconds(void);                         /* since the start of the last run */
 void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);
@@ -106,6 +107,7 @@ const char *review_open_folder_name(void);                 /* the folder with it
 const char *review_open_name(void);                        /* the image that is open for corrections or shown after a run, "" without one */
 void review_go(const char *name);                          /* shows that image of the run */
 void review_result_browse(Rect *line);                     /* the arrows to the other images of the run */
+void review_open_image(const char *folder);                /* for the plots: the image in this folder, in the panel that is in view */
 void review_check(void);                                   /* step 4 */
 void review_results_changed(void);                         /* after a pipeline step: the open image is read again */
 void review_save(void (*then)(void *ctx), void *ctx);

@@ -72,6 +72,7 @@ typedef struct Viewer {
     double fit_zoom, fit_ox, fit_oy;   /* it is fitted again when the canvas changes size */
     Tool tool;
     bool areas;                    /* Spot tuning is in view: an area can be drawn, by area_wanted (the next drag) or with Shift */
+    bool picking, pick_drag;       /* Shift + drag (or a click) takes cells for the plots, see viewer_picked */
     bool area_wanted, area_on, area_drag, area_new;      /* area_new: just drawn, for the panel to see */
     Area area;
     Layer *lines;                  /* the shapes layer the line tool draws in */
@@ -151,6 +152,8 @@ void viewer_undo(Viewer *v);
 void viewer_redo(Viewer *v);
 void viewer_forget_undo(Viewer *v);
 void viewer_lines_clear(Viewer *v);                        /* removes the drawn lines (v->lines) */
+
+extern void (*viewer_picked)(Viewer *v, Area a, bool click);   /* cells were asked for with Shift: those in this area, or the one at its corner */
 
 /* the parts of the window */
 extern bool (*viewer_empty)(Rect r);

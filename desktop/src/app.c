@@ -7,6 +7,7 @@
 #include "figure.h"
 #include "cells.h"
 #include "check.h"
+#include "plots.h"
 #include "intro.h"
 #include "view3d.h"
 
@@ -385,6 +386,7 @@ static void open_folder_picked(const char *path, void *ctx) { (void)ctx; review_
 static void frame(void) {
     models_watch();
     figure_before_frame(A.viewer);
+    plots_before_frame();
     ui_begin(pixels, win_w, win_h);
     Rect win = rect(0, 0, win_w, win_h);
     ui_block(dialog_open());                /* the four parts below cover the whole window; the canvas still holds the last picture, see viewer.c */
@@ -394,7 +396,8 @@ static void frame(void) {
     A.left_w = CLAMP(A.left_w, 220, MAX(max_side - A.right_w, 220));
     A.right_w = CLAMP(A.right_w, 340, MAX(max_side - A.left_w, 340));
     Rect left = cut_left(&body, S(A.left_w)), right = cut_right(&body, S(A.right_w));
-    left_dock(left);
+    bool plots = plots_open();                               /* the image is turned over */
+    if (plots) plots_left(left); else left_dock(left);
     right_dock(right);
     ui_splitter("left splitter", rect(left.x + left.w - S(3), left.y, S(6), left.h), &A.left_w, 220, 520, 1);
     ui_splitter("right splitter", rect(right.x - S(3), right.y, S(6), right.h), &A.right_w, 340, 760, -1);
@@ -404,15 +407,21 @@ static void frame(void) {
     bool result = review_shows_result();
     if (A.viewer->w > 0 && !pipeline_running() && !result) live_clear();
     /* the counts of the run stay below its result, until the image is opened for corrections */
-    int lines = A.viewer->w > 0 && A.panel != 0 ? 0 : live_caption_height(body);
+    Rect sheet = rect(body.x, body.y, body.w, body.h + dims.h);
+    int strip = plots_strip_height();
+    if (strip) plots_strip(cut_top(&body, strip));
+    int lines = plots || (A.viewer->w > 0 && A.panel != 0) ? 0 : live_caption_height(body);
     if (lines) live_caption(cut_bottom(&body, lines));
     A.viewer->areas = A.panel == 1 && (A.sub[1] == 1 || A.sub[1] == 2);     /* Filter and Detect: an area can be drawn */
-    int row = A.panel == 1 ? check_height(body) : 0;             /* Spot tuning: other images at the same threshold */
+    int row = A.panel == 1 && !plots ? check_height(body) : 0;             /* Spot tuning: other images at the same threshold */
     if (row) check_draw(cut_bottom(&body, row));
     view3d_beside_step(pipeline_running());
-    viewer_canvas(A.viewer, body);
+    if (plots) plots_canvas(body); else viewer_canvas(A.viewer, body);
+    Rect line = rect(dims.x + S(12), dims.y + S(4), dims.w - S(24), ROW);
+    if (plots) plots_bar(line);
+    else { plots_button(cut_left(&line, S(86))); cut_left(&line, S(10)); viewer_dims(A.viewer, line); }
+    plots_turn(sheet);
     app_canvas_messages(body);
-    viewer_dims(A.viewer, rect(dims.x + S(12), dims.y + S(4), dims.w - S(24), ROW));
     /* the status bar: what is under the mouse on the left, what the program is doing on the right */
     draw_rect(status, 0xff17181c);
     Rect st = rect(status.x + S(10), status.y, status.w - S(20), status.h);
@@ -421,11 +430,11 @@ static void frame(void) {
         draw_text_in(cut_right(&st, w), A.status, FONT_SMALL, A.jobs ? T.warn : T.text_dim, ALIGN_LEFT);
         cut_right(&st, S(16));
     }
-    draw_text_in(st, A.viewer->status[0] ? A.viewer->status : A.viewer->w ? "wheel: zoom   drag: move   Ctrl+wheel: z" : "", FONT_SMALL,
+    if (!plots) draw_text_in(st, A.viewer->status[0] ? A.viewer->status : A.viewer->w ? "wheel: zoom   drag: move   Ctrl+wheel: z" : "", FONT_SMALL,
                  A.viewer->status[0] ? T.text : T.text_off, ALIGN_LEFT);
     /* keys */
-    viewer_keys(A.viewer);
-    review_keys();
+    if (ui_key('F', 0)) plots_flip();
+    if (!plots) { viewer_keys(A.viewer); review_keys(); }
     if (ui_key('O', MOD_CTRL)) dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", A.outputdir, NULL, open_folder_picked, NULL);
     ui_block(false);
     dialog_frame(win);
@@ -649,6 +658,7 @@ int app_main(int argc, char **argv) {
         if (got && e.type == PE_KEY && e.key == KEY_F12) save_ppm();
     }
     viewer_settings_save();
+    console_close();
     cancel_requested = 1;
     plat_close();
     return auto_run.code;

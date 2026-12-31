@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include "app.h"
 #include "reel.h"
+#include "plots.h"
 
 static const char *const STEP_BUTTON[] = { "1  Read images", "2  Segment cells + nuclei", "3  Spots + buds + counts", "5  Reassign spots" };
 static const char *const STEP_NAME[] = { "Read images", "Segment cells + nuclei", "Spots + buds + counts", "Reassign spots" };
@@ -51,6 +52,8 @@ static void queue_next(bool failed, const char *note);
 
 bool pipeline_running(void) { return P.running; }
 bool pipeline_busy(void) { return P.running || P.chained || Q.running; }
+
+const char *pipeline_queue_output(int i) { return i < Q.list.n ? Q.list.v[i].out : NULL; }
 
 static void set_status(bool bad, const char *fmt, ...) PRINTF(2, 3);
 static void set_status(bool bad, const char *fmt, ...) {
@@ -312,6 +315,7 @@ void pipeline_event(const EngineEvent *e) {
         if (!e->failed && !P.stop_asked && P.todo > 0) remember_seconds(e->step, (now() - P.started) / P.todo);
         show_done();
         review_results_changed();
+        plots_results_changed();
         reel_end(e->step, e->failed < 0);
         if (Q.running && P.stop_asked) { Q.running = false; Q.list.v[Q.at].state = Q_WAITING; P.chained = 0; review_show_result(live_image()); }
         else if (Q.running && e->failed) {                          /* one image that goes wrong does not stop the others of its folder */

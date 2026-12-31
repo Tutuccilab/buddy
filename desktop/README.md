@@ -88,6 +88,24 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   With Glint they show Glint's spots, with a cut of its own for every image. It looks at the busiest 1024 x 1024 pixels of each (512 x 512 when an
   area of at most that size is selected). The size never follows the speed of the computer, because the cut depends on what is in the part.
 
+## Plots: the image turned over
+- **Plots** below the image (or the key F) turns it over: every dot is one cell of the results, with the median of every group and a small ring for the
+  median of every image. **Image** (or F) turns back. *Up*, *Along* and *Colour* on the left choose what is shown: RNAs per cell, in the bud, the share in the
+  bud, cell size, or the cell cycle phases.
+- Drag over dots or click them (Shift adds) and turn back: those cells are lit in the images, the others are dim, and the arrows above the image go to
+  the next image with selected cells. It works the other way round too: hold Shift and drag over cells in the image, then turn it over.
+  A double-click on a dot opens the image of that cell.
+- Conditions: the names of files, folders and experiments give a first guess. `+  New` makes a condition; type its name and click, or drag over, its
+  images. `+  Variable` is for a second thing that differs, for example the time. They are kept in `plot_labels.json` in the output folder; the results
+  themselves are not changed. `+  Add folder...` shows the results of another output folder next to these.
+- **Table** saves all cells with their conditions as one csv file, **Figure** saves the plot as a picture on white.
+- **Python** opens a console for plots of your own, with pandas as `pd`, matplotlib as `plt` and seaborn as `sns`. It starts with the code of the plot on
+  screen. `cells` has one row per cell; `select(cells[cells.SRL1 > 20])` selects cells, also in the images. Ctrl+Enter runs. Figure then saves
+  .png, .pdf or .svg.
+  buddy brings no Python along: it uses one on the computer that has seaborn, first the one of the Python version of buddy (`buddy-app`), otherwise
+  the one of "Choose Python...". Everything except this console works without. The code runs on your computer with your rights, as in any Python.
+- Code: `src/plots.c`; the console is `src/console.c` with `tools/console.py` (after a change: `tools/mkconsole.py`).
+
 ## The 3D view
 Below an image that has z-stacks: **3D** (or the key 3). It is for looking; corrections are made in the flat image, and choosing a tool
 such as paint goes back to it. Nothing in the results depends on the 3D view.

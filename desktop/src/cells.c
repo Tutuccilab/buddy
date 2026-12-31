@@ -475,6 +475,16 @@ static struct { Outline o; double since; Color c; } flash[6];
 static i32 asked, chosen;                                     /* asked: by the list, for this frame */
 static double chosen_since, lights_t;
 static struct { i32 label; double a, t; } focus;                /* the chosen cell stays bright, the rest is dimmed: a = how far */
+static struct { u8 *in; i32 top; int n; double a, t; } many;       /* the selected cells of the plots; in[label] */
+static bool many_has(i32 label) { return label > 0 && label <= many.top && many.in[label]; }
+void cells_select(const i32 *labels, int n) {
+    if (!n) { many.n = 0; return; }                              /* the marks stay until the light is out */
+    mem_free(many.in);
+    many.top = 0; many.n = n;
+    for (int i = 0; i < n; i++) many.top = MAX(many.top, labels[i]);
+    many.in = NEW(u8, many.top + 1);
+    for (int i = 0; i < n; i++) if (labels[i] > 0) many.in[labels[i]] = 1;
+}
 static i32 card_label;
 static double card_since, card_seen;
 
@@ -637,14 +647,17 @@ static void dim_rows(void *ctx, int band) {
 }
 void cells_dim(Viewer *v, Rect r) {
     Layer *cl = mask(v, CELLS, I32);
-    if (place || !cl || !focus.label || focus.a <= 0) return;
+    bool one = focus.label && focus.a > 0, some = many.in && many.a > 0;
+    if (place || !cl || (!one && !some)) return;
+    double strength = one ? MAX(focus.a, some ? many.a : 0) : many.a;
     r = rect_and(r, clip_now());
     if (r.w <= 0 || r.h <= 0) return;
     int mw = r.w / 4 + 2, mh = r.h / 4 + 2, reach = MAX((int)(1.5 * ui_scale + 0.5), 1), n = 2 * reach + 1;
     u8 *map = NEW(u8, 2 * (size_t)mw * (size_t)mh), *tmp = map + (size_t)mw * (size_t)mh;
     for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) {
         int iy = (int)floor(v->oy + (r.y + 4 * y - v->canvas.y) / v->zoom), ix = (int)floor(v->ox + (r.x + 4 * x - v->canvas.x) / v->zoom);
-        map[(size_t)y * (size_t)mw + (size_t)x] = viewer_label_at(cl, 0, iy, ix) == focus.label ? 255 : 0;
+        i32 label = viewer_label_at(cl, 0, iy, ix);
+        map[(size_t)y * (size_t)mw + (size_t)x] = (one && label == focus.label) || (some && !(one && focus.a >= 1) && many_has(label)) ? 255 : 0;
     }
     for (int pass = 0; pass < 2; pass++) {
         for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) {
@@ -660,7 +673,7 @@ void cells_dim(Viewer *v, Rect r) {
     }
     /* the cell itself and a little around it are fully bright */
     for (int i = 0; i < mw * mh; i++) map[i] = (u8)MIN(map[i] * 3, 255);
-    DimJob j = { .r = r, .map = map, .mw = mw, .a = 0.6 * ui_smooth(focus.a) * 256 / 255 };
+    DimJob j = { .r = r, .map = map, .mw = mw, .a = 0.6 * ui_smooth(strength) * 256 / 255 };
     j.px = ui_pixels(&j.pw);
     j.rows = MAX(r.h / (cpu_count() * 2) + 1, 32);
     parallel_draw((r.h + j.rows - 1) / j.rows, dim_rows, &j);
@@ -679,6 +692,31 @@ static void focus_step(const Viewer *v, bool shown) {
     else focus.a = on ? MIN(focus.a + dt / 0.22, 1) : MAX(focus.a - dt / 0.16, 0);
     if (focus.a != (on ? 1 : 0)) ui_moving();
     if (focus.a <= 0) focus.label = 0;
+}
+
+/* the selected cells of the plots: a quiet white line around each */
+static void many_step(Viewer *v, bool shown) {
+    bool on = many.n > 0 && shown;
+    double dt = CLAMP(ui_time() - many.t, 0, 1 / 20.0);
+    many.t = ui_time();
+    if (!ui_motion) many.a = on;
+    else many.a = on ? MIN(many.a + dt / 0.3, 1) : MAX(many.a - dt / 0.16, 0);
+    if (many.a != (on ? 1 : 0)) ui_moving();
+    if (many.a <= 0 && !many.n) { mem_free(many.in); many.in = NULL; many.top = 0; }
+}
+static void many_draw(Viewer *v) {
+    const Cells *cs = many.in && many.a > 0 ? cells_of_view(v) : NULL;
+    Layer *cl = mask(v, CELLS, I32);
+    double a = ui_smooth(many.a) * (focus.a > 0 ? 1 - 0.75 * focus.a : 1);
+    Look k = { .line = 1.8 * ui_scale, .reach = 6 * ui_scale, .glow = 0.3, .alpha = a, .c = LIGHT_CELL };
+    for (int i = 0; cs && i < cs->n; i++) {
+        const Cell *c = &cs->v[i];
+        if (!many_has(c->label)) continue;
+        if (!place && (c->x1 < v->ox || c->y1 < v->oy || c->x0 > v->ox + v->canvas.w / v->zoom || c->y0 > v->oy + v->canvas.h / v->zoom)) continue;
+        Contour *q = contour_of(v, c->label);
+        if (!q) continue;
+        if (place) glow_level(v, &q->o, a, 0.1, LIGHT_CELL, 0); else contour_draw(v, cl, &q, 1, &k);
+    }
 }
 
 /* the number of the cell and its spots, beside it */
@@ -737,7 +775,7 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
     lights_t = ui_time();
     for (int i = 0; i < COUNT(light); i++) light[i].want = 0;
     Layer *cl = mask(v, CELLS, I32);
-    if (!cl) { asked = 0; if (card_label || chosen) cells_forget(); return; }
+    if (!cl) { asked = 0; many.a = 0; if (card_label || chosen) cells_forget(); return; }
     bool shown = cl->visible && cl->opacity > 0, from_list = asked != 0;
     i32 label = asked;
     int part = WHOLE;
@@ -756,7 +794,9 @@ void cells_canvas(Viewer *v, Rect r, bool hover, bool beside, i32 y, i32 x) {
     if (chosen) light_cell(v, cs, chosen, WHOLE, 0.75);
     clip_push(r);
     focus_step(v, shown);
+    many_step(v, shown);
     cells_dim(v, r);
+    many_draw(v);
     /* the line between a mother and her bud lights up with them */
     Layer *links = under && under->bud_area ? viewer_find(v, LINKS) : NULL;
     for (int i = 0; links && i < links->shapes.n; i++) {

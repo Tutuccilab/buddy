@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <ctype.h>
 #include "ui.h"
 #include "font.h"
 
@@ -645,6 +646,192 @@ bool ui_number(Rect r, const char *name, double *value, double lo, double hi, do
         }
     }
     if (changed) U.again = true;
+    return changed;
+}
+
+void ui_focus(const char *name) { U.focus = ui_id(name); U.focus_fresh = true; U.focus_claimed = true; U.again = true; }
+
+/* ---- code: several lines, with undo; strings, words of Python and comments in their own colour ---- */
+static bool code_run;
+bool ui_code_run(void) { return code_run; }
+static struct { char *v[64]; int caret[64], n, at; Id id; } past;                 /* texts before; v[at]: the one shown */
+static void past_keep(Id id, const char *buf, bool typing) {
+    static double last;
+    if (past.id != id) { for (int i = 0; i < past.n; i++) mem_free(past.v[i]); past.n = past.at = 0; past.id = id; }
+    if (past.n && !strcmp(past.v[past.at], buf)) return;
+    for (int i = past.at + 1; i < past.n; i++) mem_free(past.v[i]);
+    if (past.n) past.n = past.at + 1;
+    if (typing && past.n > 1 && now() - last < 0.8) { mem_free(past.v[--past.n]); }      /* letters typed in one go are one step */
+    if (past.n == COUNT(past.v)) { mem_free(past.v[0]); memmove(past.v, past.v + 1, sizeof(char *) * (COUNT(past.v) - 1)); memmove(past.caret, past.caret + 1, sizeof(int) * (COUNT(past.v) - 1)); past.n--; }
+    past.at = past.n++;
+    past.v[past.at] = str_dup(buf); past.caret[past.at] = U.caret;
+    last = now();
+}
+static int line_start(const char *s, int i) { while (i > 0 && s[i - 1] != '\n') i--; return i; }
+static int line_end(const char *s, int i) { while (s[i] && s[i] != '\n') i++; return i; }
+static bool wordy(char c) { return isalnum((u8)c) || c == '_' || (c & 0x80); }
+static void code_line(int x, int y, const char *s, int n) {
+    static const char *const words[] = { "for", "in", "if", "else", "elif", "def", "return", "import", "from", "as", "lambda", "and", "or", "not", "True", "False", "None", "while", "with", "is" };
+    for (int i = 0; i < n;) {
+        int j = i + 1;
+        Color c = T.text;
+        if (s[i] == '#') { j = n; c = 0xff7d8794; }
+        else if (s[i] == '"' || s[i] == '\'') { while (j < n && s[j] != s[i]) j++; j = MIN(j + 1, n); c = 0xffa8d59a; }
+        else if (isdigit((u8)s[i])) { while (j < n && (isalnum((u8)s[j]) || s[j] == '.')) j++; c = 0xfff0c48a; }
+        else if (wordy(s[i])) {
+            while (j < n && wordy(s[j])) j++;
+            for (int k = 0; k < COUNT(words); k++) if ((int)strlen(words[k]) == j - i && !strncmp(words[k], s + i, (size_t)(j - i))) c = 0xffc6b0f7;
+        } else while (j < n && !wordy(s[j]) && s[j] != '#' && s[j] != '"' && s[j] != '\'') j++;
+        draw_text_n(x + text_width_n(s, i, FONT_NORMAL), y, s + i, j - i, FONT_NORMAL, c);
+        i = j;
+    }
+}
+static int code_at(const char *buf, int line, int x) {        /* the place in that line, x pixels from its start */
+    int i = 0;
+    while (line > 0 && buf[line_end(buf, i)]) { i = line_end(buf, i) + 1; line--; }
+    if (line > 0) return (int)strlen(buf);
+    int n = line_end(buf, i) - i;
+    char *t = str_dupn(buf + i, (size_t)n);
+    int k = i + caret_at(t, x);
+    mem_free(t);
+    return k;
+}
+bool ui_code(Rect r, const char *name, char *buf, int cap) {
+    Id id = ui_id(name);
+    int pad = S(8), lh = line_height(FONT_NORMAL) + S(3), *top = stored(id ^ 0x51), *left = stored(id ^ 0x52);
+    bool changed = false, moved = false, typed = false;
+    code_run = false;
+    Touch t = ui_touch(id, r);
+    if (U.norder < COUNT(U.order)) U.order[U.norder++] = id;
+    if (t.hover || t.held) U.cursor = CUR_TEXT;
+    int hit_line = (U.my - r.y - pad + *top) / lh, hit_x = U.mx - r.x - pad + *left;
+    if (t.pressed) {
+        U.focus = id; U.focus_claimed = true; U.focus_fresh = false;
+        U.caret = code_at(buf, MAX(hit_line, 0), hit_x);
+        if (!(U.mods & MOD_SHIFT)) U.anchor = U.caret;
+        if (U.dbl) { while (U.anchor > 0 && wordy(buf[U.anchor - 1])) U.anchor--; while (wordy(buf[U.caret])) U.caret++; }
+    } else if (t.held && U.focus == id && U.moved) { U.caret = code_at(buf, MAX(hit_line, 0), hit_x); moved = true; }
+    bool focus = U.focus == id;
+    if (focus) {
+        if (U.focus_fresh) { U.focus_fresh = false; U.caret = U.anchor = (int)strlen(buf); }
+        int len = (int)strlen(buf);
+        U.caret = CLAMP(U.caret, 0, len); U.anchor = CLAMP(U.anchor, 0, len);
+        past_keep(id, buf, false);
+        if (U.tab) {                                           /* Tab is for the code here */
+            if (U.tab > 0) { int a = MIN(U.caret, U.anchor), b = MAX(U.caret, U.anchor); erase(buf, a, b); if (insert(buf, cap, a, "    ", 4)) U.caret = U.anchor = a + 4; else U.caret = U.anchor = a; changed = true; }
+            else { int s = line_start(buf, U.caret), n = 0; while (n < 4 && buf[s + n] == ' ') n++; erase(buf, s, s + n); U.caret = U.anchor = MAX(U.caret - n, s); changed = true; }
+            U.tab = 0; moved = true;
+        }
+        for (int i = 0; i < U.nkeys; i++) {
+            KeyPress *k = &U.keys[i];
+            if (k->used) continue;
+            bool shift = k->mods & MOD_SHIFT, ctrl = k->mods & MOD_CTRL, used = true, go = true;
+            int a = MIN(U.caret, U.anchor), b = MAX(U.caret, U.anchor);
+            switch (k->key) {
+            case KEY_LEFT: if (a != b && !shift) U.caret = a; else do U.caret = prev_char(buf, U.caret); while (ctrl && U.caret > 0 && (wordy(buf[U.caret - 1]) || !wordy(buf[U.caret]))); break;
+            case KEY_RIGHT: if (a != b && !shift) U.caret = b; else do U.caret = next_char(buf, U.caret); while (ctrl && buf[U.caret] && (wordy(buf[U.caret]) || !wordy(buf[U.caret - 1]))); break;
+            case KEY_UP: case KEY_DOWN: {
+                int s = line_start(buf, U.caret), x = text_width_n(buf + s, U.caret - s, FONT_NORMAL), line = 0;
+                for (int q = 0; q < s; q++) line += buf[q] == '\n';
+                if (k->key == KEY_UP) U.caret = line ? code_at(buf, line - 1, x) : 0; else U.caret = code_at(buf, line + 1, x);
+                break;
+            }
+            case KEY_HOME: { int s = ctrl ? 0 : line_start(buf, U.caret), w = s; while (!ctrl && buf[w] == ' ') w++; U.caret = U.caret == w ? s : w; break; }
+            case KEY_END: U.caret = ctrl ? (int)strlen(buf) : line_end(buf, U.caret); break;
+            case KEY_BACKSPACE: case KEY_DELETE:
+                if (a == b) {
+                    if (k->key == KEY_DELETE) b = next_char(buf, b);
+                    else { int s = line_start(buf, a), n = 0; while (s + n < a && buf[s + n] == ' ') n++; a = n && s + n == a ? a - ((n - 1) % 4 + 1) : prev_char(buf, a); }      /* back over the indent in one go */
+                }
+                if (a != b) { erase(buf, a, b); changed = true; }
+                U.caret = U.anchor = a; go = false; break;
+            case KEY_ENTER:
+                if (ctrl || shift) { code_run = true; go = false; break; }
+                {
+                    char in[80] = "\n";
+                    int s = line_start(buf, a), n = 0, e = a;
+                    while (buf[s + n] == ' ' && s + n < a && n < 60) n++;
+                    while (e > s && buf[e - 1] == ' ') e--;
+                    if (e > s && buf[e - 1] == ':') n += 4;
+                    memset(in + 1, ' ', (size_t)n); in[n + 1] = 0;
+                    erase(buf, a, b);
+                    U.caret = U.anchor = insert(buf, cap, a, in, n + 1) ? a + n + 1 : a;
+                    changed = true; go = false;
+                }
+                break;
+            case KEY_ESCAPE: U.focus = 0; focus = go = false; break;
+            case 'A': if (ctrl) { U.anchor = 0; U.caret = (int)strlen(buf); } else used = false; go = false; break;
+            case 'Z': case 'Y':
+                if (!ctrl) { used = false; break; }
+                { int to = past.at + (k->key == 'Y' || shift ? 1 : -1); if (to >= 0 && to < past.n) { past.at = to; snprintf(buf, (size_t)cap, "%s", past.v[to]); U.caret = U.anchor = past.caret[to]; typed = false; changed = true; } }
+                go = false; break;
+            case 'C': case 'X':
+                if (!ctrl) { used = false; break; }
+                if (a != b) { char *sel = str_dupn(buf + a, (size_t)(b - a)); plat_clipboard_set(sel); mem_free(sel); if (k->key == 'X') { erase(buf, a, b); U.caret = U.anchor = a; changed = true; } }
+                go = false; break;
+            case 'V': {
+                if (!ctrl) { used = false; break; }
+                char *clip = plat_clipboard_get();
+                if (clip) {
+                    int n = 0;
+                    for (char *p = clip; *p; p++) if (*p != '\r') clip[n++] = *p == '\t' ? ' ' : *p;
+                    clip[n] = 0;
+                    erase(buf, a, b);
+                    int before = (int)strlen(buf);
+                    insert(buf, cap, a, clip, n);
+                    U.caret = U.anchor = a + (int)strlen(buf) - before;
+                    changed = true;
+                    mem_free(clip);
+                }
+                go = false; break;
+            }
+            default: used = go = false;
+            }
+            if (used) { k->used = true; moved = true; }
+            if (used && go && !shift) U.anchor = U.caret;
+        }
+        if (U.ntext && focus) {
+            int a = MIN(U.caret, U.anchor), b = MAX(U.caret, U.anchor), before;
+            erase(buf, a, b);
+            before = (int)strlen(buf);
+            insert(buf, cap, a, U.text, U.ntext);
+            U.caret = U.anchor = a + (int)strlen(buf) - before;
+            U.ntext = 0; changed = moved = typed = true;
+        }
+        if (changed) { past_keep(id, buf, typed); U.again = true; }
+        len = (int)strlen(buf);
+        U.caret = CLAMP(U.caret, 0, len); U.anchor = CLAMP(U.anchor, 0, len);
+    }
+    int lines = 1, wide = 0, at_line = 0;
+    for (int i = 0; buf[i]; i++) if (buf[i] == '\n') { lines++; at_line += i < U.caret; }
+    for (int i = 0;; i = line_end(buf, i) + 1) { wide = MAX(wide, text_width_n(buf + i, line_end(buf, i) - i, FONT_NORMAL)); if (!buf[line_end(buf, i)]) break; }
+    if (t.hover && U.wheel && lines * lh > r.h - 2 * pad) { *top -= (int)(U.wheel * 3 * lh); U.wheel = 0; U.again = true; }
+    int s = line_start(buf, U.caret), cx = text_width_n(buf + s, U.caret - s, FONT_NORMAL);
+    if (focus && (moved || t.pressed)) {                       /* keep the caret in view */
+        *top = CLAMP(*top, (at_line + 1) * lh - (r.h - 2 * pad), at_line * lh);
+        *left = CLAMP(*left, cx - (r.w - 2 * pad - S(4)), cx);
+    }
+    *top = CLAMP(*top, 0, MAX(lines * lh - (r.h - 2 * pad), 0));
+    *left = CLAMP(*left, 0, MAX(wide - (r.w - 2 * pad - S(4)), 0));
+    draw_round(r, S(6), T.field);
+    draw_round_frame(r, S(6), 1, color_mix(T.border, T.accent, ui_ease(id ^ 2, focus, 0.16)));
+    clip_push(rect_inset(r, S(4)));
+    int y = r.y + pad - *top, x = r.x + pad - *left;
+    for (int i = 0;; ) {
+        int e = line_end(buf, i);
+        if (y > r.y - lh && y < r.y + r.h) {
+            int a = MAX(MIN(U.caret, U.anchor), i), b = MIN(MAX(U.caret, U.anchor), e);
+            if (focus && U.caret != U.anchor && a <= b && MAX(U.caret, U.anchor) > i) {
+                int xa = text_width_n(buf + i, a - i, FONT_NORMAL), xb = text_width_n(buf + i, b - i, FONT_NORMAL) + (MAX(U.caret, U.anchor) > e ? S(5) : 0);
+                draw_rect(rect(x + xa, y - S(1), xb - xa, lh), T.select);
+            }
+            code_line(x, y, buf + i, e - i);
+            if (focus && U.caret >= i && U.caret <= e) draw_rect(rect(x + cx, y, MAX(S(1), 1), lh - S(2)), T.text);
+        }
+        if (!buf[e]) break;
+        i = e + 1; y += lh;
+    }
+    clip_pop();
     return changed;
 }
 

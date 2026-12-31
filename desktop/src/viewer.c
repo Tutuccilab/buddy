@@ -100,7 +100,7 @@ void viewer_clear(Viewer *v) {
     v->layers.n = 0; v->selected = NULL; v->lines = NULL;
     v->stroke = v->lining = v->panning = false; v->grab = -1;
     v->edits = 0; v->fit = true; v->tool = TOOL_PAN; v->go_since = 0; v->emptied++;
-    v->area_on = v->area_wanted = v->area_drag = v->area_new = false;
+    v->area_on = v->area_wanted = v->area_drag = v->area_new = v->pick_drag = false;
     v->projections = v->want_stacks = false;
     cells_forget();
     mem_free(v->touched); v->touched = NULL;
@@ -1158,6 +1158,7 @@ static void ghost_draw(const Viewer *v) {
             p[x] = (((q[x] & 0xff00ff) * a + (p[x] & 0xff00ff) * b) >> 8 & 0xff00ff) | (((q[x] & 0x00ff00) * a + (p[x] & 0x00ff00) * b) >> 8 & 0x00ff00);
     }
 }
+void (*viewer_picked)(Viewer *v, Area a, bool click);
 bool (*viewer_empty)(Rect r);
 void (*viewer_over)(Viewer *v, Rect r);
 static Area area_between(const Viewer *v, double y0, double x0, double y1, double x1) {
@@ -1236,6 +1237,14 @@ void viewer_canvas(Viewer *v, Rect r) {
     bool take_area = v->areas && v->w > 0 && (v->area_wanted || (ui_mods() & MOD_SHIFT));
     if (v->areas && v->area_on && t.pressed && hypot(mx - area_cross_x(v), my - area_cross_y(v)) <= 11 * ui_scale) { v->area_on = false; t.pressed = false; ui_refresh(); }
     else if (take_area && t.pressed) { v->area_drag = true; v->line_y = iy; v->line_x = ix; v->want_zoom = v->zoom_t = v->go_since = 0; t.pressed = false; }
+    bool take_cells = !take_area && v->picking && v->w > 0 && !v->areas && (ui_mods() & MOD_SHIFT);
+    if (take_cells && t.pressed) { v->pick_drag = true; v->line_y = iy; v->line_x = ix; v->press_x = mx; v->press_y = my; v->want_zoom = v->zoom_t = v->go_since = 0; t.pressed = false; }
+    if (v->pick_drag && !ui_mouse_down(0)) {
+        v->pick_drag = false;
+        bool click = hypot(mx - v->press_x, my - v->press_y) < 4 * ui_scale;
+        if (viewer_picked) viewer_picked(v, click ? (Area){ (int)floor(iy), (int)floor(ix), 0, 0 } : area_between(v, v->line_y, v->line_x, iy, ix), click);
+        ui_refresh();
+    }
     if (v->area_drag && !ui_mouse_down(0)) {
         Area a = area_between(v, v->line_y, v->line_x, iy, ix);
         v->area_drag = false;
@@ -1338,7 +1347,11 @@ void viewer_canvas(Viewer *v, Rect r) {
     const char *tip = draw_overlays(v, r, hover && !v->stroke && !v->panning);
     if (viewer_over && v->w > 0) { clip_push(r); viewer_over(v, r); clip_pop(); }
     if (v->areas && v->w > 0 && (v->area_drag || v->area_on)) area_draw(v, v->area_drag ? area_between(v, v->line_y, v->line_x, iy, ix) : v->area, v->area_drag);
-    cells_canvas(v, r, hover && !v->area_drag && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
+    if (v->pick_drag && hypot(mx - v->press_x, my - v->press_y) >= 4 * ui_scale) {
+        draw_rect(rect((int)MIN(v->press_x, mx), (int)MIN(v->press_y, my), (int)fabs(mx - v->press_x), (int)fabs(my - v->press_y)), 0x24ffffff);
+        draw_box(MIN(v->press_x, mx), MIN(v->press_y, my), MAX(v->press_x, mx), MAX(v->press_y, my), 1.4 * ui_scale, 0xffffffff);
+    }
+    cells_canvas(v, r, hover && !v->area_drag && !v->pick_drag && !v->stroke && !v->panning && !v->lining && v->grab < 0, !tip, (i32)floor(iy), (i32)floor(ix));
     ghost_draw(v);
     if (v->lining) draw_line(sx_of(v, v->line_x), sy_of(v, v->line_y), mx, my, MAX(4 * v->zoom, 2 * ui_scale), 0xffffff00);
     if (tool == TOOL_LINE && !v->lining && !v->panning && (hover || v->grab >= 0)) {
@@ -1356,7 +1369,7 @@ void viewer_canvas(Viewer *v, Rect r) {
         draw_ring(mx, my, rad + MAX(ui_scale, 1), MAX(ui_scale, 1), 0x80000000);
     }
     clip_pop();
-    if (hover) ui_cursor(v->panning ? CUR_MOVE : tool == TOOL_PAN && !take_area && !v->area_drag ? CUR_ARROW : CUR_CROSS);
+    if (hover) ui_cursor(v->panning ? CUR_MOVE : tool == TOOL_PAN && !take_area && !v->area_drag && !take_cells && !v->pick_drag ? CUR_ARROW : CUR_CROSS);
     if (tip && hover) ui_tooltip_now(tip);
 
     /* what is under the mouse */

@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -445,6 +446,12 @@ void f_write(File *f, const void *src, size_t n) {
 i64 f_size(File *f) { LARGE_INTEGER s; GetFileSizeEx(f->h, &s); return s.QuadPart; }
 void f_close(File *f) { CloseHandle(f->h); free(f); }
 
+static wchar_t *wide_text(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w = malloc(sizeof(wchar_t) * (size_t)n);
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
 int run_command(const char *const *argv) {
     Buf b = {0};
     for (int i = 0; argv[i]; i++) buf_fmt(&b, "%s\"%s\"", i ? " " : "", argv[i]);
@@ -462,6 +469,35 @@ int run_command(const char *const *argv) {
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (int)code;
 }
+struct Proc { HANDLE process, in, out; char buf[4096]; DWORD n, at; };
+Proc *proc_start(const char *const *argv) {
+    Buf b = {0};
+    for (int i = 0; argv[i]; i++) buf_fmt(&b, "%s\"%s\"", i ? " " : "", argv[i]);
+    wchar_t *w = wide_text(b.v);
+    mem_free(b.v);
+    SECURITY_ATTRIBUTES share = { sizeof share, NULL, TRUE };
+    HANDLE in_r, in_w, out_r, out_w;
+    if (!CreatePipe(&in_r, &in_w, &share, 0)) { free(w); return NULL; }
+    if (!CreatePipe(&out_r, &out_w, &share, 0)) { CloseHandle(in_r); CloseHandle(in_w); free(w); return NULL; }
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &share, OPEN_EXISTING, 0, NULL);
+    STARTUPINFOW si = { .cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = in_r, .hStdOutput = out_w, .hStdError = nul };
+    PROCESS_INFORMATION pi;
+    bool ok = CreateProcessW(NULL, w, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(w); CloseHandle(in_r); CloseHandle(out_w); CloseHandle(nul);
+    if (!ok) { CloseHandle(in_w); CloseHandle(out_r); return NULL; }
+    CloseHandle(pi.hThread);
+    Proc *p = calloc(1, sizeof *p);
+    p->process = pi.hProcess; p->in = in_w; p->out = out_r;
+    return p;
+}
+bool proc_say(Proc *p, const char *text) { DWORD put = 0, n = (DWORD)strlen(text); return WriteFile(p->in, text, n, &put, NULL) && put == n; }
+static int proc_byte(Proc *p) {
+    if (p->at == p->n) { p->at = p->n = 0; if (!ReadFile(p->out, p->buf, sizeof p->buf, &p->n, NULL) || !p->n) { p->n = 0; return -1; } }
+    return (u8)p->buf[p->at++];
+}
+void proc_kill(Proc *p) { TerminateProcess(p->process, 1); }
+void proc_free(Proc *p) { TerminateProcess(p->process, 0); CloseHandle(p->process); CloseHandle(p->in); CloseHandle(p->out); free(p); }
 #else
 bool file_exists(const char *p) { struct stat s; return p && !stat(p, &s) && S_ISREG(s.st_mode); }
 i64 file_time(const char *p) { struct stat s; return p && !stat(p, &s) ? (i64)s.st_mtim.tv_sec * 1000000000 + s.st_mtim.tv_nsec : 0; }
@@ -532,7 +568,51 @@ int run_command(const char *const *argv) {
     int code = WIFEXITED(s) ? WEXITSTATUS(s) : 1;
     return code == 127 ? -1 : code;
 }
+struct Proc { pid_t pid; int in, out, n, at; char buf[4096]; };
+Proc *proc_start(const char *const *argv) {
+    int in[2], out[2], sign[2];                                 /* sign: closed by a start that worked, the error number of one that did not */
+    signal(SIGPIPE, SIG_IGN);
+    if (pipe2(in, O_CLOEXEC)) return NULL;
+    if (pipe2(out, O_CLOEXEC)) { close(in[0]); close(in[1]); return NULL; }
+    if (pipe2(sign, O_CLOEXEC)) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return NULL; }
+    pid_t pid = fork();
+    if (!pid) {
+        dup2(in[0], 0); dup2(out[1], 1);
+        int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0) dup2(nul, 2);
+        execvp(argv[0], (char *const *)argv);
+        int e = errno;
+        if (write(sign[1], &e, sizeof e)) {}
+        _exit(127);
+    }
+    close(in[0]); close(out[1]); close(sign[1]);
+    int e = 0;
+    bool bad = pid < 0 || read(sign[0], &e, sizeof e) > 0;
+    close(sign[0]);
+    if (bad) { close(in[1]); close(out[0]); if (pid > 0) waitpid(pid, NULL, 0); return NULL; }
+    Proc *p = calloc(1, sizeof *p);
+    p->pid = pid; p->in = in[1]; p->out = out[0];
+    return p;
+}
+bool proc_say(Proc *p, const char *text) { size_t n = strlen(text); return write(p->in, text, n) == (ssize_t)n; }
+static int proc_byte(Proc *p) {
+    if (p->at == p->n) { p->at = 0; p->n = (int)read(p->out, p->buf, sizeof p->buf); if (p->n <= 0) { p->n = 0; return -1; } }
+    return (u8)p->buf[p->at++];
+}
+void proc_kill(Proc *p) { kill(p->pid, SIGKILL); }
+void proc_free(Proc *p) { kill(p->pid, SIGKILL); waitpid(p->pid, NULL, 0); close(p->in); close(p->out); free(p); }
 #endif
+char *proc_line(Proc *p) {
+    size_t n = 0, cap = 256;
+    char *s = malloc(cap);
+    for (int c; (c = proc_byte(p)) >= 0;) {
+        if (c == '\n') { while (n && s[n - 1] == '\r') n--; s[n] = 0; return s; }
+        if (n + 2 > cap) s = realloc(s, cap *= 2);
+        s[n++] = (char)c;
+    }
+    free(s);
+    return NULL;
+}
 
 i64 file_size(const char *p) { File *f = f_open(p, "r"); i64 n = f_size(f); f_close(f); return n; }
 u8 *file_read(const char *path, size_t *n) {

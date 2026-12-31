@@ -494,7 +494,7 @@ bool plat_pick(PickMode mode, const char *title, const char *start, const char *
         }
         if (SUCCEEDED(com)) CoUninitialize();
     } else {
-        WCHAR file[2048] = L"", dir[2048] = L"", filter[128] = L"", ext[32] = L"";
+        WCHAR file[2048] = L"", dir[2048] = L"", filter[256] = L"", ext[32] = L"";
         if (start_is_dir) snwprintf(dir, 2048, L"%ls", wstart);
         else if (*wstart) {                                              /* folder + file name */
             snwprintf(dir, 2048, L"%ls", wstart);
@@ -503,14 +503,20 @@ bool plat_pick(PickMode mode, const char *title, const char *start, const char *
             else { snwprintf(file, 2048, L"%ls", wstart); dir[0] = 0; }
             if (mode == PICK_OPEN) file[0] = 0;
         }
-        if (filter_ext && *filter_ext) {                                 /* ".json" -> "*.json\0*.json\0All files\0*.*\0\0" */
-            WCHAR *we = wide_text(filter_ext);
-            const WCHAR *bare = we[0] == L'.' ? we + 1 : we;
-            snwprintf(ext, 32, L"%ls", bare);
-            int n = snwprintf(filter, 100, L"*.%ls", bare) + 1;
-            n += snwprintf(filter + n, 100 - (size_t)n, L"*.%ls", bare) + 1;
-            n += snwprintf(filter + n, 110 - (size_t)n, L"All files") + 1;
-            n += snwprintf(filter + n, 120 - (size_t)n, L"*.*") + 1;
+        if (filter_ext && *filter_ext) {                                 /* ".json" becomes "*.json\0*.json\0All files\0*.*\0\0" */
+            /* several kinds, ".png .pdf": "*.png;*.pdf"; the first is the one a name without any gets */
+            WCHAR *we = wide_text(filter_ext), kinds[64] = L"";
+            size_t m = 0;
+            for (const WCHAR *p = we; *p && m < 48; ) {
+                size_t len = wcscspn(p, L" ");
+                m += (size_t)snwprintf(kinds + m, 64 - m, L"%ls*%.*ls", m ? L";" : L"", (int)MIN(len, 10), p);
+                p += len + wcsspn(p + len, L" ");
+            }
+            snwprintf(ext, 32, L"%.*ls", (int)wcscspn(we + 1, L" "), we + 1);
+            size_t n = (size_t)snwprintf(filter, 200, L"%ls", kinds) + 1;
+            n += (size_t)snwprintf(filter + n, 200 - n, L"%ls", kinds) + 1;
+            n += (size_t)snwprintf(filter + n, 200 - n, L"All files") + 1;
+            n += (size_t)snwprintf(filter + n, 200 - n, L"*.*") + 1;
             filter[n] = 0;
             free(we);
         }

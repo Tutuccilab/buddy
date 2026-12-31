@@ -1400,6 +1400,20 @@ void review_result_browse(Rect *line) {
 }
 const char *review_open_folder_name(void) { return R.folder; }
 const char *review_open_name(void) { return R.current >= 0 || R.showing || R.folder[0] ? R.stem : ""; }
+void review_open_image(const char *folder) {
+    start_once();
+    if (R.loading) return;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass || !R.images.n) list_images(R.folder[0] ? R.folder : NULL);
+        for (int i = 0; i < R.images.n; i++) {
+            char *a = path_full(R.images.v[i].folder), *b = path_full(folder);
+            bool same = str_eq(a, b) && R.images.v[i].stage != STAGE_NONE;
+            mem_free(a); mem_free(b);
+            if (same) { app_leave_image(review_shows_result() || !A.viewer->layers.n ? browse_now : open_now, (void *)(intptr_t)i); return; }
+        }
+    }
+    review_open_folder(folder);                                 /* of another experiment */
+}
 /* step 4 starts at the first image, or at the one the user went to; when that one is in view it is not read again */
 void review_check(void) {
     if (R.loading) { R.check = true; return; }

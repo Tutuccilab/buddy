@@ -128,6 +128,13 @@ double now(void);                                          /* seconds */
 void sleep_ms(int ms);
 void time_stamp(char out[32], const char *fmt);            /* strftime of the local time */
 int run_command(const char *const *argv);                  /* without a console window; -1 = not found */
+/* a program that keeps running and is talked to line by line; what it writes to stderr is thrown away */
+typedef struct Proc Proc;
+Proc *proc_start(const char *const *argv);                 /* NULL: not found */
+bool proc_say(Proc *p, const char *text);                  /* false: it has ended */
+char *proc_line(Proc *p);                                  /* waits for its next line (malloc); NULL: it has ended */
+void proc_kill(Proc *p);                                   /* from any thread; proc_line then returns NULL */
+void proc_free(Proc *p);
 
 /* ---- log ---- */
 void log_line(const char *fmt, ...) PRINTF(1, 2);          /* to stderr, the log file and log_hook */

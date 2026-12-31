@@ -92,6 +92,17 @@ static void entries_clear(void) {
     for (int i = 0; i < P.entries.n; i++) mem_free(P.entries.v[i].name);
     P.entries.n = 0;
 }
+/* does the name end in one of the kinds, such as ".png .pdf .svg"? */
+static bool of_kind(const char *name, const char *kinds) {
+    for (const char *p = kinds; *p; ) {
+        char one[16];
+        int n = (int)strcspn(p, " ");
+        snprintf(one, sizeof one, "%.*s", n, p);
+        if (str_endsi(name, one)) return true;
+        p += n + strspn(p + n, " ");
+    }
+    return false;
+}
 static void go_to(const char *dir) {
     Guard g;
     char *volatile full = NULL;
@@ -117,7 +128,7 @@ static void go_to(const char *dir) {
             mem_free(p);
             if (is_dir != (pass == 0)) continue;
             if (!is_dir && P.mode == PICK_FOLDER) continue;
-            if (!is_dir && P.ext[0] && !P.all_files && !str_endsi(names.v[i], P.ext)) continue;
+            if (!is_dir && P.ext[0] && !P.all_files && !of_kind(names.v[i], P.ext)) continue;
             Entry e = { str_dup(names.v[i]), is_dir };
             PUSH(P.entries, e);
         }
@@ -179,7 +190,7 @@ static void accept(void) {
     if (P.mode == PICK_FOLDER) { finish(P.dir); return; }
     if (!P.name[0]) return;
     char *name = str_trim(P.name);
-    if (P.mode == PICK_SAVE && P.ext[0] && !str_endsi(name, P.ext)) { char *n = str_fmt("%s%s", name, P.ext); mem_free(name); name = n; }
+    if (P.mode == PICK_SAVE && P.ext[0] && !of_kind(name, P.ext)) { char *n = str_fmt("%s%.*s", name, (int)strcspn(P.ext, " "), P.ext); mem_free(name); name = n; }
     char *path = path_is_abs(name) ? str_dup(name) : path_join(P.dir, name);
     mem_free(name);
     if (dir_exists(path)) { go_to(path); P.name[0] = 0; }

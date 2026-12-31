@@ -128,6 +128,9 @@ bool ui_check(Rect r, const char *label, bool *value, int flags);
 bool ui_tabs(Rect r, const char *const *names, int n, int *current);
 bool ui_combo(Rect r, const char *name, const char *const *items, int n, int *current, int flags);
 bool ui_text(Rect r, const char *name, char *buf, int cap, int flags);          /* true when the text changed */
+bool ui_code(Rect r, const char *name, char *buf, int cap);                     /* several lines of Python; true when the text changed */
+bool ui_code_run(void);                                                         /* Ctrl or Shift + Enter was pressed in the last ui_code */
+void ui_focus(const char *name);                                                /* the next text field of this name gets the keyboard */
 bool ui_text_committed(void);                                                   /* Enter was pressed in the last ui_text */
 bool ui_number(Rect r, const char *name, double *value, double lo, double hi, double step, int decimals, int flags);
 bool ui_slider(Rect r, const char *name, double *value, double lo, double hi, int flags);
