@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- Buds without a nucleus are no longer lost without a word. Step 2 drops objects without a nucleus, also a bud that has
+  not received one yet, and when its mother did not claim it nothing pointed to it. The bud model now also looks at
+  these objects when they lie within 10 px of a cell without a bud, and flags likely buds as `bud without nucleus` in
+  `bud_flags.csv` and `check these buds`, with the closest cell. Only a flag: masks, pairs and counts stay the same.
 - Fixed: in small images with few cells, step 3 could shift the cell masks by up to 200 px. A shift was scored only on the
   spots that stayed inside the image, so one that threw out nearly all spots and left a few in a cell looked perfect.
   A shift must now keep at least 75% of the spots inside the image. Images that aligned well keep the same shift.

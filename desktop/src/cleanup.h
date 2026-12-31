@@ -11,6 +11,8 @@ typedef struct {
 } CleanUp;
 /* cells and nuclei: h x w labels, changed in place. Labels keep their numbers. */
 void clean_up_masks(i32 *cells, i32 *nuclei, int h, int w, CleanUp *c);
+/* the objects that were dropped because they have no nucleus: in raw, not in cells, large enough and not at the image border */
+void left_out_objects(const i32 *raw, const i32 *cells, int h, int w, int min_cell_area, i32 *out);
 Arr labels_arr(const i32 *labels, int h, int w);       /* as the smallest unsigned type that holds them (8, 16 or 32 bit) */
 i32 *labels_from(Arr a);                               /* any whole-number image -> labels */
 #endif

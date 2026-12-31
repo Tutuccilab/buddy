@@ -12,6 +12,8 @@ double cuda_multiplications(void);                             /* cuda.c */
 #define MIN_BUD_PX 15
 #define CLOSE_CALL 0.15
 #define UNCLAIMED_BUD_P 0.8
+#define LEFT_OUT_GAP 10
+#define LEFT_OUT_TAKEN 0.25
 #define BORDERLINE 0.1
 #define LIGHT_MIN_CONSISTENCY 0.9
 #define BATCH 8
@@ -387,8 +389,68 @@ static void add_flag(BudResult *r, int *cap, i32 label, const char *kind, const 
     f->y0 = box[0]; f->x0 = box[1]; f->y1 = box[2]; f->x1 = box[3];
 }
 
+/* Buds that the clean-up dropped, because they have no nucleus yet. Which of the dropped objects may be one: inside the image,
+   not (partly) given to a mother already, and with a cell without a bud within LEFT_OUT_GAP px. The model judges those. */
+static void flag_left_out(const BudModel *m, const float *image[3], const i32 *left_out, const i32 *cells, const u8 *has_bud, BudResult *r, int *cap)
+{
+    int h = r->h, w = r->w;
+    size_t n = (size_t)h * (size_t)w;
+    PixelsOf po = pixels_of(left_out, n);
+    i32 *objects = NEW(i32, n), *beside = NEW(i32, (size_t)po.top + 2);
+    int (*box)[4] = mem_raw(sizeof(int[4]) * ((size_t)po.top + 2));
+    int asked = 0, like = 0;
+    for (i32 l = 1; l <= po.top; l++) {
+        const i32 *pix = po.pix + po.start[l];
+        int size = po.start[l + 1] - po.start[l], on_bud = 0, on_cell = 0;
+        if (!size) continue;
+        int y0 = h, x0 = w, y1 = 0, x1 = 0;
+        for (int i = 0; i < size; i++) {
+            int y = pix[i] / w, x = pix[i] % w;
+            y0 = MIN(y0, y); x0 = MIN(x0, x); y1 = MAX(y1, y + 1); x1 = MAX(x1, x + 1);
+            on_bud += r->bud_masks[pix[i]] == BUD; on_cell += cells[pix[i]] > 0;
+        }
+        if (y0 == 0 || x0 == 0 || y1 >= h || x1 >= w) continue;
+        if ((double)on_bud / size >= LEFT_OUT_TAKEN || (double)on_cell / size > 0.5) continue;
+        /* the closest cell without a bud, the lowest number when two are equally far */
+        int best = LEFT_OUT_GAP * LEFT_OUT_GAP + 1;
+        i32 cell = 0;
+        for (int i = 0; i < size; i++) {
+            int y = pix[i] / w, x = pix[i] % w;
+            if (left_out[pix[i] - 1] == l && left_out[pix[i] + 1] == l && left_out[pix[i] - w] == l && left_out[pix[i] + w] == l) continue;
+            for (int yy = MAX(y - LEFT_OUT_GAP, 0); yy <= MIN(y + LEFT_OUT_GAP, h - 1); yy++) for (int xx = MAX(x - LEFT_OUT_GAP, 0); xx <= MIN(x + LEFT_OUT_GAP, w - 1); xx++) {
+                size_t at = (size_t)yy * (size_t)w + (size_t)xx;
+                i32 c = r->cell_masks[at];
+                int d = (yy - y) * (yy - y) + (xx - x) * (xx - x);
+                if (c <= 0 || has_bud[c] || left_out[at] == l) continue;
+                if (d < best || (d == best && c < cell)) { best = d; cell = c; }
+            }
+        }
+        if (!cell) continue;
+        beside[l] = cell;
+        box[l][0] = y0; box[l][1] = x0; box[l][2] = y1; box[l][3] = x1;
+        for (int i = 0; i < size; i++) objects[pix[i]] = l;
+        asked++;
+    }
+    if (asked) {
+        int nc;
+        Cell *c = predict_cells(m, image, objects, h, w, r->rotation, &nc);
+        for (int i = 0; i < nc; i++) {
+            if ((double)c[i].p[2] >= UNCLAIMED_BUD_P) {
+                char reason[96];
+                snprintf(reason, sizeof reason, "beside cell %d: looks like a bud (P = %.2f), left out because it has no nucleus", beside[c[i].label], (double)c[i].p[2]);
+                add_flag(r, cap, c[i].label, "bud without nucleus", reason, box[c[i].label]);
+                like++;
+            }
+            mem_free(c[i].pixels); mem_free(c[i].prob);
+        }
+        mem_free(c);
+        log_line("..%d object(s) without a nucleus beside a cell without a bud, %d look(s) like a bud", asked, like);
+    }
+    mem_free(objects); mem_free(beside); mem_free(box); mem_free(po.start); mem_free(po.pix);
+}
+
 BudResult buds_classify(const BudModel *m, const float *dic_in, int dic_h, int dic_w, const float *dapi_in, int dapi_h, int dapi_w,
-                        const float *ash_in, int ash_h, int ash_w, const i32 *cells, int h, int w)
+                        const float *ash_in, int ash_h, int ash_w, const i32 *cells, const i32 *left_out, int h, int w)
 {
     size_t n = (size_t)h * (size_t)w;
     if (m->uses_ash && !ash_in) fail("the 'with_ASH1CLB2' model needs the ASH1/CLB2 max projection");
@@ -427,7 +489,6 @@ BudResult buds_classify(const BudModel *m, const float *dic_in, int dic_h, int d
     const float *image[3] = {dic, dapi, ash};
     int nc;
     Cell *c = predict_cells(m, image, cells, h, w, r.rotation, &nc);
-    mem_free(dic); mem_free(dapi); mem_free(ash);
 
     /* strongest claims first; a claim is refused when the cell itself, or its claim, mostly belongs to an accepted bud,
        or when the claim swallows an accepted mother */
@@ -559,6 +620,13 @@ BudResult buds_classify(const BudModel *m, const float *dic_in, int dic_h, int d
         }
     }
     mem_free(in_a_bud); mem_free(box);
+    if (left_out) {
+        u8 *has_bud = NEW(u8, (size_t)po.top + 2);
+        for (int a = 0; a < na; a++) has_bud[c[accepted[a]].label] = 1;
+        flag_left_out(m, image, left_out, cells, has_bud, &r, &cap);
+        mem_free(has_bud);
+    }
+    mem_free(dic); mem_free(dapi); mem_free(ash);
 
     r.pairs = NEW(BudPair, na + 1);
     r.n_pairs = na;

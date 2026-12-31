@@ -1023,6 +1023,21 @@ static void classify_buds(const Config *c, Image *im) {
     int h = al.target_h, w = al.target_w, dy = al.mask_shift[0], dx = al.mask_shift[1];
     Arr raw = tiff_read(cells_file), padded = pad_image(raw, h, w), moved = shift_image(padded, dy, dx);
     i32 *cells = labels_from(moved);
+    /* objects without a nucleus: may be a bud (only flagged) */
+    char *raw_file = in(folder, "DIC_masks.tif");
+    i32 *left_out = NULL;
+    if (file_exists(raw_file)) {
+        Arr all = tiff_read(raw_file);
+        if (all.d == 1 && raw.d == 1 && all.h == raw.h && all.w == raw.w) {
+            i32 *a = labels_from(all), *b = labels_from(raw), *out = NEW_RAW(i32, (size_t)raw.h * (size_t)raw.w);
+            left_out_objects(a, b, raw.h, raw.w, (int)json_num(json_get(c->flat, "min_cell_area"), 20), out);
+            Arr o = labels_arr(out, raw.h, raw.w), op = pad_image(o, h, w), om = shift_image(op, dy, dx);
+            left_out = labels_from(om);
+            mem_free(a); mem_free(b); mem_free(out);
+            arr_free(&o); arr_free(&op); arr_free(&om);
+        }
+        arr_free(&all);
+    }
     arr_free(&raw); arr_free(&padded); arr_free(&moved);
     char *aligned_dic = in(folder, "aligned_DIC.tif"), *dic_file = in(folder, "DIC.tif");
     Arr dic_a;
@@ -1043,9 +1058,9 @@ static void classify_buds(const Config *c, Image *im) {
         ash_a = tiff_read_max(ash_file);
     }
     float *dic = as_float(dic_a), *dapi = as_float(dapi_a), *ash = ash_a.p ? as_float(ash_a) : NULL;
-    BudResult r = buds_classify(&M.bud, dic, dic_a.h, dic_a.w, dapi, dapi_a.h, dapi_a.w, ash, ash_a.h, ash_a.w, cells, h, w);
+    BudResult r = buds_classify(&M.bud, dic, dic_a.h, dic_a.w, dapi, dapi_a.h, dapi_a.w, ash, ash_a.h, ash_a.w, cells, left_out, h, w);
     PREVIEW(preview_masks(PREVIEW_BUDS, im->stem, r.cell_masks, r.bud_masks, r.h, r.w, r.n_pairs));
-    mem_free(dic); mem_free(dapi); mem_free(ash); mem_free(cells);
+    mem_free(dic); mem_free(dapi); mem_free(ash); mem_free(cells); mem_free(left_out);
     arr_free(&dic_a); arr_free(&dapi_a); arr_free(&ash_a);
 
     make_dirs(in(folder, "corrected"));

@@ -13,7 +13,7 @@ typedef enum { SHAPE_LINE, SHAPE_ELLIPSE, SHAPE_BOX } ShapeKind;
 typedef enum { COLORS_RANDOM, COLORS_BUDS } LabelColors;       /* a colour per label, or bud masks: 1 red, 3 faint white */
 typedef enum { TOOL_PAN, TOOL_PAINT, TOOL_ERASE, TOOL_FILL, TOOL_PICK, TOOL_LINE } Tool;
 
-typedef struct { float z, y, x, size; Color color; char *tip, *text; i32 cell, other; } VPoint;       /* position of the centre, in pixels of the image; cell: the label it is about, other: a second one (0: none) */
+typedef struct { float z, y, x, size; Color color; char *tip, *text; i32 cell, other; bool ring; } VPoint;       /* position of the centre, in pixels of the image; cell: the label it is about, other: a second one (0: none); ring: a mark that also has a ring at its own place, for what is in no mask */
 typedef struct { ShapeKind kind; float y0, x0, y1, x1; Color edge, face; float width; double born; } VShape;    /* born: see Layer */
 
 typedef struct Layer {

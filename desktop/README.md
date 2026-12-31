@@ -33,7 +33,8 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
 - Cells worth a look (layer "check these buds") have a bright cyan line around their outline, the same colour
   for every kind; two cells that may belong together have one line
   around both. The mouse on such a cell says in two short lines what it is and what to check; the reason with its numbers is in
-  `bud_flags.csv` and `cell_flags.csv`. The button "to check" below the image
+  `bud_flags.csv` and `cell_flags.csv`. A ring beside a marked cell: something there looks like a bud, but was left out in step 2 because it
+  has no nucleus; it counts once it is painted and linked, and the ring goes. The button "to check" below the image
   says how many there are; a click or the key N goes to the next one.
 - With the move tool a click on a cell brings it to the front: the other cells step back into the dark and its number, phase and spots stay
   beside it. Esc or a click beside the cell shows all of them again; taking a brush does too.

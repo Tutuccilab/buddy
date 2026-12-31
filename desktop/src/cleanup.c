@@ -36,6 +36,23 @@ void clean_up_masks(i32 *cells, i32 *nuclei, int h, int w, CleanUp *c)
     mem_free(area); mem_free(has_dapi); mem_free(drop); mem_free(seen);
 }
 
+void left_out_objects(const i32 *raw, const i32 *cells, int h, int w, int min_cell_area, i32 *out)
+{
+    size_t n = (size_t)h * (size_t)w;
+    i32 top = max_label(raw, n);
+    i32 *area = NEW(i32, (size_t)top + 1);
+    u8 *drop = NEW(u8, (size_t)top + 1);
+    for (size_t i = 0; i < n; i++) {
+        size_t y = i / (size_t)w, x = i % (size_t)w;
+        if (cells[i] > 0 && cells[i] <= top) drop[cells[i]] = 1;
+        if (raw[i] <= 0) continue;
+        area[raw[i]]++;
+        if (y == 0 || x == 0 || y == (size_t)h - 1 || x == (size_t)w - 1) drop[raw[i]] = 1;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = raw[i] > 0 && !drop[raw[i]] && area[raw[i]] >= min_cell_area ? raw[i] : 0;
+    mem_free(area); mem_free(drop);
+}
+
 Arr labels_arr(const i32 *labels, int h, int w)
 {
     size_t n = (size_t)h * (size_t)w;

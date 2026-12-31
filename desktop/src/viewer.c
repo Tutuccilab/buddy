@@ -202,7 +202,7 @@ Layer *viewer_add_labels(Viewer *v, const char *name, Arr data, LabelColors colo
 Layer *viewer_add_points(Viewer *v, const char *name, Symbol symbol) { Layer *l = add(v, LAYER_POINTS, name); l->symbol = symbol; return l; }
 Layer *viewer_add_shapes(Viewer *v, const char *name) { return add(v, LAYER_SHAPES, name); }
 void viewer_point(Layer *l, double z, double y, double x, double size, Color c, const char *tip, const char *text) {
-    VPoint p = { (float)z, (float)y, (float)x, (float)size, c, tip ? str_dup(tip) : NULL, text ? str_dup(text) : NULL, 0, 0 };
+    VPoint p = { (float)z, (float)y, (float)x, (float)size, c, tip ? str_dup(tip) : NULL, text ? str_dup(text) : NULL, 0, 0, false };
     PUSH(l->points, p);
 }
 void viewer_shape(Layer *l, ShapeKind kind, double y0, double x0, double y1, double x1, Color edge, Color face, double width) {
@@ -937,6 +937,11 @@ static const char *draw_overlays(Viewer *v, Rect r, bool hover) {
                 case SYM_SQUARE:
                     /* around the cells it is about; without them around the place where they were */
                     if (cells_mark_wanted(v, p) && !cells_mark(v, p->cell, p->other, p->color, alpha)) viewer_corners(x - half, y - half, x + half, y + half, c, 0);
+                    /* the ring goes when the bud has been painted and linked: the place then belongs to a cell */
+                    if (p->ring) {
+                        const Layer *cells = viewer_find(v, "DIC masks");
+                        if (!cells || cells->kind != LAYER_LABELS || !viewer_label_at(cells, 0, (int)p->y, (int)p->x)) draw_ring(x, y, half, 2.1 * ui_scale, c);
+                    }
                     /* beside a cell its card says it; while links are drawn there is no card */
                     if (v->tool == TOOL_LINE) { i32 on = cells_under(v, mx, my); inside = on && (on == p->cell || on == p->other); }
                     break;

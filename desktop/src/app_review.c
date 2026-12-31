@@ -755,6 +755,8 @@ static void load_image(void *ctx) {
             int one, two;                                    /* a pair: "cells 18 and 25: ..." */
             if (cl >= 0) p->cell = (i32)csv_num(&c, r, cl, 0);
             if (cr >= 0 && sscanf(c.cell[r][cr], "cells %d and %d:", &one, &two) == 2) { p->cell = one; p->other = two; }
+            /* a bud that is in no mask: the mark is on the cell beside it, and a ring where the bud is */
+            if (cr >= 0 && str_eq(c.cell[r][cf], "bud without nucleus") && sscanf(c.cell[r][cr], "beside cell %d:", &one) == 1) { p->cell = one; p->ring = true; }
         }
     }
     if (!(buds && bud_flags)) {

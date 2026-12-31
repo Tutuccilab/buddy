@@ -50,6 +50,23 @@ def clean_up_masks(cell_masks, nucleus_masks, parameters):
     return cells, nuclei, settings, shift_masks
 
 
+def left_out_objects(raw_masks, cell_masks, min_cell_area=20):
+    """
+    The objects the clean-up dropped because they have no nucleus: in raw_masks (DIC_masks.tif), not in cell_masks
+    (DIC_masks_pp.tif), at least min_cell_area px and not touching the image border. A bud whose nucleus has not
+    arrived yet is one of them; step 3 asks the bud model about them. Same labels as in raw_masks.
+    """
+    raw_masks = np.asarray(raw_masks)
+    area = np.bincount(raw_masks.ravel())
+    keep = area >= max(min_cell_area, 1)
+    border = np.concatenate([raw_masks[0], raw_masks[-1], raw_masks[:, 0], raw_masks[:, -1]])
+    cells = np.unique(cell_masks)
+    keep[cells[cells < len(keep)]] = False
+    keep[border] = False
+    keep[0] = False
+    return np.where(keep[raw_masks], raw_masks, 0)
+
+
 # -------------------------------------------------------------------------------------------------
 # mask clean-up helpers (used by clean_up_masks)
 # -------------------------------------------------------------------------------------------------

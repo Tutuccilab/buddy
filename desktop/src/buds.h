@@ -35,9 +35,10 @@ typedef struct {
     double light_angle, light_consistency; int light_cells;       /* measured DIC lighting; angle NAN when no cell was usable */
 } BudResult;
 /* dic, dapi, ash: 2D images of their own size (cut or zero-filled to h x w); ash = NULL for the model without it.
-   dapi and ash are maximum projections. cells: h x w labels. */
+   dapi and ash are maximum projections. cells: h x w labels. left_out: h x w labels of the objects that the clean-up dropped
+   because they have no nucleus, or NULL; those that look like a bud beside a cell without one are flagged, nothing else. */
 BudResult buds_classify(const BudModel *m, const float *dic, int dic_h, int dic_w, const float *dapi, int dapi_h, int dapi_w,
-                        const float *ash, int ash_h, int ash_w, const i32 *cells, int h, int w);
+                        const float *ash, int ash_h, int ash_w, const i32 *cells, const i32 *left_out, int h, int w);
 void buds_free(BudResult *r);
 void buds_write_csv(const BudResult *r, const char *flags_file, const char *pairs_file, const char *cells_file);
 

@@ -1,4 +1,4 @@
-/* check_buds model weights.pt DIC.tif DAPI.tif ASH.tif|- cells.tif out_prefix [rotation] : the bud model on one image
+/* check_buds model weights.pt DIC.tif DAPI.tif ASH.tif|- cells.tif out_prefix [rotation|- [left_out.tif]] : the bud model on one image
    check_buds tools cells.tif bud_masks.tif out_prefix : linking buds to mothers and merging them (bud_tools.py)
    check_buds max file.vsi channel out.tif : maximum projection of a .vsi channel as TIFF
    The images may be stacks; DAPI and ASH are projected. */
@@ -32,12 +32,13 @@ int main(int c, char **v) {
     }
     if (c < 8) return 2;
     BudModel m = bud_model_load(v[1], v[2]);
-    if (c > 8) m.dic_rotation = atoi(v[8]);
+    if (c > 8 && !str_eq(v[8], "-")) m.dic_rotation = atoi(v[8]);
     Arr dic = arr_to(tiff_read(v[3]), F32), dapi = arr_to(max_project(tiff_read(v[4])), F32), ash = {0}, cm = tiff_read(v[6]);
     if (m.uses_ash) ash = arr_to(max_project(tiff_read(v[5])), F32);
     i32 *cells = labels_from(cm);
+    i32 *left_out = c > 9 ? labels_from(tiff_read(v[9])) : NULL;
     double t = now();
-    BudResult r = buds_classify(&m, dic.p, dic.h, dic.w, dapi.p, dapi.h, dapi.w, ash.p, ash.h, ash.w, cells, cm.h, cm.w);
+    BudResult r = buds_classify(&m, dic.p, dic.h, dic.w, dapi.p, dapi.h, dapi.w, ash.p, ash.h, ash.w, cells, left_out, cm.h, cm.w);
     printf("%s: %d cells, %d pairs, %d flags, rotation %d, light %.17g %.17g %d, %.2fs (%s)\n", m.name, r.n_cells, r.n_pairs, r.n_flags,
            r.rotation, r.light_angle, r.light_consistency, r.light_cells, now() - t, nn_backend());
     buds_write_csv(&r, str_fmt("%sbud_flags.csv", v[7]), str_fmt("%sbud_pairs.csv", v[7]), str_fmt("%sbud_model_cells.csv", v[7]));

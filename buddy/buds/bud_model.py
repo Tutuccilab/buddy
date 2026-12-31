@@ -21,6 +21,9 @@ How it works, for one image
 5. The result is written in the usual buddy format: buds merged into their mother in the cell mask,
    and a bud mask (1 = bud, 2 = background, 3 = mother).
 6. Possible problems are listed (flags) so you only need to check those in napari.
+7. Objects without a nucleus were dropped in step 2, so no cell mask is left of them. A bud whose nucleus has not
+   arrived yet is one of those. The model is asked about them too: one that looks like a bud and lies beside a cell
+   without a bud is flagged ("bud without nucleus"). The masks and counts do not change.
 
 Two models (choose in the config file, "bud_classification" -> "model"):
     "DIC_DAPI_only"   uses DIC + DAPI. Works for every strain.
@@ -65,6 +68,8 @@ SNAP_FRAC = 0.6            # snap: a claim lying >= this fraction inside one Omn
 MIN_BUD_PX = 15            # smaller bud maps are ignored
 CLOSE_CALL = 0.15          # two claims closer than this -> flagged
 UNCLAIMED_BUD_P = 0.8      # a cell this sure to be a bud, but not given to any mother -> flagged
+LEFT_OUT_GAP = 10          # an object without a nucleus is only judged with a cell without a bud within this distance (px)
+LEFT_OUT_TAKEN = 0.25      # ... and when less than this part of it was given to a mother as her bud
 BORDERLINE = 0.1           # claims within this distance of the cut-off -> flagged
 LIGHT_MIN_CONSISTENCY = 0.9   # DIC lighting measured less consistently than this -> warning (set "dic_rotation" in the config)
 
@@ -204,10 +209,11 @@ class BudModel:
         return cls(network, model_name, device, cut_off, snap, dic_rotation=dic_rotation)
 
     # ---- step 1: predict, cell by cell ---------------------------------------------------------
-    def predict_cells(self, dic, dapi, cell_masks, ash=None):
+    def predict_cells(self, dic, dapi, cell_masks, ash=None, rotation=None):
         """
         dic, dapi: 2D images in the same frame as cell_masks (dapi = max projection).
         ash: ASH1/CLB2 max projection (only for the 'with_ASH1CLB2' model).
+        rotation: number of 90-degree turns when already known (None = dic_rotation, or measured on the cells).
         Returns one dict per cell: label, class probabilities, and its bud map (pixels with p > 0.1).
         """
         shape = np.asarray(cell_masks).shape
@@ -220,9 +226,9 @@ class BudModel:
             if ash is None:
                 raise ValueError("the 'with_ASH1CLB2' model needs the ASH1/CLB2 max projection")
             ash_n = pad_to(normalise_ash(ash), shape)
-        return self.predict_cells_normalised(dic_n, dapi_n, cell_masks, ash_n)
+        return self.predict_cells_normalised(dic_n, dapi_n, cell_masks, ash_n, rotation=rotation)
 
-    def predict_cells_normalised(self, dic_n, dapi_n, cell_masks, ash_n=None, batch_size=48):
+    def predict_cells_normalised(self, dic_n, dapi_n, cell_masks, ash_n=None, batch_size=48, rotation=None):
         """predict_cells() for channels that are already normalised (used during training/evaluation)."""
         import torch
         cell_masks = np.asarray(cell_masks).astype(np.int64)
@@ -230,17 +236,19 @@ class BudModel:
         image = np.stack([dic_n, dapi_n] + ([ash_n] if self.uses_ash else [])).astype(np.float32)
 
         # turn every crop so the DIC lighting comes from the direction the model was trained on
-        angle, consistency, n_cells = dic_light_direction(image[0], cell_masks)
-        if self.dic_rotation is not None:
-            k = int(self.dic_rotation) % 4
-        else:
-            k = rotation_to_reference(angle)
-            if not consistency >= LIGHT_MIN_CONSISTENCY:          # also catches NaN (no cell large enough)
-                log.warning(f"..DIC lighting direction unclear (angle {angle:.0f} deg, consistency {consistency:.2f}, "
-                            f"{n_cells} cells): turned by {k} x 90 deg - check the bud result, or fix the turn for this "
-                            'experiment with "bud_classification" -> "dic_rotation" (0-3) in the config file')
-        self.last_rotation = k
-        self.last_light = dict(angle=float(angle), consistency=float(consistency), n_cells=int(n_cells))
+        k = rotation
+        if k is None:
+            angle, consistency, n_cells = dic_light_direction(image[0], cell_masks)
+            if self.dic_rotation is not None:
+                k = int(self.dic_rotation) % 4
+            else:
+                k = rotation_to_reference(angle)
+                if not consistency >= LIGHT_MIN_CONSISTENCY:          # also catches NaN (no cell large enough)
+                    log.warning(f"..DIC lighting direction unclear (angle {angle:.0f} deg, consistency {consistency:.2f}, "
+                                f"{n_cells} cells): turned by {k} x 90 deg - check the bud result, or fix the turn for this "
+                                'experiment with "bud_classification" -> "dic_rotation" (0-3) in the config file')
+            self.last_rotation = k
+            self.last_light = dict(angle=float(angle), consistency=float(consistency), n_cells=int(n_cells))
 
         # the model also sees each crop mirrored along the anti-diagonal (keeps the DIC lighting); both are averaged
         anti_transpose = lambda t: torch.rot90(t.transpose(-1, -2), 2, (-2, -1))
@@ -410,9 +418,55 @@ class BudModel:
                      y1=boxes[label - 1][0].stop, x1=boxes[label - 1][1].stop) for label, kind, reason in flags]
         return pd.DataFrame(rows, columns=["label", "flag", "reason", "y0", "x0", "y1", "x1"])
 
-    # ---- everything in one call ---------------------------------------------------------------
-    def classify(self, dic, dapi, cell_masks, ash=None):
+    # ---- step 6: buds that the clean-up dropped, because they have no nucleus yet --------------
+    @staticmethod
+    def left_out_candidates(left_out, cell_masks, merged, bud_masks, accepted):
         """
+        Which of the dropped objects may be a bud: inside the image, not (partly) given to a mother already, and with a
+        cell without a bud within LEFT_OUT_GAP px. Returns {label: (closest such cell, bounding box)}.
+        """
+        left_out, cell_masks, merged = (np.asarray(a).astype(np.int64) for a in (left_out, cell_masks, merged))
+        H, W = left_out.shape
+        found = {}
+        for label, box in enumerate(ndi.find_objects(left_out), start=1):
+            if box is None:
+                continue
+            y0, x0, y1, x1 = box[0].start, box[1].start, box[0].stop, box[1].stop
+            if y0 == 0 or x0 == 0 or y1 >= H or x1 >= W:
+                continue
+            window = tuple(slice(max(a - LEFT_OUT_GAP, 0), min(b + LEFT_OUT_GAP, n)) for a, b, n in ((y0, y1, H), (x0, x1, W)))
+            mine, cells = left_out[window] == label, merged[window]
+            if (bud_masks[window][mine] == BUD).mean() >= LEFT_OUT_TAKEN or (cell_masks[window][mine] > 0).mean() > 0.5:
+                continue
+            free = (cells > 0) & ~mine & ~np.isin(cells, list(accepted))
+            if not free.any():
+                continue
+            squared = np.rint(ndi.distance_transform_edt(~mine)[free] ** 2).astype(np.int64)
+            distance, cell = min(zip(squared.tolist(), cells[free].tolist()))        # equally far: the lowest number
+            if distance <= LEFT_OUT_GAP ** 2:
+                found[label] = (cell, (y0, x0, y1, x1))
+        return found
+
+    def flag_left_out(self, dic, dapi, ash, left_out, cell_masks, merged, bud_masks, accepted):
+        """The dropped objects that look like a bud, as rows of the flags table."""
+        candidates = self.left_out_candidates(left_out, cell_masks, merged, bud_masks, accepted)
+        if not candidates:
+            return []
+        objects = np.where(np.isin(left_out, list(candidates)), left_out, 0)
+        rows = []
+        for c in self.predict_cells(dic, dapi, objects, ash, rotation=self.last_rotation):
+            if c["p_bud"] >= UNCLAIMED_BUD_P:
+                cell, (y0, x0, y1, x1) = candidates[c["label"]]
+                rows.append(dict(label=c["label"], flag="bud without nucleus", y0=y0, x0=x0, y1=y1, x1=x1,
+                                 reason=f"beside cell {cell}: looks like a bud (P = {c['p_bud']:.2f}), left out because it has no nucleus"))
+        log.info(f"..{len(candidates)} object(s) without a nucleus beside a cell without a bud, {len(rows)} look(s) like a bud")
+        return rows
+
+    # ---- everything in one call ---------------------------------------------------------------
+    def classify(self, dic, dapi, cell_masks, ash=None, left_out=None):
+        """
+        left_out: the objects without a nucleus that the clean-up dropped (cleanup.left_out_objects), in the frame of
+        cell_masks; None = do not look at them.
         Returns a dict with
           cell_masks : merged cell mask (mother + bud share one label)  -> corrected/DIC_corrected_masks.tif
           bud_masks  : 1 = bud, 2 = background, 3 = mother              -> corrected/bud_corrected_masks.tif
@@ -427,6 +481,10 @@ class BudModel:
             self.snap_claims(accepted, cell_masks, self._pixels_of)
         merged, bud_masks = self.build_masks(cell_masks, accepted, self._pixels_of)
         flags = self.find_flags(cells, accepted, cell_masks)
+        if left_out is not None:
+            extra = self.flag_left_out(dic, dapi, ash, left_out, cell_masks, merged, bud_masks, accepted)
+            if extra:
+                flags = pd.DataFrame(flags.to_dict("records") + extra, columns=flags.columns)
         pairs = pd.DataFrame([dict(mother_label=m, bud_px=int((bud_masks.ravel()[c["claim"]] == BUD).sum()),
                                    strength=round(c["strength"], 3), close_call=bool(c.get("margin", np.inf) < CLOSE_CALL),
                                    snapped=bool(c.get("snapped", False)))

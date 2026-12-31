@@ -6,6 +6,7 @@
 static const Mark marks[] = {
     { "close call", "Two possible mothers", "Is the red line on the right one?", CHECK_COLOR },
     { "bud without mother", "Bud without a mother", "Is this a bud? Link it to its mother.", CHECK_COLOR },
+    { "bud without nucleus", "Bud without a nucleus", "Left out beside it. A bud? Paint it and link it.", CHECK_COLOR },
     { "weak pair", "Uncertain bud", "Counted as a bud. Is it one?", CHECK_COLOR },
     { "possible missed bud", "Possibly missed bud", "Is this a bud? Link it to its mother.", CHECK_COLOR },
     { "late-M pair?", "Mother and daughter?", "Still together? Link the two.", CHECK_COLOR },
