@@ -175,11 +175,11 @@ static void try_on_others(Rect *col, const char *channel, bool glint, double thr
     if (!glint) { cut_left(&other, S(128)); other = cut_left(&other, S(210)); }
     if (ui_button(other, "Try it on other images", A.jobs || pipeline_running() ? UI_DISABLED : 0) || (glint && press_now(2))) {
         CheckSettings s = { .threshold = threshold, .color = channel_color(channel), .sigma = { N.sigma_z, N.sigma_yx, N.sigma_yx }, .glint = glint };
-        /* Glint: whole images when this computer is quick enough (it has just done the open one), else a part that takes about 8 s.
-           A smaller part than 512 holds too few spots for a steady cut */
+        /* Glint is slow, so it looks at a part. Its cut, and so the number of spots, depends on what is in that part: the size is therefore
+           always the same, on every computer, and never follows the speed or the exact size of the area. Less than 512 holds too few spots */
         const Viewer *v = A.viewer;
-        if (glint && v->area_on) s.part = MAX(MAX(v->area.y1 - v->area.y0, v->area.x1 - v->area.x0), 512);
-        else if (glint && m->pace * v->w * v->h / 1e6 > 12) s.part = MAX((int)(sqrt(8e6 / m->pace) / 64) * 64, 512);
+        if (glint && v->area_on) s.part = MAX(v->area.y1 - v->area.y0, v->area.x1 - v->area.x0) <= 512 ? 512 : 1024;
+        else if (glint) s.part = 1024;
         snprintf(s.cfg, sizeof s.cfg, "%s", A.cfg_file);
         snprintf(s.image, sizeof s.image, "%s", N.vsi);
         snprintf(s.channel, sizeof s.channel, "%s", channel);

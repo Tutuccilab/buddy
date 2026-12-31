@@ -2,8 +2,8 @@
    what it does to three others from the same folder: the channel after the background filter, with a ring around every spot
    above the threshold and their number, which follow the slider. Each image is read, filtered and searched in the background,
    exactly as Filter and Detect do it; only the projection and the list of spots are kept.
-   Idem for Glint, which has no threshold: it sets its cut for every image by itself. It is slow, so without a graphics card
-   it only looks at the busiest part of each image. */
+   Idem for Glint, which has no threshold: it sets its cut for every image by itself. It is slow, so it
+   looks at the busiest part of large images, always of the same size: the same image gives the same answer every time. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -14,7 +14,7 @@ enum { TILES = 3 };
 typedef struct {
     char file[2048], problem[300];
     Arr pic;                                    /* maximum projection of the filtered channel, U16 */
-    double lo, hi;
+    double lo, hi, own;                         /* the contrast; own: what is bright in this image, whatever else is open */
     Peak *peak; int peaks;
     u32 *above;
     double cut; bool no_valley, part;           /* Glint; part: only the busiest part of the image */
@@ -96,6 +96,7 @@ static void contrast_of(CheckJob *j) {
     double shown[2], full[2];
     t->lo = 0; t->hi = 1000;
     if (app_auto_contrast(t->pic, "filtered", NULL, shown, full)) { t->lo = shown[0]; t->hi = MAX(shown[1], shown[0] + 1); }
+    t->own = (t->lo + t->hi) / 2;
     t->hi = MAX(t->hi, 0.3 * j->s.bright);                    /* an image without spots stays dark, its noise is not blown up */
 }
 static void glint_work(CheckJob *j) {
@@ -117,7 +118,7 @@ static void glint_work(CheckJob *j) {
     arr_free(&filtered);
     check_cancel();
     contrast_of(j);
-    Area a = busiest(t->pic, j->s.part, (t->lo + t->hi) / 2);
+    Area a = busiest(t->pic, j->s.part, t->own);
     t->read = now() - from;
     from = now();
     GlintAnswer g = tuning_glint(in, n, target, a);
@@ -306,7 +307,7 @@ static void draw_tile(int i, Rect r) {
             draw_text_in(low, "no clear gap between spots and background", FONT_SMALL, T.warn, ALIGN_CENTER);
         }
         char tip[200] = "Drag to move, wheel to zoom. The rings are the spots at this threshold.";
-        if (K.s.glint) snprintf(tip, sizeof tip, "Drag to move, wheel to zoom. The rings are Glint's spots.\nIt put its cut at %.2f in this image.", t->cut);
+        if (K.s.glint) snprintf(tip, sizeof tip, "Drag to move, wheel to zoom. The rings are Glint's spots.\nIt put its cut at %.3f, from what is in this %s.", t->cut, t->part ? "part; for the whole image it can differ" : "image");
         if (hand.hover && K.held < 0) ui_tooltip(pic, tip);
     }
     ui_pop_id();
