@@ -57,9 +57,10 @@ chosen one (`dive`, `fish`, `escape`, `colony`, `stack`, `microscope`, `division
   the threshold goes down from the brightest spot to the chosen one and the spots light up as it passes them. Glint: the image as
   the network reads it, then block by block its answer (the highest score over all planes), then all candidates and the cut it
   chose. The spots are in the layer list before the last part starts; a click or the wheel ends it. The results do not depend on it.
-- Decompose shows how up to four dense regions in view were fitted, each in a small card beside it, all on one scale (`src/land.c`): grey lines are the rows of denoised
-  pixels, the coloured ones the fit, which grows by one mRNA at a time in the order in which they were found. The bar is the height of one
-  mRNA. It starts after the calculation (`EngineLand` in `src/engine.h`), which does not wait for it, and takes about 3 seconds; a click ends it.
+- Decompose shows how up to four dense regions in view were fitted, each in a small card beside it, all on one scale (`src/land.c`). The grey
+  line is the brightness of the denoised pixels along the straight line closest to its mRNAs (marked in the ring). Every mRNA adds a coloured curve in the order in which
+  they were found: the fit with it and those before it. The bar is the height of one mRNA. It starts after the calculation (`EngineLand` in
+  `src/engine.h`), which does not wait for it, and takes about 3 seconds; a click ends it.
 - Below the threshold slider: how many spots there are of every LoG value. While the slider is not where the last Run was, the image shows
   the spots that stay (blue; orange for a blue channel), would go (red) and would come (white), with their numbers below the slider.
 - The time left of a run is shown next to "Stop after this image"; how long the steps took on this computer is remembered for it

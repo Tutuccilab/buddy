@@ -1,8 +1,8 @@
 /* land.c - Spot tuning, Decompose: how the dense regions were taken apart. Everything drawn is of the calculation: the denoised
-   pixels, the gaussian of one mRNA that was fitted, the places where the mRNAs were found and their order. One line is one
-   row of pixels, its height the brightness: grey the pixels, in colour the fit, which is the background and the sum of the
-   gaussians found so far. The fit is worked out in all planes, and of both the brightest plane is shown, as in the image.
-   Made for the eye are the pace and the smooth line between two pixels (it is right on every pixel). The result is in the
+   pixels, the gaussian of one mRNA that was fitted, the places where the mRNAs were found and their order. The lines are the
+   brightness along the straight line that lies closest to the mRNAs of the region: grey the pixels, in colour the fit with 1, 2, 3 .. mRNAs, which
+   is the background and the sum of their gaussians. Both are the brightest of all planes, as in the image.
+   Made for the eye are the pace and the smooth line between two pixels (it goes through the pixels). The result is in the
    layer list before this begins; a click or the wheel ends it. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +16,7 @@ typedef struct { int first, n; double y, x, reach; } Reg;
 enum { STEPS = 32, CARDS = 4 };
 typedef struct {
     int reg;                       /* the region it is about */
-    int bright;                    /* the row with the highest point of the fit */
+    double y, x, dy, dx;           /* the line: a point of it, in these pixels, and its direction */
     int h, w, steps;               /* its pixels, and how many pictures there are of the fit */
     float *pixels, *fit;           /* fit: with 0, 1, .. steps mRNAs found; one mRNA = 1 */
     Rect at;                       /* on the canvas, counted from its corner */
@@ -102,10 +102,13 @@ static bool make_maps(Card *o) {
         }
     }
     free(sum);
-    const float *all = o->fit + (size_t)o->steps * plane;
-    size_t best = 0;
-    for (size_t i = 0; i < plane; i++) if (all[i] > all[best]) best = i;
-    o->bright = (int)(best / (size_t)c->w);
+    /* the line that lies closest to all its mRNAs */
+    double my = 0, mx = 0, yy = 0, xx = 0, yx = 0;
+    for (int i = 0; i < g->n; i++) { my += W.mol[g->first + i].y; mx += W.mol[g->first + i].x; }
+    my /= g->n; mx /= g->n;
+    for (int i = 0; i < g->n; i++) { double a = W.mol[g->first + i].y - my, b = W.mol[g->first + i].x - mx; yy += a * a; xx += b * b; yx += a * b; }
+    double turn = yy + xx > 0 ? 0.5 * atan2(2 * yx, xx - yy) : 0;
+    o->y = my - c->y0; o->x = mx - c->x0; o->dy = sin(turn); o->dx = cos(turn);
     for (size_t i = 0; i < plane; i++) {
         u16 a = 0;
         for (int z = 0; z < c->d; z++) a = MAX(a, c->v[(size_t)z * plane + i]);
@@ -117,13 +120,12 @@ static bool make_maps(Card *o) {
 static inline void curve(float t, float *w) {               /* Catmull-Rom: smooth, and right on every pixel */
     w[0] = ((-t + 2) * t - 1) * t / 2; w[1] = ((3 * t - 5) * t * t + 2) / 2; w[2] = ((-3 * t + 4) * t + 1) * t / 2; w[3] = (t - 1) * t * t / 2;
 }
-/* the row y of a picture, between its pixels */
-static float along(const Card *o, const float *m, int y, double x) {
-    m += (size_t)y * (size_t)o->w;
-    int ix = (int)floor(x);
-    float b[4], s = 0;
-    curve((float)(x - ix), b);
-    for (int i = 0; i < 4; i++) s += b[i] * m[CLAMP(ix + i - 1, 0, o->w - 1)];
+/* a picture at a point between its pixels */
+static float height_at(const Card *o, const float *m, double y, double x) {
+    int iy = (int)floor(y), ix = (int)floor(x);
+    float a[4], b[4], s = 0;
+    curve((float)(y - iy), a); curve((float)(x - ix), b);
+    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) s += a[j] * b[i] * m[(size_t)CLAMP(iy + j - 1, 0, o->h - 1) * (size_t)o->w + (size_t)CLAMP(ix + i - 1, 0, o->w - 1)];
     return MAX(s, 0);
 }
 static double ramp(double t, double from, double len) { return ui_smooth(CLAMP((t - from) / len, 0, 1)); }
@@ -161,7 +163,7 @@ static bool find_place(const Viewer *v, Rect r, Card *o, int before, const int *
     return false;
 }
 static void choose(const Viewer *v, Rect r) {
-    int order[24], n = 0, w = S(200), h = S(130), most = CLAMP((int)(0.2 * r.w * r.h / ((double)w * h)), 1, CARDS);       /* four fifths of the canvas stay free */
+    int order[24], n = 0, w = S(196), h = S(122), most = CLAMP((int)(0.2 * r.w * r.h / ((double)w * h)), 1, CARDS);       /* four fifths of the canvas stay free */
     for (int k = 0; k < W.regs; k++) {                      /* the regions in view, the most mRNAs first */
         double x, y;
         middle_of(v, &W.reg[k], &x, &y);
@@ -204,34 +206,38 @@ static void card_draw(const Viewer *v, Rect r, const Card *o, double at, double 
     d = hypot(tx - rx, ty - ry);
     if (d > mark) draw_line(rx + (tx - rx) / d * mark, ry + (ty - ry) / d * mark, tx, ty, 1.2 * ui_scale, color_alpha(0xffffffff, 0.45 * alpha));
     ring(rx, ry, mark, 1.2 * ui_scale, color_alpha(0xffffffff, 0.6 * alpha));
+    const EngineCut *cut = &W.land->cut[o->reg];
+    double lx = rx + (o->x + cut->x0 - g->x) * v->zoom, ly = ry + (o->y + cut->y0 - g->y) * v->zoom, from = MAX(mark * 0.55, half * v->zoom * 0.6);      /* where the line lies, left open in the middle */
+    for (int e = -1; e <= 1; e += 2) draw_line(lx + e * from * o->dx, ly + e * from * o->dy, lx + e * mark * o->dx, ly + e * mark * o->dy, 1.4 * ui_scale, color_alpha(0xffffffff, 0.8 * alpha));
     const Color paper = 0xff1b1e24;
     draw_round(card, S(9), color_alpha(paper, alpha));
 
-    /* from the back to the front; every line covers what is behind it */
-    double left = card.x + S(63), wd = cw - S(75), top = card.y + 0.55 * ch, room = 0.36 * ch;
-    int every = room / (2 * half) < 2.8 * ui_scale ? 2 : 1, side = half / every;      /* little room: every second row, always with the brightest */
-    int middle_y = o->bright, s0 = CLAMP((int)step, 0, o->steps), s1 = MIN(s0 + 1, o->steps);
+    /* along the line through the region: the pixels are one grey line, and every mRNA found adds a curve, the fit with it and
+       all before it, so that they fill the space below the line as far as the fit explains it */
+    double left = card.x + S(66), wd = cw - S(78), base = card.y + ch - S(11);
+    int s0 = CLAMP((int)step, 0, o->steps), s1 = MIN(s0 + 1, o->steps);
     size_t plane = (size_t)o->h * (size_t)o->w;
-    double middle_x = g->x - W.land->cut[o->reg].x0, down = room / (2 * side);
-    double up = ramp(at, 0.1, 0.5) * 0.44 * ch / MAX(W.top, 1.5), come = ramp(step - s0, 0, 0.6);
+    double up = ramp(at, 0.1, 0.5) * 0.66 * ch / MAX(W.top, 1.5), come = ramp(step - s0, 0, 0.7);
     Color fit = color_mix(W.color, 0xffffffff, 0.15);
-    for (int i = -side; i <= side; i++) {
-        int row = middle_y + i * every;
-        double base = top + (i + side) * down, pa = 0, pb = 0;
-        bool on = false;
-        if (row < 0 || row >= o->h) continue;               /* past the border of the image there is nothing to show */
+    draw_rect(rect((int)left, (int)base, (int)wd + 1, MAX(S(1), 1)), color_alpha(0xff3a404b, alpha));
+    for (int s = 1; s <= s0 + (s1 > s0 && come > 0) + 1; s++) {
+        bool grey = s == s0 + (s1 > s0 && come > 0) + 1, coming = s > s0, on = false;      /* the grey line last, on top */
+        double before = 0;
         for (int x = 0; x <= (int)wd; x++) {
-            double px = middle_x - half + x / wd * 2 * half;
-            if (px < 0 || px > o->w - 1) { on = false; continue; }
-            double f0 = along(o, o->fit + (size_t)s0 * plane, row, px), f1 = along(o, o->fit + (size_t)s1 * plane, row, px);
-            double a = base - along(o, o->pixels, row, px) * up, b = base - (f0 + (f1 - f0) * come) * up;
-            draw_rect(rect((int)left + x, (int)MIN(a, b), 1, MAX((int)(base + down) - (int)MIN(a, b), 1)), color_alpha(paper, alpha));
-            if (on) {
-                draw_line(left + x - 1, pa, left + x, a, 1.1 * ui_scale, color_alpha(0xffa9b0bc, 0.85 * alpha));
-                double seen = CLAMP((base - b) / MAX(up, 1) * 4 - 0.4, 0, 1) * MIN(step * 2, 1);       /* where the fit is next to nothing the grey line is enough */
-                if (seen > 0) draw_line(left + x - 1, pb, left + x, b, 1.3 * ui_scale, color_alpha(fit, alpha * seen));
+            double q = (x / wd * 2 - 1) * half, py = o->y + q * o->dy, px = o->x + q * o->dx;
+            if (px < 0 || py < 0 || px > o->w - 1 || py > o->h - 1) { on = false; continue; }      /* past the border of the image there is nothing to show */
+            double h;
+            if (grey) h = height_at(o, o->pixels, py, px);
+            else {
+                h = height_at(o, o->fit + (size_t)s * plane, py, px);
+                double lower = height_at(o, o->fit + (size_t)(s - 1) * plane, py, px);
+                if (coming) h = lower + (h - lower) * come;
+                double y0 = base - h * up, y1 = base - lower * up;
+                if (y1 - y0 > 0.5) draw_rect(rect((int)left + x, (int)y0, 1, (int)y1 - (int)y0), color_alpha(fit, alpha * (s % 2 ? 0.24 : 0.17)));
             }
-            pa = a; pb = b; on = true;
+            double y = base - h * up;
+            if (on) draw_line(left + x - 1, before, left + x, y, (grey ? 1.7 : 1.2) * ui_scale, grey ? color_alpha(0xffc4cad4, alpha) : color_alpha(fit, alpha * (coming ? come : 1)));
+            before = y; on = true;
         }
     }
     double bar = card.y + ch - S(10);                       /* how high one mRNA is */
