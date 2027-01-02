@@ -25,7 +25,7 @@ static struct {
     struct { Color *v; int n, cap; } dots;                 /* of the tiles the snake grew, in the order in which they came */
     struct { long born; } lump[24]; int lumps;             /* what it just swallowed */
     struct { int food; double at, x, y; } pop[12]; int pops;      /* eaten a moment ago: when, and the middle in pixels of the image */
-    int best; bool record;
+    int best; bool record, full;                            /* full: the snake fills the whole field, the perfect end */
     double praise;                                         /* all cells were eaten */
     Food *food; int foods;
     int *gain; double most;                                /* tenths of a tile per cell; for the cell with the most spots: how many tiles */
@@ -329,19 +329,19 @@ static void new_game(void) {
     mem_free(b);
     put_cells(0, 0, G.pw, G.ph);
     G.still_r.w = 0;
-    G.dots.n = G.lumps = G.pops = 0; G.steps = 0; G.praise = G.refill = 0; G.record = false; G.state = READY;
+    G.dots.n = G.lumps = G.pops = 0; G.steps = 0; G.praise = G.refill = 0; G.record = G.full = false; G.state = READY;
 }
 static double pace(void) { return MAX(0.150 * pow(0.992, G.s.score), 0.080); }      /* seconds per step: a little faster with every cell */
 static void play(void) { G.state = PLAYING; G.last = now(); ui_refresh(); }
+static void end_game(double at) {
+    G.state = OVER; G.over = at;
+    G.record = G.s.score > G.best && G.s.score > 0;
+    if (G.record) { G.best = G.s.score; viewer_setting_set("snake_best", json_int(G.best)); viewer_settings_save(); }
+}
 static void step(double at) {
     Snake *s = &G.s;
     G.steps++;
-    if (!snake_step(s)) {
-        G.state = OVER; G.over = at;
-        G.record = s->score > G.best && s->score > 0;
-        if (G.record) { G.best = s->score; viewer_setting_set("snake_best", json_int(G.best)); viewer_settings_save(); }
-        return;
-    }
+    if (!snake_step(s)) { end_game(at); return; }
     for (int i = 0; i < s->n_ate; i++) {
         Food *f = &G.food[s->ate[i]];
         for (int k = 0; k < s->tiles[i]; k++) PUSH(G.dots, f->color);
@@ -353,6 +353,7 @@ static void step(double at) {
         if (G.lumps == COUNT(G.lump)) memmove(G.lump, G.lump + 1, sizeof G.lump[0] * (size_t)--G.lumps);
         G.lump[G.lumps++].born = G.steps;
     }
+    if (s->n == s->cols * s->rows) { G.full = true; end_game(at); return; }
     if (G.foods && !s->remain && !G.refill) { G.praise = at; G.refill = at + 0.4; }      /* the last one is swallowed first */
 }
 static void next_round(void) {
@@ -480,7 +481,7 @@ static void draw_snake(Rect c, double alpha) {
     }
     tube(c, x_0, y_0, 1.16 * r, x_0, y_0, 1.16 * r, reach, box);
     /* the end: it fades to grey and blinks twice */
-    double dead = G.state == OVER ? ui_motion ? CLAMP((t - G.over) / 0.9, 0, 1) : 1 : 0;
+    double dead = G.state == OVER && !G.full ? ui_motion ? CLAMP((t - G.over) / 0.9, 0, 1) : 1 : 0;
     if (dead > 0 && dead < 1) { alpha *= 0.55 + 0.45 * cos(dead * 4 * 3.14159265); ui_moving(); }
     Color rim = color_mix(0xff0b4a26, 0xff33383f, dead), body = color_mix(0xff1ea650, 0xff6b727c, dead), light = color_mix(0xff7be8a0, 0xffa9b0ba, dead);
     int pw;
@@ -550,7 +551,7 @@ void snake_canvas(Rect r) {
     }
     /* the walls */
     double x0 = wx(0), y0 = wy(0), x1 = wx(G.s.cols), y1 = wy(G.s.rows), line = 2 * ui_scale;
-    draw_box(x0 - line / 2, y0 - line / 2, x1 + line / 2, y1 + line / 2, line, color_alpha(G.state == OVER ? 0xff7a828e : 0xff1076bc, g));      /* the blue of the logo */
+    draw_box(x0 - line / 2, y0 - line / 2, x1 + line / 2, y1 + line / 2, line, color_alpha(G.state == OVER && !G.full ? 0xff7a828e : 0xff1076bc, g));      /* the blue of the logo */
     /* a ring where a cell was eaten, and how many tiles it gives */
     if (still) for (int i = 0; i < G.pops; i++) {
         double age = t - G.pop[i].at;
@@ -592,7 +593,8 @@ void snake_canvas(Rect r) {
         char text[96];
         if (G.record) snprintf(text, sizeof text, "Your best so far. Space plays again.");
         else snprintf(text, sizeof text, "Your best is %d. Space plays again.", G.best);
-        card(r, away, cells_eaten(G.s.score), text, a * g);
+        if (G.full) { snprintf(text, sizeof text, "%s, and no tile is left. Space plays again.", cells_eaten(G.s.score)); card(r, 0.5, "The perfect game", text, a * g); }
+        else card(r, away, cells_eaten(G.s.score), text, a * g);
     }
     clip_pop();
 }

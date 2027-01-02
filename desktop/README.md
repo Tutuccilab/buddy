@@ -138,7 +138,8 @@ such as paint goes back to it. Nothing in the results depends on the 3D view.
 
 ## A break: Snake
 The small snake below the image (or the key B) turns the window into the game Snake, with the cells of the open image to eat.
-- The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. A wall or its own body ends the game.
+- The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. A wall or its own body ends the game;
+  so does a snake that fills the whole field, which is the perfect game.
 - Every cell makes the snake longer and a little faster, and becomes dots in it with the colour of the cell. A cell without detected spots gives one
   tile, the cell with the most spots gives the most, the others lie in between by their number of spots (all channels together); what is left of a tile counts for
   the next cell. While the snake grows its tail stands still; the most is chosen so that an average cell gives 0.45 of the steps between two cells,
