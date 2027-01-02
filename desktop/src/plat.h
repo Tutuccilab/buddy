@@ -34,6 +34,7 @@ void plat_size(int *w, int *h);                        /* the drawable area in p
 void plat_present(const u32 *pixels, int w, int h);    /* 0x00RRGGBB, top row first */
 bool plat_vsync(void);                                 /* waits until the screen shows the picture; false: it cannot tell */
 bool plat_event(PlatEvent *e, int wait_ms);            /* next event; waits at most wait_ms (-1: until one arrives) */
+bool plat_key_held(int key);                            /* it is down at this moment (the events only tell when a key goes down) */
 void plat_wake(void);                                  /* from any thread: plat_event returns PE_WAKE */
 void plat_title(const char *title);
 void plat_progress(double fraction);                   /* 0..1: shown on the button in the taskbar (Linux: in front of the title); < 0: nothing */

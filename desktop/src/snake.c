@@ -1,4 +1,4 @@
-/* snake.c - the break (see snake.h): Snake on the image that is open.
+/* snake.c - the break (see snake.h): Snake on the image that is open, or Photobleach (bleach.c), which gets its picture from here.
 
    The rules are in snake_rules.c. Here: the image becomes the field (its cells stay as they are, the rest steps back), the
    snake is drawn in the green of the logo and carries a dot in the colour of every cell it ate. The game works on its own copy
@@ -9,13 +9,16 @@
 #include <math.h>
 #include "snake.h"
 #include "snake_rules.h"
+#include "bleach.h"
 #include "cells.h"
 #include "intro.h"
 
-enum { READY, PLAYING, PAUSED, OVER };
+enum { SNAKE, BLEACH };                                    /* the two games; the last one that was played comes back */
 typedef struct { double zoom, x, y; } Map;                 /* picture pixel p lies at x + p * zoom in the window */
 typedef struct { Color color; int x0, y0, x1, y1, dx, dy, spots; double cx, cy; float alive; double since; bool back; } Food;      /* box and middle in pixels of the image; dx, dy: how far the cell lies from its own place (in pixels of the small picture); since: when it began to go (or to come back), 0: at rest */
 static struct {
+    int game;                                              /* SNAKE or BLEACH */
+    bool bare;                                             /* the cells are not at their places (Photobleach moves them) */
     bool on, wanted, example, ran;                         /* ran: steps 1-3 were at work during this break */
     double turned;                                         /* when the break began or ended */
     int state;
@@ -146,6 +149,7 @@ static void blit_row(void *ctx, int band) {
 }
 
 static void pictures_free(void) {
+    bleach_end();
     mem_free(G.shown); mem_free(G.back); mem_free(G.cell); mem_free(G.now); mem_free(G.of); mem_free(G.cover); mem_free(G.still); mem_free(G.old); mem_free(G.food);
     mem_free(G.cell0); mem_free(G.of0); mem_free(G.cover0); mem_free(G.gain);
     G.cell0 = NULL; G.of0 = NULL; G.cover0 = NULL; G.gain = NULL;
@@ -157,7 +161,7 @@ static Map fit_in(Rect r) {
     return (Map){ z, floor(r.x + (r.w - z * G.w) / 2), floor(r.y + (r.h - z * G.h) / 2) };
 }
 static int by_size(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
-static void new_game(void);
+static void begin(void);
 
 /* ================================================================================== where the cells lie, and what they give */
 static Rect small_box(const Food *f) { int x0 = f->x0 / G.k, y0 = f->y0 / G.k; return rect(x0, y0, MIN((f->x1 - 1) / G.k + 1, G.pw) - x0, MIN((f->y1 - 1) / G.k + 1, G.ph) - y0); }
@@ -317,7 +321,7 @@ static void take_image(Rect window) {
     if (shown != look) mem_free(shown);
     mem_free(look); mem_free(of);
     weigh(cols * rows);
-    new_game();
+    begin();
 }
 
 /* ================================================================================== the game */
@@ -330,6 +334,17 @@ static void new_game(void) {
     put_cells(0, 0, G.pw, G.ph);
     G.still_r.w = 0;
     G.dots.n = G.lumps = G.pops = 0; G.steps = 0; G.praise = G.refill = 0; G.record = G.full = false; G.state = READY;
+}
+/* the game that is chosen, from the start */
+static void begin(void) {
+    new_game();                                            /* for Photobleach too: it puts every cell at its place */
+    G.bare = false;
+    if (G.game != BLEACH) { bleach_end(); return; }
+    BreakPicture p = { G.pw, G.ph, G.cell0, G.of0, G.cover0 };
+    BreakCell *c = NEW(BreakCell, (size_t)G.foods + 1);
+    for (int i = 0; i < G.foods; i++) c[i] = (BreakCell){ G.food[i].color, small_box(&G.food[i]), G.food[i].spots };
+    bleach_new(&p, c, G.foods);
+    mem_free(c);
 }
 static double pace(void) { return MAX(0.150 * pow(0.992, G.s.score), 0.080); }      /* seconds per step: a little faster with every cell */
 static void play(void) { G.state = PLAYING; G.last = now(); ui_refresh(); }
@@ -507,7 +522,7 @@ static void draw_snake(Rect c, double alpha) {
     }
 #undef PLACE
 }
-static void card(Rect c, double y, const char *title, const char *text, double alpha) {
+void break_card(Rect c, double y, const char *title, const char *text, double alpha) {
     int w = MIN(MAX(text_width(title, FONT_BIG | FONT_BOLD), text_width(text, FONT_NORMAL)) + S(56), c.w - S(20)), h = S(78);
     Rect r = rect(c.x + (c.w - w) / 2, (int)(c.y + (c.h - h) * y), w, h);
     draw_round(r, S(12), color_alpha(0xe61b1e24, alpha));
@@ -519,7 +534,13 @@ static const char *cells_eaten(int n) { static char t[48]; snprintf(t, sizeof t,
 
 void snake_canvas(Rect r) {
     double g = snake_share(), t = now();
-    advance();
+    if (G.game == SNAKE) advance();
+    else if (G.bare != bleach_bare()) {
+        G.bare = !G.bare;
+        for (int i = 0; i < G.foods; i++) { G.food[i].alive = !G.bare; G.food[i].since = 0; }
+        put_cells(0, 0, G.pw, G.ph);
+        G.still_r.w = 0;
+    }
     G.canvas = r;
     Map to = fit_in(r);
     G_map = (Map){ G.from.zoom + (to.zoom - G.from.zoom) * g, G.from.x + (to.x - G.from.x) * g, G.from.y + (to.y - G.from.y) * g };
@@ -548,6 +569,11 @@ void snake_canvas(Rect r) {
                 for (int x = o.x; x < o.x + o.w; x++) q[x] = mix(b[x], q[x], (u32)(g * 256));
             }
         }
+    }
+    if (G.game == BLEACH) {
+        bleach_draw(r, (BreakMap){ G_map.x, G_map.y, G_map.zoom * G.k }, g, G.on);
+        clip_pop();
+        return;
     }
     /* the walls */
     double x0 = wx(0), y0 = wy(0), x1 = wx(G.s.cols), y1 = wy(G.s.rows), line = 2 * ui_scale;
@@ -585,41 +611,54 @@ void snake_canvas(Rect r) {
             draw_text_in(p, text, FONT_NORMAL, color_alpha(T.text, in), ALIGN_CENTER);
         }
     }
-    else if (G.on && G.state == READY) card(r, away, "Eat the cells", G.most > 1 ? "Cells with more spots make you longer. Arrow keys steer, Space pauses, Esc goes back to work." : "The arrow keys steer. Space pauses, Esc goes back to work.", g);
-    else if (G.on && G.state == PAUSED) card(r, away, "Paused", "An arrow key or Space goes on, Esc goes back to work.", g);
+    else if (G.on && G.state == READY) break_card(r, away, "Eat the cells", G.most > 1 ? "Cells with more spots make you longer. Arrow keys steer, Space pauses, Esc goes back to work." : "The arrow keys steer. Space pauses, Esc goes back to work.", g);
+    else if (G.on && G.state == PAUSED) break_card(r, away, "Paused", "An arrow key or Space goes on, Esc goes back to work.", g);
     else if (G.on) {
         double a = ui_since(G.over + (ui_motion ? 0.5 : 0), 0.25);
         if (a < 1) ui_moving();
         char text[96];
         if (G.record) snprintf(text, sizeof text, "Your best so far. Space plays again.");
         else snprintf(text, sizeof text, "Your best is %d. Space plays again.", G.best);
-        if (G.full) { snprintf(text, sizeof text, "%s, and no tile is left. Space plays again.", cells_eaten(G.s.score)); card(r, 0.5, "The perfect game", text, a * g); }
-        else card(r, away, cells_eaten(G.s.score), text, a * g);
+        if (G.full) { snprintf(text, sizeof text, "%s, and no tile is left. Space plays again.", cells_eaten(G.s.score)); break_card(r, 0.5, "The perfect game", text, a * g); }
+        else break_card(r, away, cells_eaten(G.s.score), text, a * g);
     }
     clip_pop();
 }
-static void go_on(void) {                                  /* Space, or a click on the field */
+static int state(void) { return G.game == BLEACH ? bleach_state() : G.state; }
+static void go_on(void) {                                  /* Space, or the button */
+    if (G.game == BLEACH) { bleach_go(); return; }
     if (G.state == PLAYING) G.state = PAUSED;
     else if (G.state == OVER) { if (now() - G.over > 0.5) new_game(); }
     else play();
     ui_refresh();
 }
-void snake_rest(void) { if (G.on && G.state == PLAYING) { G.state = PAUSED; ui_refresh(); } }
+void snake_rest(void) { if (G.on && G.game == BLEACH) bleach_rest(); else if (G.on && G.state == PLAYING) { G.state = PAUSED; ui_refresh(); } }
 void snake_bar(Rect r) {
     draw_rect(r, T.window);
     double g = snake_share();
     Rect in = rect(r.x + S(12), r.y + S(4), r.w - S(24), ROW);
     if (ui_button(cut_right(&in, S(118)), "Back to work", 0)) snake_toggle();
     cut_right(&in, S(8));
-    if (ui_button(cut_right(&in, S(92)), G.state == PLAYING ? "Pause##go" : G.state == OVER ? "Play again##go" : G.state == PAUSED ? "Go on##go" : "Start##go", 0)) { go_on(); }
+    if (ui_button(cut_right(&in, S(92)), state() == PLAYING ? "Pause##go" : state() == OVER ? "Play again##go" : state() == PAUSED ? "Go on##go" : "Start##go", 0)) { go_on(); }
     cut_right(&in, S(14));
+    static const char *const games[] = { "Snake", "Photobleach" };
+    int game = G.game;
+    if (ui_tabs(cut_left(&in, S(210)), games, 2, &game) && G.on && game != G.game) {
+        G.game = game;
+        viewer_setting_set("break_game", json_int(game)); viewer_settings_save();
+        begin();
+        ui_refresh();
+    }
+    cut_left(&in, S(16));
     char t[160];
     char eaten[80];
-    snprintf(eaten, sizeof eaten, "%s", cells_eaten(G.s.score));
+    int score = G.game == BLEACH ? bleach_score() : G.s.score, best = G.game == BLEACH ? (int)json_num(viewer_setting("bleach_best"), 0) : G.best;
+    if (G.game == BLEACH) snprintf(eaten, sizeof eaten, score == 1 ? "%d cell bleached" : "%d cells bleached", score);
+    else snprintf(eaten, sizeof eaten, "%s", cells_eaten(score));
     draw_text_in(cut_left(&in, text_width(eaten, FONT_BOLD) + S(18)), eaten, FONT_BOLD, color_alpha(T.text, g), ALIGN_LEFT);
-    snprintf(t, sizeof t, "length %d", G.s.n);
+    if (G.game == BLEACH) bleach_line(t, sizeof t); else snprintf(t, sizeof t, "length %d", G.s.n);
     draw_text_in(cut_left(&in, text_width(t, FONT_NORMAL) + S(18)), t, FONT_NORMAL, color_alpha(T.text_dim, g), ALIGN_LEFT);
-    if (G.best) { snprintf(t, sizeof t, "best %d", MAX(G.best, G.s.score)); draw_text_in(cut_left(&in, text_width(t, FONT_NORMAL) + S(18)), t, FONT_NORMAL, color_alpha(T.text_dim, g), ALIGN_LEFT); }
+    if (best) { snprintf(t, sizeof t, "best %d", MAX(best, score)); draw_text_in(cut_left(&in, text_width(t, FONT_NORMAL) + S(18)), t, FONT_NORMAL, color_alpha(T.text_dim, g), ALIGN_LEFT); }
     if (pipeline_brief(t, sizeof t)) { G.ran = true; draw_text_in(in, t, FONT_NORMAL, color_alpha(T.warn, g), ALIGN_RIGHT); }
     else if (G.ran && !pipeline_busy()) draw_text_in(in, "The run has ended: back to work shows the result", FONT_NORMAL, color_alpha(T.ok, g), ALIGN_RIGHT);
     else if (G.example) draw_text_in(in, "No image with cells was open: these are from the example", FONT_NORMAL, color_alpha(T.text_off, g), ALIGN_RIGHT);
@@ -634,7 +673,7 @@ void snake_button(Rect r) {
     for (int i = 0; i < COUNT(way); i++) draw_disc(x + way[i][0] * u, y + way[i][1] * u, (i == COUNT(way) - 1 ? 2.3 : 1.5) * u, c);
     draw_disc(x + 7 * u, y + 5.2 * u, 1.5 * u, 0xffed1c24);
     if (hit) snake_toggle();
-    ui_tooltip(r, "Take a break: eat the cells with a snake (key B)");
+    ui_tooltip(r, "Take a break: two games with the cells of this image (key B)");
 }
 
 /* ================================================================================== in and out */
@@ -648,6 +687,7 @@ void snake_before_frame(void) {
     if (G.on) {
         G.on = false; G.turned = now();
         if (G.state == PLAYING) G.state = PAUSED;
+        bleach_rest();
         /* back to the image it came from; when another one is open by now (a step was done), that is shown at once */
         if (G.example || v != G.viewer || v->emptied != G.emptied || v->w != G.w || v->h != G.h || v->three) { G.turned = 0; pictures_free(); return; }
         G.from = (Map){ v->zoom, v->canvas.x - v->ox * v->zoom, v->canvas.y - v->oy * v->zoom };
@@ -658,6 +698,7 @@ void snake_before_frame(void) {
     plat_size(&w, &h);
     Rect window = rect(0, 0, w, h - S(58));
     G.best = (int)json_num(viewer_setting("snake_best"), 0);
+    G.game = (int)json_num(viewer_setting("break_game"), SNAKE) == BLEACH ? BLEACH : SNAKE;
     take_image(window);
     G.on = true; G.ran = false; G.turned = ui_motion ? now() : 0;
     if (!ui_motion) G.turned = now() - 1;
@@ -675,6 +716,7 @@ void snake_before_frame(void) {
 void snake_keys(void) {
     if (!G.on) return;
     if (ui_key(KEY_ESCAPE, 0) || ui_key('B', 0)) { snake_toggle(); return; }
+    if (G.game == BLEACH) { bleach_keys(G.canvas); return; }
     if (ui_key(' ', 0) || ui_key(KEY_ENTER, 0)) go_on();
     static const struct { int key, letter, dx, dy; } way[] = { { KEY_LEFT, 'A', -1, 0 }, { KEY_RIGHT, 'D', 1, 0 }, { KEY_UP, 'W', 0, -1 }, { KEY_DOWN, 'S', 0, 1 } };
     /* in the order in which they were pressed: ui_key gives one key at a time, so at most one of each per frame */

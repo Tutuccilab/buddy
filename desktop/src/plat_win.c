@@ -79,6 +79,10 @@ static void push(PlatEvent e) {
 static int mods_now(void) {
     return (GetKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0) | (GetKeyState(VK_CONTROL) < 0 ? MOD_CTRL : 0) | (GetKeyState(VK_MENU) < 0 ? MOD_ALT : 0);
 }
+bool plat_key_held(int key) {
+    int vk = key == KEY_LEFT ? VK_LEFT : key == KEY_RIGHT ? VK_RIGHT : key == KEY_UP ? VK_UP : key == KEY_DOWN ? VK_DOWN : key == ' ' || (key >= 'A' && key <= 'Z') ? key : 0;
+    return vk && GetKeyState(vk) < 0;
+}
 static int key_of(WPARAM vk) {
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return (int)vk;
     if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return '0' + (int)(vk - VK_NUMPAD0);

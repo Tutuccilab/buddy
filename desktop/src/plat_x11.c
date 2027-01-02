@@ -190,6 +190,15 @@ void plat_wake(void) {
     if (X.pipe_w && write(X.pipe_w, &c, 1) < 0) { /* the pipe is full: a wake-up is already waiting */ }
 }
 
+bool plat_key_held(int key) {
+    KeySym k = key == KEY_LEFT ? XK_Left : key == KEY_RIGHT ? XK_Right : key == KEY_UP ? XK_Up : key == KEY_DOWN ? XK_Down :
+               key == ' ' ? XK_space : key >= 'A' && key <= 'Z' ? (KeySym)(XK_a + (key - 'A')) : 0;
+    KeyCode c = k ? XKeysymToKeycode(X.d, k) : 0;
+    char down[32];
+    if (!c) return false;
+    XQueryKeymap(X.d, down);
+    return down[c / 8] >> (c % 8) & 1;
+}
 static int key_of(KeySym k) {
     if (k >= XK_a && k <= XK_z) return (int)(k - XK_a + 'A');
     if (k >= XK_A && k <= XK_Z) return (int)(k - XK_A + 'A');

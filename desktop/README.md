@@ -136,8 +136,11 @@ such as paint goes back to it. Nothing in the results depends on the 3D view.
 - Code: `src/view3d.c` (camera, controls, processor drawing), `src/gl3d.c` (graphics card). `tests/check_view3d.c` checks the maximum projection,
   the proportions and that both ways of drawing agree.
 
-## A break: Snake
-The small snake below the image (or the key B) turns the window into the game Snake, with the cells of the open image to eat.
+## A break: Snake and Photobleach
+The small snake below the image (or the key B) turns the window into a game with the cells of the open image. The names below the field choose the game;
+the next break begins with the one that was played last.
+
+Snake: eat the cells.
 - The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. A wall or its own body ends the game;
   so does a snake that fills the whole field, which is the perfect game.
 - Every cell makes the snake longer and a little faster, and becomes dots in it with the colour of the cell. A cell without detected spots gives one
@@ -145,10 +148,20 @@ The small snake below the image (or the key B) turns the window into the game Sn
   the next cell. While the snake grows its tail stands still; the most is chosen so that an average cell gives 0.45 of the steps between two cells,
   `sqrt(tiles / cells)`, and the tail keeps moving. It is never above 5 tiles or below 1.5 (2.9 in the example image).
 - In the first round the cells lie where they are in the image. When all are eaten they come back at random places.
+
+Photobleach: the cells rise and then sink towards the glass, and the microscope's objective bleaches them with flashes of light.
+- The arrow keys (or A and D) or the mouse move the objective, Space or the mouse button (held down: one flash after the other) shines, P pauses, Esc goes back.
+- A cell takes one flash when it has no detected spots and four when it has the most of the image; each one takes a part of its light. The last one makes it fall
+  apart into its spots.
+- Three cells on the glass end the game; the green lamps on the objective are the chances that are left. A round in which none lands gives one back.
+  The cells keep the pattern of the image in the first round and come at random places after that, a tenth faster every round. At most 48 cells take part in a round.
+
+Both games:
 - The game plays on a copy: images, masks, unsaved corrections and results stay as they are, and steps 1-3 go on, with the time left below the field.
   While no cells are on screen, for example during a run, it uses the cells of the example image.
-- It pauses by itself when another window comes to the front or buddy has a question. The best result is kept as `snake_best` in the settings.
-- Code: `src/snake.c` (picture, keys), `src/snake_rules.c` (the rules; `tests/check_snake.c` plays them).
+- It pauses by itself when another window comes to the front or buddy has a question. The best results are kept as `snake_best` and `bleach_best` in the settings.
+- Code: `src/snake.c` (the break itself, the picture, Snake), `src/bleach.c` (Photobleach), `src/snake_rules.c` and `src/bleach_rules.c` (the rules; `tests/check_snake.c`
+  and `tests/check_bleach.c` play them).
 
 ## Measuring the window
     buddy.exe config.json --test-run
