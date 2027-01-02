@@ -141,8 +141,8 @@ The small snake below the image (or the key B) turns the window into the game Sn
 - The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. A wall or its own body ends the game.
 - Every cell makes the snake longer and a little faster, and becomes dots in it with the colour of the cell. A cell without detected spots gives one
   tile, the cell with the most spots gives the most, the others lie in between by their number of spots (all channels together); what is left of a tile counts for
-  the next cell. The most is 10 tiles, or less when all cells together would fill more than a fifth of the field in one round (never below 2):
-  `cells + (most - 1) * (sum of spots / spots of the richest cell) = 0.2 * tiles`.
+  the next cell. While the snake grows its tail stands still; the most is chosen so that an average cell gives 0.45 of the steps between two cells,
+  `sqrt(tiles / cells)`, and the tail keeps moving. It is never above 5 tiles or below 1.5 (2.9 in the example image).
 - In the first round the cells lie where they are in the image. When all are eaten they come back at random places.
 - The game plays on a copy: images, masks, unsaved corrections and results stay as they are, and steps 1-3 go on, with the time left below the field.
   While no cells are on screen, for example during a run, it uses the cells of the example image.

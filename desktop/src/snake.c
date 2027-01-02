@@ -230,14 +230,14 @@ static void scatter(void) {
     mem_free(own.v); mem_free(order); mem_free(full);
 }
 /* A cell without spots makes the snake one tile longer, the cell with the most spots `most` tiles, the others in between by their
-   number of spots. most is 10, or less when all cells together would fill more than a fifth of the field in one round:
-   cells + (most - 1) * (sum of spots / spots of the richest cell) = 0.2 * tiles. Never below 2. */
+   number of spots. While it grows its tail stands still, so most follows from the way between two cells, about sqrt(tiles / cells)
+   steps: on average a cell gives 0.45 of that, and the tail moves on about half of the steps. Never above 5 or below 1.5. */
 static void weigh(int tiles) {
     int top = 0;
     double sum = 0;
     for (int i = 0; i < G.foods; i++) top = MAX(top, G.food[i].spots);
     for (int i = 0; i < G.foods; i++) sum += top ? (double)G.food[i].spots / top : 0;
-    G.most = top ? CLAMP(1 + (0.2 * tiles - G.foods) / sum, 2, 10) : 1;
+    G.most = top ? CLAMP(1 + (0.45 * sqrt((double)tiles / G.foods) - 1) * G.foods / sum, 1.5, 5) : 1;
     G.gain = NEW(int, (size_t)G.foods + 1);
     for (int i = 0; i < G.foods; i++) G.gain[i] = (int)(10 + (top ? 10 * (G.most - 1) * G.food[i].spots / top : 0) + 0.5);
 }
