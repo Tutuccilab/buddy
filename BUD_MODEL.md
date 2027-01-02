@@ -41,6 +41,10 @@ unsure about are boxed in the `check these buds` layer:
 
 * red — *close call*: two cells claim the same bud almost equally strongly
 * orange — *bud without mother*: looks like a bud, but no mother claimed it
+* *bud without nucleus*: step 2 drops objects without a nucleus, and a bud whose nucleus has not arrived yet can be one of
+  them. The model also looks at those that lie within 10 px of a cell without a bud, and marks the ones it is at least 80%
+  sure of. Such a bud is in no mask and is not counted until you paint it and link it to its mother (`bud_flags.csv`
+  names the closest cell)
 * yellow — *weak pair* / *possible missed bud*: just above or below the model's cut-off
 
 Unbudded cells with high ASH1/CLB2 (≥ 8× a typical unbudded cell in the image) are boxed too, with or without the

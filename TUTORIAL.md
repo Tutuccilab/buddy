@@ -179,7 +179,7 @@ Run the cell: napari opens the first image with a **Correct images** panel
 1. **Check.** With automatic bud classification, the `bud masks` layer shows the model's result, the
    `bud → mother links` layer draws a red line from each bud to its mother (white circle = bud without mother),
    and `check these buds` boxes the cells the model was unsure about — red: close call between two
-   mothers, orange: bud without mother, yellow: weak pair / possible missed bud (hover a box for the
+   mothers, orange: bud without mother, white: bud without nucleus, yellow: weak pair / possible missed bud (hover a box for the
    reason). Without it, small cells are pre-marked as buds (yellow boxes) and non-round cells are circled
    (cyan).
 2. **Fix** what is wrong: cell/nucleus masks with the labels brush; buds by painting in `bud masks`

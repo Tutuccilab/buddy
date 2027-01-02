@@ -122,6 +122,52 @@ def test_classify_output_tables(monkeypatch):
     assert (result["cell_masks"][masks == 2] == 1).all()
 
 
+def test_dropped_object_beside_a_cell_without_a_bud_is_flagged(monkeypatch):
+    masks = scene()
+    masks[masks == 2] = 0
+    left_out = np.zeros_like(masks)
+    rect(left_out, 7, 50, 94, 20, 20)               # 5 px from cell 1
+    rect(left_out, 8, 20, 150, 20, 20)              # far from every cell
+    rect(left_out, 9, 185, 20, 15, 15)              # cut off by the image edge
+    asked = []
+
+    def predict(dic, dapi, cell_masks, ash=None, rotation=None):
+        if rotation is None:
+            return [cell(1, 0.1), cell(3, 0.1), cell(4, 0.1)]
+        asked.append((np.unique(cell_masks).tolist(), rotation))
+        return [cell(7, 0.02, p_bud=0.9)]
+    m = model()
+    m.last_rotation = 2
+    monkeypatch.setattr(m, "predict_cells", predict)
+    image = np.zeros((200, 200))
+    result = m.classify(image, image, masks, left_out=left_out)
+    assert asked == [([0, 7], 2)]                   # only the object that can be a bud, turned like the cells
+    assert result["flags"].to_dict("records") == [dict(
+        label=7, flag="bud without nucleus", y0=50, x0=94, y1=70, x1=114,
+        reason="beside cell 1: looks like a bud (P = 0.90), left out because it has no nucleus")]
+    assert np.array_equal(result["cell_masks"], masks) and not (result["bud_masks"] == BUD).any()
+
+
+def test_dropped_object_of_a_mother_with_a_bud_is_not_asked_about():
+    masks = scene()
+    m = model()
+    accepted = m.assign([cell(1, 0.9, flat(masks == 2)), cell(2, 0.1), cell(3, 0.1), cell(4, 0.1)], masks)
+    merged, bud_masks = m.build_masks(masks, accepted, m._pixels_of)
+    left_out = np.zeros_like(masks)
+    rect(left_out, 7, 60, 30, 15, 15)               # 5 px from cell 1, which has its bud
+    assert m.left_out_candidates(left_out, masks, merged, bud_masks, accepted) == {}
+    assert m.left_out_candidates(left_out, masks, masks, np.zeros_like(masks), {}) == {7: (1, (60, 30, 75, 45))}
+
+
+def test_left_out_objects():
+    from buddy.segmentation.cleanup import left_out_objects
+    raw = scene()
+    rect(raw, 6, 0, 0, 10, 10)                      # at the edge
+    rect(raw, 7, 20, 20, 3, 3)                      # too small
+    cleaned = np.where(np.isin(raw, [1, 3]), raw, 0)
+    assert np.unique(left_out_objects(raw, cleaned, 20)).tolist() == [0, 2, 4]
+
+
 def test_mean_on():
     c = cell(1, 0.5, [10, 11, 12], prob=0.8)
     assert abs(mean_on(c, np.array([10, 11, 12])) - 0.8) < 1e-6

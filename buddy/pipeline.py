@@ -422,6 +422,7 @@ def classify_buds(image):
     from scipy.ndimage import shift as ndi_shift
 
     from buddy.reading.readers import md5
+    from buddy.segmentation.cleanup import left_out_objects
     from buddy.spots import alignment
     exp, settings, f = image.experiment, image.experiment.bud_classification, image.files
     written_by_model = image.results.get("bud_classification", {}).get("bud_mask_md5")
@@ -439,12 +440,19 @@ def classify_buds(image):
         return
     h, w = record["target_shape"]
     dy, dx = record["mask_shift"]
-    cells = ndi_shift(alignment.pad_to(io.imread(f.cell_masks), h, w), shift=(dy, dx), order=0, mode="constant", cval=0)
+    cleaned = io.imread(f.cell_masks)
+    cells = ndi_shift(alignment.pad_to(cleaned, h, w), shift=(dy, dx), order=0, mode="constant", cval=0)
+    left_out = None                                              # objects without a nucleus: may be a bud (only flagged)
+    if f.cell_masks_raw.is_file():
+        raw = io.imread(f.cell_masks_raw)
+        if raw.shape == cleaned.shape:
+            left_out = left_out_objects(raw, cleaned, exp.parameters.get("min_cell_area", 20))
+            left_out = ndi_shift(alignment.pad_to(left_out, h, w), shift=(dy, dx), order=0, mode="constant", cval=0)
     dic = io.imread(f.aligned_dic) if f.aligned_dic.is_file() else \
         ndi_shift(alignment.pad_to(io.imread(f.dic), h, w), shift=(dy, dx), order=0)
     dapi = image.max_projection("DAPI")
     ash = image.max_projection(settings["ash_channel"]) if model.uses_ash else None
-    result = model.classify(dic, dapi, cells, ash)
+    result = model.classify(dic, dapi, cells, ash, left_out)
     f.corrected.mkdir(parents=True, exist_ok=True)
     io.imsave(f.corrected_cells, result["cell_masks"].astype(np.uint16), check_contrast=False)
     io.imsave(f.corrected_buds, result["bud_masks"], check_contrast=False)

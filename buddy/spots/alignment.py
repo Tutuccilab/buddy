@@ -266,17 +266,16 @@ def align_image(files, spots, previous=None, overwrite_corrected=False, cleanup_
     when it exists and was aligned before (`previous` = the alignment recorded in img.json), it is only moved by
     the change in shift since then (normally none), so running the step again never shifts it twice.
 
+    Without any spot the shift of the earlier run is kept, or none (0, 0).
+
     Hand-made or bud-model masks in corrected/bud_corrected_masks.tif move along with the cell masks.
 
     The shift is always estimated on the Omnipose masks (cleaned up, with the edge cells: masks_for_shift;
     cleanup_settings = the clean-up settings recorded in img.json) with a fixed random seed (same result on every run).
-    Returns (alignment record for img.json, aligned cell masks, aligned DIC) or None when nothing could be aligned.
+    Returns (alignment record for img.json, aligned cell masks, aligned DIC) or None without cell masks.
     """
     from skimage import io
     spots = np.asarray(spots, float)
-    if not len(spots):
-        log.warning("..no spots found, skipping alignment")
-        return None
     if not files.cell_masks.is_file():
         log.warning("..no cell masks found, skipping alignment")
         return None
@@ -286,15 +285,21 @@ def align_image(files, spots, previous=None, overwrite_corrected=False, cleanup_
 
     # common canvas so that every spot coordinate indexes validly into every layer
     shapes = [cell_masks.shape] + ([dic.shape] if dic is not None else [])
-    target_h = max([s[0] for s in shapes] + [int(spots[:, 1].max()) + 1])
-    target_w = max([s[1] for s in shapes] + [int(spots[:, 2].max()) + 1])
+    target_h = max([s[0] for s in shapes] + ([int(spots[:, 1].max()) + 1] if len(spots) else []))
+    target_w = max([s[1] for s in shapes] + ([int(spots[:, 2].max()) + 1] if len(spots) else []))
     cell_masks = pad_to(cell_masks, target_h, target_w)
     shift_masks = pad_to(shift_masks, target_h, target_w)
     if dic is not None:
         dic = pad_to(dic, target_h, target_w)
 
-    mask_shift, spot_shift = estimate_alignment_shift(spots, shift_masks, n_iter=n_iter, max_shift=max_shift,
-                                                      radius=radius, cutoff=cutoff, rng=np.random.default_rng(0))
+    if len(spots):
+        mask_shift, spot_shift = estimate_alignment_shift(spots, shift_masks, n_iter=n_iter, max_shift=max_shift,
+                                                          radius=radius, cutoff=cutoff, rng=np.random.default_rng(0))
+    else:
+        # an image without any spot, such as a control without probes: its cells count too, with 0 RNAs. There is nothing
+        # to find a shift with, so the one of an earlier run stays, or none
+        mask_shift, spot_shift = (previous["mask_shift"], previous["spot_shift"]) if previous else ((0, 0), (0, 0))
+        log.warning("..no spots found in any channel: the masks can't be aligned, the cells are counted with 0 spots")
     dy, dx = mask_shift
     log.info("..spots->mask shift %s, applying (dy=%d, dx=%d) to DIC + cell masks (shift found with: %s)", spot_shift, dy, dx, shift_source)
     record = {"mask_shift": [int(dy), int(dx)], "spot_shift": [int(spot_shift[0]), int(spot_shift[1])],
