@@ -16,14 +16,14 @@ static void sound(const Snake *s) {                        /* the body is one ch
 int main(void) {
     Snake s = {0};
     /* walls: straight on from the start */
-    snake_start(&s, 20, 10, 0, NULL, 0);
+    snake_start(&s, 20, 10, 0, NULL, NULL, 0);
     CHECK(s.n == SNAKE_START && s.dx == 1);
     int steps = 0, room = 19 - s.body[0].x;
     while (snake_step(&s)) steps++;
     CHECK(steps == room && s.dead && s.score == 0 && s.n == SNAKE_START);
     CHECK(!snake_step(&s));
     /* straight back and straight on are no turns; two quick keys are kept, a third is not */
-    snake_start(&s, 20, 10, 0, NULL, 0);
+    snake_start(&s, 20, 10, 0, NULL, NULL, 0);
     CHECK(!snake_turn(&s, -1, 0) && !snake_turn(&s, 1, 0));
     CHECK(snake_turn(&s, 0, -1) && !snake_turn(&s, 0, 1) && snake_turn(&s, -1, 0) && !snake_turn(&s, 0, 1));
     Tile a = s.body[0];
@@ -37,10 +37,10 @@ int main(void) {
         sound(&s);
     }
     /* food: one on two tiles counts once, two on one tile count twice; the snake grows one tile per step */
-    snake_start(&s, 20, 10, 0, NULL, 0);
+    snake_start(&s, 20, 10, 0, NULL, NULL, 0);
     int x = s.body[0].x, y = s.body[0].y;
     Bite b[] = { { y * 20 + x + 3, 0 }, { y * 20 + x + 4, 0 }, { y * 20 + x + 5, 1 }, { y * 20 + x + 5, 2 } };
-    snake_start(&s, 20, 10, 3, b, 4);
+    snake_start(&s, 20, 10, 3, NULL, b, 4);
     /* it may start elsewhere now: lead it there along the free row of the food */
     while (s.body[0].y != y) { snake_turn(&s, 0, s.body[0].y < y ? 1 : -1); CHECK(snake_step(&s)); }
     snake_turn(&s, 1, 0);
@@ -52,19 +52,29 @@ int main(void) {
     CHECK(snake_step(&s) && s.n == n + 3);
     CHECK(snake_step(&s) && s.n == n + 3);
     sound(&s);
-    snake_refill(&s);
+    snake_refill(&s, b, 4);
     CHECK(s.remain == 3 && s.round == 1 && s.score == 3);
     /* on its own body: long enough for a square it dies */
     snake_turn(&s, 0, 1); CHECK(snake_step(&s)); snake_turn(&s, -1, 0); CHECK(snake_step(&s)); snake_turn(&s, 0, -1);
     CHECK(!snake_step(&s) && s.dead);
+    /* tenths: 1.4 + 1.4 + 2.5 tiles are 1, then 1, then 3 (5.3 in all), one tile per step */
+    int tenths[] = { 14, 14, 25 };
+    Bite c[] = { { 5 * 20 + 10, 0 }, { 5 * 20 + 11, 1 }, { 5 * 20 + 12, 2 } };
+    snake_start(&s, 20, 10, 3, tenths, c, 3);
+    while (s.body[0].y != 5) { snake_turn(&s, 0, s.body[0].y < 5 ? 1 : -1); CHECK(snake_step(&s)); }
+    snake_turn(&s, 1, 0);
+    while (s.body[0].x < 9) CHECK(snake_step(&s));
+    for (int i = 0; i < 3; i++) { CHECK(snake_step(&s) && s.n_ate == 1 && s.tiles[0] == (i == 2 ? 3 : 1) && s.n == SNAKE_START + 1 + i); }
+    CHECK(s.grow == 2 && s.tenths == 3 && snake_step(&s) && snake_step(&s) && snake_step(&s) && s.n == SNAKE_START + 5 && !s.grow);
     /* many random games: the chain stays sound, and eaten + remaining is always all food */
     srand(1);
     long eaten = 0;
     for (int game = 0; game < 2000; game++) {
         int cols = 8 + rand() % 30, rows = 8 + rand() % 30, foods = rand() % 60, m = 0;
         Bite many[240];
-        for (int f = 0; f < foods; f++) for (int k = 0; k < 1 + rand() % 4; k++) many[m++] = (Bite){ rand() % (cols * rows), f };
-        snake_start(&s, cols, rows, foods, many, m);
+        int gain[60], got = 0;
+        for (int f = 0; f < foods; f++) { int at = rand() % (cols * rows - 4); gain[f] = 10 + rand() % 91; for (int k = 0; k < 1 + rand() % 4; k++) many[m++] = (Bite){ at + k, f }; }
+        snake_start(&s, cols, rows, foods, gain, many, m);
         for (int i = 0; i < 3000 && !s.dead; i++) {
             /* any way that is free, rather straight on */
             for (int t = 0; t < 4; t++) {
@@ -76,11 +86,12 @@ int main(void) {
                 break;
             }
             int was = s.remain;
-            if (snake_step(&s)) CHECK(was - s.remain == s.n_ate || s.n_ate == SNAKE_BITES);
-            if (foods && !s.remain) snake_refill(&s);
+            if (snake_step(&s)) CHECK(was - s.remain == s.n_ate);
+            for (int k = 0; k < s.n_ate; k++) got += gain[s.ate[k]];
+            if (foods && !s.remain) snake_refill(&s, many, m);
         }
         CHECK(s.score == s.round * foods + foods - s.remain);
-        CHECK(s.n + s.grow == MIN(SNAKE_START, s.n) + s.score);
+        CHECK(10 * (s.n + s.grow - SNAKE_START) + s.tenths == got && s.grow >= 0);
         sound(&s);
         eaten += s.score;
     }

@@ -138,8 +138,12 @@ such as paint goes back to it. Nothing in the results depends on the 3D view.
 
 ## A break: Snake
 The small snake below the image (or the key B) turns the window into the game Snake, with the cells of the open image to eat.
-- The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. Every cell makes the snake one tile longer and a
-  little faster, and becomes a dot in it with the colour of the cell. A wall or its own body ends the game. When all cells are eaten they grow back.
+- The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. A wall or its own body ends the game.
+- Every cell makes the snake longer and a little faster, and becomes dots in it with the colour of the cell. A cell without detected spots gives one
+  tile, the cell with the most spots gives the most, the others lie in between by their number of spots (all channels together); what is left of a tile counts for
+  the next cell. The most is 10 tiles, or less when all cells together would fill more than a fifth of the field in one round (never below 2):
+  `cells + (most - 1) * (sum of spots / spots of the richest cell) = 0.2 * tiles`.
+- In the first round the cells lie where they are in the image. When all are eaten they come back at random places.
 - The game plays on a copy: images, masks, unsaved corrections and results stay as they are, and steps 1-3 go on, with the time left below the field.
   While no cells are on screen, for example during a run, it uses the cells of the example image.
 - It pauses by itself when another window comes to the front or buddy has a question. The best result is kept as `snake_best` in the settings.

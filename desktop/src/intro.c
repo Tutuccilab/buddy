@@ -2165,7 +2165,7 @@ void intro_draw(u32 *pixels, int w, int h, double scale) {
     } else { log_line("the start-up animation stopped: %s", g.message); play.on = false; }
 }
 
-int intro_field(u32 *px, i32 *label) {
+int intro_field(u32 *px, i32 *label, int *spots) {
     unpack();
     for (int i = 0; i < intro_header.cells; i++) {
         const float *q = X.picture[0] + (size_t)i * CELL_P * CELL_P * PLANES;
@@ -2178,6 +2178,11 @@ int intro_field(u32 *px, i32 *label) {
             px[at] = (u32)(255 * clamp01(grey + .7f * p[0] + .1f * blue)) << 16 | (u32)(255 * clamp01(grey + .7f * p[1] + .35f * blue)) << 8 | (u32)(255 * clamp01(grey + .7f * p[2] + blue));
             label[at] = i + 1;
         }
+    }
+    for (int i = 0; i < intro_header.spots; i++) {
+        const Spot *p = &X.spot[i];
+        i32 in = p->x >= 0 && p->y >= 0 && p->x < INTRO_FIELD && p->y < INTRO_FIELD ? label[p->y * INTRO_FIELD + p->x] : 0;
+        if (in) spots[in - 1]++;
     }
     return intro_header.cells;
 }
