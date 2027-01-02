@@ -600,6 +600,19 @@ int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most) {
     if (out && v->w > 0 && v->h > 0) parallel_draw((v->h + j.rows - 1) / j.rows, comp_rows, &j);
     return n;
 }
+void viewer_picture(Viewer *v, u32 *out, bool masks) {
+    CompJob j = { .v = v, .x1 = v->w, .y1 = v->h, .out = out, .out_w = v->w };
+    for (int i = 0; i < v->layers.n && j.n < 64; i++) {
+        Layer *l = v->layers.v[i];
+        if (!l->visible || !l->data.p || l->opacity <= 0 || !(l->kind == LAYER_IMAGE || (masks && l->kind == LAYER_LABELS))) continue;
+        if (l->kind == LAYER_IMAGE && l->data.type != F32) make_lut(l);
+        j.plane[j.n] = shown_plane(v, l);
+        j.layer[j.n++] = l;
+    }
+    balance(&j);
+    j.rows = MAX(v->h / (cpu_count() * 4) + 1, 16);
+    if (v->w > 0 && v->h > 0) parallel_draw((v->h + j.rows - 1) / j.rows, comp_rows, &j);
+}
 /* smaller copies for when the image is shown much smaller than it is (every pixel is the mean of 2 x 2) */
 static void make_mips(Viewer *v) {
     const u32 *src = v->comp;

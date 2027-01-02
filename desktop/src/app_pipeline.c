@@ -144,6 +144,13 @@ static void show_taskbar(void) {
     }
     plat_progress(all > 0 ? done / all : f);
 }
+bool pipeline_brief(char *out, size_t cap) {
+    if (!P.running) return false;
+    char left[64];
+    bool known = time_left(left, sizeof left);
+    snprintf(out, cap, "%s%s%s", STEP_NAME[P.step], known ? ": " : "\xe2\x80\xa6", known ? left : "");
+    return true;
+}
 double pipeline_run_seconds(void) { return P.run_started ? now() - P.run_started : 0; }
 
 void pipeline_log(const char *line) {

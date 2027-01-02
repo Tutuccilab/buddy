@@ -5,7 +5,7 @@
 #include "base.h"
 
 typedef enum {
-    PE_NONE, PE_MOVE, PE_DOWN, PE_UP, PE_WHEEL, PE_KEY, PE_TEXT, PE_RESIZE, PE_CLOSE, PE_WAKE, PE_REDRAW, PE_LEAVE,
+    PE_NONE, PE_MOVE, PE_DOWN, PE_UP, PE_WHEEL, PE_KEY, PE_TEXT, PE_RESIZE, PE_CLOSE, PE_WAKE, PE_REDRAW, PE_LEAVE, PE_BLUR,      /* PE_BLUR: another window has the keyboard now */
     PE_DROP                        /* a file was dropped on the window (Windows): path in plat_dropped() */
 } PlatEventType;
 enum { MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4 };

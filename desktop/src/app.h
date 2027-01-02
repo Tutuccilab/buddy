@@ -83,6 +83,7 @@ void pipeline_run_all(void);                               /* Run 1-3 */
 extern bool pipeline_away;
 void pipeline_queue_add(const char *folder);                 /* one more folder for steps 1-3, or all experiments in it */
 const char *pipeline_queue_output(int i);                  /* the results folder of row i of the queue; NULL: no such row */
+bool pipeline_brief(char *out, size_t cap);                /* "Steps 1-3: about 2 min left"; false: nothing runs */
 double pipeline_run_seconds(void);                         /* since the start of the last run */
 void config_panel(Rect r);                                 /* app_config.c */
 void config_load(const char *path, bool quiet);

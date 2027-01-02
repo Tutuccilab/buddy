@@ -309,7 +309,8 @@ static bool translate(XEvent *xe, PlatEvent *e) {
         return false;
     case FocusOut:
         if (X.ic) XUnsetICFocus(X.ic);
-        return false;
+        if (xe->xfocus.mode != NotifyNormal) return false;      /* only for a moment: a shortcut of the desktop */
+        e->type = PE_BLUR; return true;
     default: return false;
     }
 }

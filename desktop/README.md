@@ -136,6 +136,15 @@ such as paint goes back to it. Nothing in the results depends on the 3D view.
 - Code: `src/view3d.c` (camera, controls, processor drawing), `src/gl3d.c` (graphics card). `tests/check_view3d.c` checks the maximum projection,
   the proportions and that both ways of drawing agree.
 
+## A break: Snake
+The small snake below the image (or the key B) turns the window into the game Snake, with the cells of the open image to eat.
+- The arrow keys (or W A S D) steer, Space pauses, Esc or "Back to work" returns to the image as it was. Every cell makes the snake one tile longer and a
+  little faster, and becomes a dot in it with the colour of the cell. A wall or its own body ends the game. When all cells are eaten they grow back.
+- The game plays on a copy: images, masks, unsaved corrections and results stay as they are, and steps 1-3 go on, with the time left below the field.
+  While no cells are on screen, for example during a run, it uses the cells of the example image.
+- It pauses by itself when another window comes to the front or buddy has a question. The best result is kept as `snake_best` in the settings.
+- Code: `src/snake.c` (picture, keys), `src/snake_rules.c` (the rules; `tests/check_snake.c` plays them).
+
 ## Measuring the window
     buddy.exe config.json --test-run
 Runs steps 1-3 in the window by itself, opens the result, glides over twelve cells, turns the 3D view for 7 seconds, writes the run time and how long the pictures

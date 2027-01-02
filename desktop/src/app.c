@@ -8,6 +8,7 @@
 #include "cells.h"
 #include "check.h"
 #include "plots.h"
+#include "snake.h"
 #include "intro.h"
 #include "view3d.h"
 
@@ -387,20 +388,28 @@ static void frame(void) {
     models_watch();
     figure_before_frame(A.viewer);
     plots_before_frame();
+    snake_before_frame();
+    double game = snake_share();             /* the break: the panels slide out of the window and the image fills it */
     ui_begin(pixels, win_w, win_h);
     Rect win = rect(0, 0, win_w, win_h);
-    ui_block(dialog_open());                /* the four parts below cover the whole window; the canvas still holds the last picture, see viewer.c */
+    ui_block(dialog_open() || game > 0);    /* the four parts below cover the whole window; the canvas still holds the last picture, see viewer.c */
     Rect body = win;
     Rect status = cut_bottom(&body, S(24));
     int max_side = MAX((int)(win_w / ui_scale) - 300, 500);
     A.left_w = CLAMP(A.left_w, 220, MAX(max_side - A.right_w, 220));
     A.right_w = CLAMP(A.right_w, 340, MAX(max_side - A.left_w, 340));
     Rect left = cut_left(&body, S(A.left_w)), right = cut_right(&body, S(A.right_w));
+    if (game > 0) {
+        int l = (int)(left.w * game + 0.5), q = (int)(right.w * game + 0.5);
+        left.x -= l; right.x += q; body.x -= l; body.w += l + q;
+    }
     bool plots = plots_open();                               /* the image is turned over */
-    if (plots) plots_left(left); else left_dock(left);
-    right_dock(right);
-    ui_splitter("left splitter", rect(left.x + left.w - S(3), left.y, S(6), left.h), &A.left_w, 220, 520, 1);
-    ui_splitter("right splitter", rect(right.x - S(3), right.y, S(6), right.h), &A.right_w, 340, 760, -1);
+    if (game < 1) {
+        if (plots) plots_left(left); else left_dock(left);
+        right_dock(right);
+        ui_splitter("left splitter", rect(left.x + left.w - S(3), left.y, S(6), left.h), &A.left_w, 220, 520, 1);
+        ui_splitter("right splitter", rect(right.x - S(3), right.y, S(6), right.h), &A.right_w, 340, 760, -1);
+    }
     Rect dims = cut_bottom(&body, S(34));
     draw_rect(dims, T.window);
     review_tick();
@@ -408,6 +417,18 @@ static void frame(void) {
     if (A.viewer->w > 0 && !pipeline_running() && !result) live_clear();
     /* the counts of the run stay below its result, until the image is opened for corrections */
     Rect sheet = rect(body.x, body.y, body.w, body.h + dims.h);
+    if (game > 0) {
+        ui_block(dialog_open());
+        snake_canvas(body);
+        snake_bar(dims);
+        app_canvas_messages(body);
+        draw_rect(status, 0xff17181c);
+        snake_keys();
+        ui_block(false);
+        dialog_frame(win);
+        ui_end();
+        return;
+    }
     int strip = plots_strip_height();
     if (strip) plots_strip(cut_top(&body, strip));
     int lines = plots || (A.viewer->w > 0 && A.panel != 0) ? 0 : live_caption_height(body);
@@ -419,7 +440,7 @@ static void frame(void) {
     if (plots) plots_canvas(body); else viewer_canvas(A.viewer, body);
     Rect line = rect(dims.x + S(12), dims.y + S(4), dims.w - S(24), ROW);
     if (plots) plots_bar(line);
-    else { plots_button(cut_left(&line, S(86))); cut_left(&line, S(10)); viewer_dims(A.viewer, line); }
+    else { plots_button(cut_left(&line, S(86))); cut_left(&line, S(6)); snake_button(cut_left(&line, S(32))); cut_left(&line, S(10)); viewer_dims(A.viewer, line); }
     plots_turn(sheet);
     app_canvas_messages(body);
     /* the status bar: what is under the mouse on the left, what the program is doing on the right */
@@ -438,6 +459,7 @@ static void frame(void) {
         if (plots || !console_open()) console_toggle();
         if (!plots) plots_flip();
     }
+    if (!plots && ui_key('B', 0)) snake_toggle();
     if (!plots) { viewer_keys(A.viewer); review_keys(); }
     if (ui_key('O', MOD_CTRL)) dialog_pick(PICK_FOLDER, "Open an image folder (with img.json)", A.outputdir, NULL, open_folder_picked, NULL);
     ui_block(false);
@@ -629,6 +651,7 @@ int app_main(int argc, char **argv) {
             if (e.type == PE_CLOSE) want_quit();
             else if (e.type == PE_RESIZE) resize();
             else if (e.type == PE_WAKE) read_inbox();
+            else if (e.type == PE_BLUR) snake_rest();
             else if (e.type == PE_DROP && plat_dropped()) {
                 const char *p = plat_dropped();
                 if (str_endsi(p, ".json") && !str_eq(path_name(p), "img.json")) { A.panel = 0; app_set_config(p); }

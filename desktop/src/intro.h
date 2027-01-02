@@ -16,5 +16,9 @@ bool intro_active(void);
 bool intro_covers(void);                                   /* nothing of the program shows yet: its window need not be drawn */
 void intro_draw(u32 *pixels, int w, int h, double scale);  /* over what is in pixels already; ends the animation when its time is up */
 void intro_render(int kind, double t, u32 *pixels, int w, int h, double scale);      /* one frame, t seconds after the start (also used by tests/check_intro.c) */
+/* for the break (snake.c): the cells of the example image on black, INTRO_FIELD x INTRO_FIELD; label: the number of the cell (from 1)
+   on each pixel. Both must be 0. Returns how many cells there are */
+enum { INTRO_FIELD = 512 };
+int intro_field(u32 *px, i32 *label);
 double intro_length(void);                                 /* seconds until the program's window is there */
 #endif

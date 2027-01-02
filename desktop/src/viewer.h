@@ -166,6 +166,7 @@ void viewer_canvas(Viewer *v, Rect r);
    (contrast, colour and balance as in 2D), from the bottom up; returns their number */
 typedef struct { Layer *layer; double lo, hi, bend, opacity; Color color; bool over; } StackLook;
 int viewer_flat_picture(Viewer *v, u32 *out, StackLook *stacks, int most);
+void viewer_picture(Viewer *v, u32 *out, bool masks);      /* the images as they are shown now, with or without the masks: v->w x v->h pixels */
 bool viewer_stack_to_come(const Viewer *v, const Layer *l);   /* a projection of a z-stack that can be read */
 bool viewer_stack_missing(const Viewer *v);                /* a shown layer has a z-stack that is not read yet */
 void viewer_corners(double x0, double y0, double x1, double y1, Color c, double near);     /* a box, only its corners */

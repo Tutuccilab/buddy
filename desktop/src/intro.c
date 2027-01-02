@@ -2164,3 +2164,20 @@ void intro_draw(u32 *pixels, int w, int h, double scale) {
         guard_ok(&g);
     } else { log_line("the start-up animation stopped: %s", g.message); play.on = false; }
 }
+
+int intro_field(u32 *px, i32 *label) {
+    unpack();
+    for (int i = 0; i < intro_header.cells; i++) {
+        const float *q = X.picture[0] + (size_t)i * CELL_P * CELL_P * PLANES;
+        int x0 = X.cell[i].x - CELL_P / 2, y0 = X.cell[i].y - CELL_P / 2;
+        for (int y = MAX(-y0, 0); y < MIN(CELL_P, INTRO_FIELD - y0); y++) for (int x = MAX(-x0, 0); x < MIN(CELL_P, INTRO_FIELD - x0); x++) {
+            const float *p = q + (y * CELL_P + x) * PLANES;
+            if (p[4] <= .0386f) continue;                  /* the edge of the cell in DIC */
+            float grey = .4f * p[4], blue = .7f * p[3];
+            size_t at = (size_t)(y0 + y) * INTRO_FIELD + (size_t)(x0 + x);
+            px[at] = (u32)(255 * clamp01(grey + .7f * p[0] + .1f * blue)) << 16 | (u32)(255 * clamp01(grey + .7f * p[1] + .35f * blue)) << 8 | (u32)(255 * clamp01(grey + .7f * p[2] + blue));
+            label[at] = i + 1;
+        }
+    }
+    return intro_header.cells;
+}

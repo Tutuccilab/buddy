@@ -157,6 +157,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         mouse_at(PE_MOVE, 0, lp);
         return 0;
+    case WM_KILLFOCUS: push((PlatEvent){ .type = PE_BLUR }); return 0;
     case WM_MOUSELEAVE: W.tracking = false; push((PlatEvent){ .type = PE_LEAVE }); return 0;
     case WM_LBUTTONDOWN: button_event(w, true, 0, lp); return 0;
     case WM_LBUTTONUP: button_event(w, false, 0, lp); return 0;
